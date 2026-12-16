@@ -1,0 +1,57 @@
+# Example configuration for agenttalk-gateway.
+# Copy to config.local.toml (gitignored) and adjust for your environment.
+# Never commit real tokens, private hostnames, or personal profile names.
+
+[server]
+host = "127.0.0.1"
+port = 8787
+state_db = "./agenttalk-gateway.sqlite3"
+turn_timeout_seconds = 90
+
+# Logical agents configured strictly on the server.
+# Clients only see the logical agent key (e.g. "assistant"), never raw profile names.
+
+[agents.assistant]
+adapter = "hermes"
+# Transport: "cli" (local or over SSH) or "http" (Hermes API server)
+transport = "cli"
+# Hermes profile selected strictly by server configuration (e.g. "default")
+profile = "default"
+# Optional: run `hermes` on another host via SSH alias from ~/.ssh/config
+# ssh_host = "my-hermes-host"
+hermes_bin = "hermes"
+# Isolates prototype sessions from production channels (e.g. Telegram)
+source_prefix = "agenttalk-proto"
+# Toolsets allowed for general turns (no personal/write tools)
+general_toolsets = []
+# Toolsets allowed ONLY when the caller holds `personal:read` scope (read-only)
+personal_read_toolsets = ["memory", "session_search", "skills"]
+# Optional extra instruction prepended to read-only personal turns
+read_only_guardrail = true
+# Optional reasoning effort override ("low", "medium", "high", etc.)
+# reasoning = "low"
+
+[agents.simulator]
+adapter = "mock"
+supports_interrupt = true
+
+# Bearer tokens (use token_env in production so secrets stay out of files).
+# Each token binds a caller to one channel, one logical agent, and explicit scopes.
+
+[[tokens]]
+client_id = "desktop-voice"
+subject = "owner"
+token_env = "AGENTTALK_TOKEN_VOICE"
+channel = "voice-desktop"
+agent = "assistant"
+scopes = ["session:chat", "personal:read"]
+allowed_context_sources = []
+
+[[tokens]]
+client_id = "guest-cli"
+subject = "guest"
+token_env = "AGENTTALK_TOKEN_GUEST"
+channel = "guest-cli"
+agent = "assistant"
+scopes = ["session:chat"]
+allowed_context_sources = []
