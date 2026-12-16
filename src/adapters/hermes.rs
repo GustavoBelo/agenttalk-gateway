@@ -1,0 +1,452 @@
+//! Hermes Agent adapter supporting CLI (`stream-json`, local or SSH) and HTTP API.
+
+use std::env;
+use std::process::Stdio;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::adapters::{AdapterError, AgentAdapter, TurnEvent, TurnRequest, TurnResult};
+use crate::config::{AgentConfig, HermesTransport};
+use crate::policy::Sensitivity;
+
+const REMOTE_PATH_PREFIX: &str =
+    r#"export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; "#;
+
+pub struct HermesAdapter {
+    config: AgentConfig,
+    http: reqwest::Client,
+}
+
+impl HermesAdapter {
+    pub fn new(config: AgentConfig) -> Self {
+        Self {
+            config,
+            http: reqwest::Client::new(),
+        }
+    }
+
+    fn select_toolsets(&self, sensitivity: Sensitivity) -> &[String] {
+        match sensitivity {
+            Sensitivity::Personal => &self.config.personal_read_toolsets,
+            Sensitivity::General => &self.config.general_toolsets,
+        }
+    }
+
+    /// Build the isolated Hermes CLI invocation (`program`, `args`) for one turn.
+    pub fn build_cli_command(&self, request: &TurnRequest) -> (String, Vec<String>) {
+        let mut args = vec![
+            self.config.hermes_bin.clone(),
+            "-p".into(),
+            self.config.profile.clone(),
+            "chat".into(),
+            "--query-file".into(),
+            "-".into(),
+            "--oneshot".into(),
+            "--format".into(),
+            "stream-json".into(),
+            "--source".into(),
+            "cli".into(),
+        ];
+
+        if let Some(ref sid) = request.backend_session_id {
+            args.push("--resume".into());
+            args.push(sid.clone());
+        } else {
+            let label = format!(
+                "{}-{}-{}",
+                self.config.source_prefix, request.channel, request.session_id
+            );
+            args.push("--continue".into());
+            args.push(label);
+            args.push("--create-if-missing".into());
+        }
+
+        let toolsets = self.select_toolsets(request.sensitivity);
+        if !toolsets.is_empty() {
+            args.push("-t".into());
+            args.push(toolsets.join(","));
+        }
+        if !self.config.reasoning.is_empty() {
+            args.push("--reasoning".into());
+            args.push(self.config.reasoning.clone());
+        }
+        if !self.config.model.is_empty() {
+            args.push("-m".into());
+            args.push(self.config.model.clone());
+        }
+
+        if !self.config.ssh_host.is_empty() {
+            let quoted = args
+                .iter()
+                .map(|a| shell_quote(a))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let remote_cmd = format!("{REMOTE_PATH_PREFIX}exec {quoted}");
+            return (
+                "ssh".into(),
+                vec![
+                    "-o".into(),
+                    "BatchMode=yes".into(),
+                    "-o".into(),
+                    "ConnectTimeout=10".into(),
+                    self.config.ssh_host.clone(),
+                    remote_cmd,
+                ],
+            );
+        }
+
+        let program = args.remove(0);
+        (program, args)
+    }
+
+    async fn run_cli_turn(
+        &self,
+        request: TurnRequest,
+        cancel: CancellationToken,
+        events_tx: Option<mpsc::Sender<TurnEvent>>,
+    ) -> Result<TurnResult, AdapterError> {
+        let (program, args) = self.build_cli_command(&request);
+        let mut cmd = Command::new(&program);
+        cmd.args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| AdapterError(format!("Failed to launch Hermes CLI: {e}")))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let prompt_bytes = request.prompt.as_bytes().to_vec();
+            tokio::spawn(async move {
+                let _ = stdin.write_all(&prompt_bytes).await;
+                let _ = stdin.shutdown().await;
+            });
+        }
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| AdapterError("Missing Hermes stdout pipe".into()))?;
+        let mut stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| AdapterError("Missing Hermes stderr pipe".into()))?;
+
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = String::new();
+            let _ = stderr.read_to_string(&mut buf).await;
+            buf
+        });
+
+        let mut lines = BufReader::new(stdout).lines();
+        let mut backend_session_id = request.backend_session_id.clone();
+        let mut streamed_chunks = Vec::new();
+        let mut result_text: Option<String> = None;
+        let mut result_error: Option<String> = None;
+        let mut result_exit_code: Option<i64> = None;
+
+        let timeout = Duration::from_secs_f64(request.timeout_seconds);
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
+
+        let mut timed_out = false;
+        let mut interrupted = false;
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    interrupted = true;
+                    let _ = child.kill().await;
+                    break;
+                }
+                _ = &mut deadline => {
+                    timed_out = true;
+                    let _ = child.kill().await;
+                    break;
+                }
+                line_res = lines.next_line() => {
+                    match line_res {
+                        Ok(Some(raw_line)) => {
+                            let line = raw_line.trim();
+                            if !line.starts_with('{') {
+                                continue;
+                            }
+                            let Ok(event) = serde_json::from_str::<Value>(line) else {
+                                continue;
+                            };
+                            let Some(etype) = event.get("type").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            match etype {
+                                "system" if event.get("subtype").and_then(Value::as_str) == Some("init") => {
+                                    if let Some(sid) = event.get("session_id").and_then(Value::as_str) {
+                                        let trimmed = sid.trim();
+                                        if !trimmed.is_empty() {
+                                            backend_session_id = Some(trimmed.to_string());
+                                        }
+                                    }
+                                }
+                                "text" => {
+                                    if let Some(chunk) = event.get("text").and_then(Value::as_str)
+                                        && !chunk.is_empty()
+                                    {
+                                        streamed_chunks.push(chunk.to_string());
+                                        if let Some(tx) = &events_tx {
+                                            let _ = tx
+                                                .send(TurnEvent {
+                                                    event_type: "text.delta",
+                                                    payload: json!({ "text": chunk }),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                }
+                                "tool_use" => {
+                                    let tool_name = event
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("unknown");
+                                    if let Some(tx) = &events_tx {
+                                        // Redact raw tool arguments on the wire; expose only the tool name.
+                                        let _ = tx
+                                            .send(TurnEvent {
+                                                event_type: "tool.started",
+                                                payload: json!({ "tool": tool_name }),
+                                            })
+                                            .await;
+                                    }
+                                }
+                                "result" => {
+                                    if let Some(sid) = event.get("session_id").and_then(Value::as_str) {
+                                        let trimmed = sid.trim();
+                                        if !trimmed.is_empty() {
+                                            backend_session_id = Some(trimmed.to_string());
+                                        }
+                                    }
+                                    if let Some(text) = event.get("text").and_then(Value::as_str) {
+                                        result_text = Some(text.to_string());
+                                    }
+                                    if let Some(code) = event.get("exit_code").and_then(Value::as_i64) {
+                                        result_exit_code = Some(code);
+                                    }
+                                    if let Some(err) = event.get("error").and_then(Value::as_str)
+                                        && !err.is_empty()
+                                    {
+                                        result_error = Some(err.to_string());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        let status_code = child
+            .wait()
+            .await
+            .ok()
+            .and_then(|s| s.code())
+            .map(i64::from)
+            .unwrap_or(-1);
+        let stderr_text = if interrupted || timed_out || cancel.is_cancelled() {
+            stderr_task.abort();
+            String::new()
+        } else {
+            stderr_task.await.unwrap_or_default()
+        };
+        if backend_session_id.is_none() {
+            backend_session_id = extract_stderr_session_id(&stderr_text);
+        }
+
+        let partial = result_text.unwrap_or_else(|| streamed_chunks.join(""));
+        if interrupted || cancel.is_cancelled() {
+            return Ok(TurnResult {
+                text: partial.trim().to_string(),
+                backend_session_id,
+                interrupted: true,
+                status: "interrupted",
+            });
+        }
+        if timed_out {
+            return Err(AdapterError(format!(
+                "Hermes turn timed out after {:.0}s.",
+                request.timeout_seconds
+            )));
+        }
+
+        let effective_exit = result_exit_code.unwrap_or(status_code);
+        if effective_exit != 0 || result_error.is_some() {
+            let detail = result_error
+                .or_else(|| first_error_line(&stderr_text))
+                .unwrap_or_else(|| format!("exit code {effective_exit}"));
+            return Err(AdapterError(format!("Hermes CLI error: {detail}")));
+        }
+
+        Ok(TurnResult {
+            text: partial.trim().to_string(),
+            backend_session_id,
+            interrupted: false,
+            status: "completed",
+        })
+    }
+
+    async fn run_http_turn(
+        &self,
+        request: TurnRequest,
+        cancel: CancellationToken,
+        events_tx: Option<mpsc::Sender<TurnEvent>>,
+    ) -> Result<TurnResult, AdapterError> {
+        if self.config.base_url.is_empty() {
+            return Err(AdapterError(
+                "Hermes HTTP transport requires base_url.".into(),
+            ));
+        }
+
+        let prefix = if self.config.profile != "default" {
+            format!("/p/{}", self.config.profile)
+        } else {
+            String::new()
+        };
+        let url = format!("{}{prefix}/v1/chat/completions", self.config.base_url);
+
+        let mut req = self
+            .http
+            .post(&url)
+            .timeout(Duration::from_secs_f64(request.timeout_seconds));
+
+        let api_key = if !self.config.api_key.is_empty() {
+            self.config.api_key.clone()
+        } else if !self.config.api_key_env.is_empty() {
+            env::var(&self.config.api_key_env).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if !api_key.is_empty() {
+            req = req.bearer_auth(api_key);
+        }
+        if let Some(ref sid) = request.backend_session_id {
+            req = req.header("X-Hermes-Session-Id", sid);
+        }
+
+        let mut body = json!({
+            "messages": [{ "role": "user", "content": request.prompt }],
+            "stream": false,
+        });
+        if !self.config.model.is_empty() {
+            body["model"] = json!(self.config.model);
+        }
+
+        let resp = req
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| AdapterError(format!("Hermes HTTP connection failed: {e}")))?;
+
+        let status = resp.status();
+        let returned_sid = resp
+            .headers()
+            .get("X-Hermes-Session-Id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .or(request.backend_session_id);
+
+        if !status.is_success() {
+            return Err(AdapterError(format!("Hermes HTTP {status}")));
+        }
+
+        let payload: Value = resp
+            .json()
+            .await
+            .map_err(|e| AdapterError(format!("Unexpected Hermes HTTP response format: {e}")))?;
+        let text = payload
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+
+        if let Some(tx) = &events_tx
+            && !text.is_empty()
+        {
+            let _ = tx
+                .send(TurnEvent {
+                    event_type: "text.delta",
+                    payload: json!({ "text": text }),
+                })
+                .await;
+        }
+
+        let interrupted = cancel.is_cancelled();
+        Ok(TurnResult {
+            text,
+            backend_session_id: returned_sid,
+            interrupted,
+            status: if interrupted { "interrupted" } else { "completed" },
+        })
+    }
+}
+
+#[async_trait]
+impl AgentAdapter for HermesAdapter {
+    fn supports_interrupt(&self) -> bool {
+        self.config.transport == HermesTransport::Cli
+    }
+
+    async fn run_turn(
+        &self,
+        request: TurnRequest,
+        cancel: CancellationToken,
+        events_tx: Option<mpsc::Sender<TurnEvent>>,
+    ) -> Result<TurnResult, AdapterError> {
+        match self.config.transport {
+            HermesTransport::Cli => self.run_cli_turn(request, cancel, events_tx).await,
+            HermesTransport::Http => self.run_http_turn(request, cancel, events_tx).await,
+        }
+    }
+}
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b','))
+    {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', r#"'\''"#))
+}
+
+fn extract_stderr_session_id(stderr_text: &str) -> Option<String> {
+    for line in stderr_text.lines().rev() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("session_id:") {
+            let sid = rest.trim();
+            if !sid.is_empty() {
+                return Some(sid.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn first_error_line(stderr_text: &str) -> Option<String> {
+    for line in stderr_text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with("session_id:") {
+            return Some(trimmed.chars().take(240).collect());
+        }
+    }
+    None
+}

@@ -1,11 +1,5 @@
-__pycache__/
-*.py[cod]
-*.egg-info/
-.pytest_cache/
-dist/
-build/
-.venv/
-venv/
+/target/
+**/*.rs.bk
 
 # Local runtime config, secrets, and state (never commit)
 config.toml

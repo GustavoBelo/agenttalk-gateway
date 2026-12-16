@@ -1,0 +1,139 @@
+//! CLI entrypoint for agenttalk-gateway.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use tokio::net::TcpListener;
+
+use agenttalk_gateway::config::load_config;
+use agenttalk_gateway::server::{build_router, GatewayState};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "agenttalk-gateway",
+    version,
+    about = "Authenticated session, permission, and agent-adapter gateway for AgentTalk."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Run the HTTP/SSE gateway server.
+    Serve {
+        /// Path to TOML gateway configuration.
+        #[arg(short, long)]
+        config: PathBuf,
+        /// Override bind host.
+        #[arg(long)]
+        host: Option<String>,
+        /// Override bind port.
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Validate a TOML gateway configuration and exit.
+    CheckConfig {
+        /// Path to TOML gateway configuration.
+        #[arg(short, long)]
+        config: PathBuf,
+    },
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::CheckConfig { config } => match load_config(&config) {
+            Ok(cfg) => {
+                println!(
+                    "Config OK: bind={}:{} agents={} tokens={}",
+                    cfg.server.host,
+                    cfg.server.port,
+                    cfg.agents.len(),
+                    cfg.tokens.len()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("Configuration error: {err}");
+                ExitCode::from(2)
+            }
+        },
+        Commands::Serve { config, host, port } => {
+            let mut cfg = match load_config(&config) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("Configuration error: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            if let Some(h) = host {
+                cfg.server.host = h;
+            }
+            if let Some(p) = port {
+                cfg.server.port = p;
+            }
+
+            let bind_addr = format!("{}:{}", cfg.server.host, cfg.server.port);
+            let state = match GatewayState::new(cfg) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("Failed to initialize gateway state: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+
+            let listener = match TcpListener::bind(&bind_addr).await {
+                Ok(l) => l,
+                Err(err) => {
+                    eprintln!("Failed to bind {bind_addr}: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            let local_addr = listener
+                .local_addr()
+                .map(|a| a.to_string())
+                .unwrap_or(bind_addr);
+            println!("agenttalk-gateway listening on http://{local_addr}");
+
+            let app = build_router(state.clone());
+            let shutdown_state = state.clone();
+            let result = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    shutdown_signal().await;
+                    shutdown_state.cancel_all();
+                })
+                .await;
+
+            if let Err(err) = result {
+                eprintln!("Server error: {err}");
+                return ExitCode::from(1);
+            }
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}

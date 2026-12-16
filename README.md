@@ -1,7 +1,8 @@
 # agenttalk-gateway
 
 Authenticated session, permission, and agent-adapter gateway for
-[AgentTalk](https://github.com/GustavoBelo/agenttalk-gateway).
+[AgentTalk](https://github.com/GustavoBelo/agenttalk-gateway), built in Rust
+with Tokio and Axum for minimal daemon footprint and memory safety.
 
 `agenttalk-gateway` connects voice and text clients (such as `agenttalk-voice`,
 terminal tools, desktop overlays, or third-party voice interfaces) to existing
@@ -16,9 +17,8 @@ selection, and scoped permissions.
 - **Hermes adapter (`cli` local/SSH + `http`):** connects to any configured
   Hermes Agent profile using `hermes -p <profile> chat --format stream-json`,
   preserving the agent's full personality, memory, and skills while tagging
-  sessions with an isolated `--source` prefix and restricted read-only
-  toolsets so prototypes stay isolated from production channels (such as
-  Telegram).
+  sessions with an isolated CLI session label and restricted read-only toolsets
+  so prototypes stay isolated from production channels (such as Telegram).
 - **Scoped permissions & explicit refusal:** personal read-only queries require
   the `personal:read` scope. Unauthorized requests are refused with
   `403 permission_denied` before personal tools are ever invoked.
@@ -29,7 +29,6 @@ selection, and scoped permissions.
 - **Session resume & turn interruption:** persists backend session IDs in
   SQLite for seamless context resume and supports cooperative/process
   interruption (`POST /v1/sessions/{session_id}/interrupt`).
-- **Zero external runtime dependencies:** Python 3.11+ standard library only.
 
 ## Quickstart
 
@@ -49,8 +48,8 @@ export AGENTTALK_TOKEN_GUEST="replace-with-another-token"
 3. Validate the configuration and start the server:
 
 ```sh
-./bin/agenttalk-gateway check-config -c config.local.toml
-./bin/agenttalk-gateway serve -c config.local.toml
+cargo run --release -- check-config -c config.local.toml
+cargo run --release -- serve -c config.local.toml
 ```
 
 ## Wire Contract
@@ -58,10 +57,11 @@ export AGENTTALK_TOKEN_GUEST="replace-with-another-token"
 See [docs/gateway-contract.md](docs/gateway-contract.md) for the full HTTP/SSE
 `v1` protocol shared with `agenttalk-voice`.
 
-## Tests
+## Tests & Lint
 
 ```sh
-PYTHONPATH=src python3 -m unittest discover -s tests -v
+cargo test
+cargo clippy --all-targets -- -D warnings
 ```
 
 ## License

@@ -1,0 +1,648 @@
+//! Axum HTTP/SSE v1 server for AgentTalk Gateway.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
+
+use crate::adapters::{build_adapter, AgentAdapter, TurnEvent, TurnRequest};
+use crate::auth::{
+    require_channel_access, require_scope, require_session_ownership,
+    validate_shared_context_channels, ApiError, Authenticator,
+};
+use crate::config::{GatewayConfig, TokenPrincipal};
+use crate::policy::{authorize_turn_intent, build_adapter_prompt};
+use crate::store::{random_id, SessionRecord, SessionStore, TurnInsert};
+use crate::VERSION;
+
+#[derive(Clone)]
+struct ActiveTurn {
+    turn_id: String,
+    cancel: CancellationToken,
+}
+
+pub struct GatewayState {
+    pub config: GatewayConfig,
+    pub authenticator: Authenticator,
+    pub store: SessionStore,
+    pub adapters: BTreeMap<String, Arc<dyn AgentAdapter>>,
+    active_turns: Mutex<HashMap<String, ActiveTurn>>,
+}
+
+impl GatewayState {
+    pub fn new(config: GatewayConfig) -> rusqlite::Result<Arc<Self>> {
+        let store = SessionStore::open(&config.server.state_db)?;
+        let authenticator = Authenticator::new(config.tokens.clone());
+        let adapters = config
+            .agents
+            .iter()
+            .map(|(name, cfg)| (name.clone(), build_adapter(cfg)))
+            .collect();
+        Ok(Arc::new(Self {
+            config,
+            authenticator,
+            store,
+            adapters,
+            active_turns: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    pub fn cancel_all(&self) {
+        let active: Vec<ActiveTurn> = {
+            let mut guard = self.active_turns.lock().expect("active turns lock");
+            guard.drain().map(|(_, v)| v).collect()
+        };
+        for turn in active {
+            turn.cancel.cancel();
+        }
+    }
+
+    fn get_active_turn(&self, session_id: &str) -> Option<ActiveTurn> {
+        let guard = self.active_turns.lock().expect("active turns lock");
+        guard.get(session_id).cloned()
+    }
+
+    fn acquire_turn(&self, session_id: &str, turn_id: String) -> Result<CancellationToken, ApiError> {
+        let mut guard = self.active_turns.lock().expect("active turns lock");
+        if guard.contains_key(session_id) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "turn_in_progress",
+                "Another turn is already active on this session.",
+            ));
+        }
+        let cancel = CancellationToken::new();
+        guard.insert(
+            session_id.to_string(),
+            ActiveTurn {
+                turn_id,
+                cancel: cancel.clone(),
+            },
+        );
+        Ok(cancel)
+    }
+
+    fn release_turn(&self, session_id: &str, turn_id: &str) {
+        let mut guard = self.active_turns.lock().expect("active turns lock");
+        if guard
+            .get(session_id)
+            .is_some_and(|active| active.turn_id == turn_id)
+        {
+            guard.remove(session_id);
+        }
+    }
+
+    fn format_session(
+        &self,
+        record: &SessionRecord,
+        principal: &TokenPrincipal,
+        resumed: Option<bool>,
+    ) -> Value {
+        let adapter = &self.adapters[&record.agent];
+        let active_turn_id = self.get_active_turn(&record.session_id).map(|t| t.turn_id);
+        let scopes: Vec<&String> = principal.scopes.iter().collect();
+        let mut obj = json!({
+            "session_id": record.session_id,
+            "channel": record.channel,
+            "agent": record.agent,
+            "status": record.status,
+            "title": record.title,
+            "supports_interrupt": adapter.supports_interrupt(),
+            "scopes": scopes,
+            "shared_context_channels": record.shared_context_channels,
+            "turn_count": record.turn_count,
+            "active_turn_id": active_turn_id,
+            "created_at": record.created_at,
+            "updated_at": record.updated_at,
+        });
+        if let Some(r) = resumed {
+            obj["resumed"] = json!(r);
+        }
+        obj
+    }
+}
+
+pub fn build_router(state: Arc<GatewayState>) -> Router {
+    Router::new()
+        .route("/healthz", get(handle_healthz))
+        .route("/v1/capabilities", get(handle_capabilities))
+        .route("/v1/sessions", post(handle_create_or_resume_session))
+        .route(
+            "/v1/sessions/{session_id}",
+            get(handle_get_session).delete(handle_delete_session),
+        )
+        .route("/v1/sessions/{session_id}/turns", post(handle_turn))
+        .route("/v1/sessions/{session_id}/interrupt", post(handle_interrupt))
+        .fallback(handle_not_found)
+        .with_state(state)
+}
+
+async fn handle_not_found() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "not_found", "Unknown endpoint.")
+}
+
+fn auth_header(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+}
+
+fn load_owned_session(
+    state: &GatewayState,
+    principal: &TokenPrincipal,
+    session_id: &str,
+) -> Result<SessionRecord, ApiError> {
+    let record = state
+        .store
+        .get_session(session_id)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "store_error", e.to_string()))?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "Session not found."))?;
+    require_session_ownership(principal, &record.subject, &record.channel)?;
+    Ok(record)
+}
+
+async fn handle_healthz(State(state): State<Arc<GatewayState>>) -> Json<Value> {
+    let adapters: Vec<&str> = state
+        .config
+        .agents
+        .values()
+        .map(|a| a.adapter.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    Json(json!({
+        "status": "ok",
+        "service": "agenttalk-gateway",
+        "version": VERSION,
+        "adapters": adapters,
+    }))
+}
+
+async fn handle_capabilities(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let principal = state.authenticator.authenticate(auth_header(&headers))?;
+    let adapter = &state.adapters[&principal.agent];
+    let scopes: Vec<&String> = principal.scopes.iter().collect();
+    Ok(Json(json!({
+        "version": "v1",
+        "channel": principal.channel,
+        "agent": principal.agent,
+        "scopes": scopes,
+        "features": {
+            "streaming_sse": true,
+            "interrupt": adapter.supports_interrupt(),
+            "resume": true,
+            "personal_read": principal.has_scope("personal:read"),
+            "shared_context": principal.has_scope("context:share") && !principal.allowed_context_sources.is_empty(),
+        },
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SharedContextBody {
+    #[serde(default)]
+    from_channels: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SessionRequestBody {
+    channel: Option<String>,
+    session_id: Option<String>,
+    #[serde(default)]
+    resume: bool,
+    title: Option<String>,
+    #[serde(default)]
+    shared_context: SharedContextBody,
+}
+
+async fn handle_create_or_resume_session(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    body: Option<Json<SessionRequestBody>>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let principal = state.authenticator.authenticate(auth_header(&headers))?;
+    require_scope(&principal, "session:chat", None)?;
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+
+    let channel = require_channel_access(&principal, req.channel.as_deref())?;
+    let shared_channels =
+        validate_shared_context_channels(&principal, &req.shared_context.from_channels)?;
+
+    let wants_resume = req.resume
+        || req
+            .session_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+
+    if wants_resume {
+        let sid = req
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "'session_id' is required when resume is true.",
+                )
+            })?;
+        let mut existing = load_owned_session(&state, &principal, sid)?;
+        if existing.status != "active" {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "session_closed",
+                "Cannot resume a closed session.",
+            ));
+        }
+        if !shared_channels.is_empty() {
+            existing = state
+                .store
+                .update_shared_context_channels(&existing.session_id, &shared_channels)
+                .map_err(|e| {
+                    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "store_error", e.to_string())
+                })?;
+        }
+        return Ok((
+            StatusCode::OK,
+            Json(state.format_session(&existing, &principal, Some(true))),
+        ));
+    }
+
+    let title: String = req
+        .title
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(120)
+        .collect();
+    let record = state
+        .store
+        .create_session(
+            &principal.subject,
+            &channel,
+            &principal.agent,
+            &title,
+            &shared_channels,
+        )
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "store_error", e.to_string()))?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(state.format_session(&record, &principal, Some(false))),
+    ))
+}
+
+async fn handle_get_session(
+    State(state): State<Arc<GatewayState>>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let principal = state.authenticator.authenticate(auth_header(&headers))?;
+    require_scope(&principal, "session:chat", None)?;
+    let record = load_owned_session(&state, &principal, &session_id)?;
+    Ok(Json(state.format_session(&record, &principal, None)))
+}
+
+async fn handle_delete_session(
+    State(state): State<Arc<GatewayState>>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let principal = state.authenticator.authenticate(auth_header(&headers))?;
+    require_scope(&principal, "session:chat", None)?;
+    let record = load_owned_session(&state, &principal, &session_id)?;
+    if let Some(active) = state.get_active_turn(&record.session_id) {
+        active.cancel.cancel();
+    }
+    state
+        .store
+        .close_session(&record.session_id)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "store_error", e.to_string()))?;
+    Ok(Json(json!({
+        "session_id": record.session_id,
+        "status": "closed",
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct InterruptBody {
+    turn_id: Option<String>,
+    #[allow(dead_code)]
+    reason: Option<String>,
+}
+
+async fn handle_interrupt(
+    State(state): State<Arc<GatewayState>>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+    body: Option<Json<InterruptBody>>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = state.authenticator.authenticate(auth_header(&headers))?;
+    require_scope(&principal, "session:interrupt", None)?;
+    let record = load_owned_session(&state, &principal, &session_id)?;
+    let adapter = &state.adapters[&record.agent];
+
+    if !adapter.supports_interrupt() {
+        return Err(ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "interrupt_not_supported",
+            "Active adapter does not support turn interruption.",
+        )
+        .with_supported(false));
+    }
+
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let Some(active) = state.get_active_turn(&record.session_id) else {
+        return Ok(Json(json!({
+            "session_id": record.session_id,
+            "turn_id": Value::Null,
+            "interrupted": false,
+            "supported": true,
+            "status": "idle",
+        })));
+    };
+
+    if let Some(requested_id) = req.turn_id.as_deref().filter(|s| !s.is_empty())
+        && requested_id != active.turn_id
+    {
+        return Ok(Json(json!({
+            "session_id": record.session_id,
+            "turn_id": active.turn_id,
+            "interrupted": false,
+            "supported": true,
+            "status": "idle",
+        })));
+    }
+
+    active.cancel.cancel();
+    Ok(Json(json!({
+        "session_id": record.session_id,
+        "turn_id": active.turn_id,
+        "interrupted": true,
+        "supported": true,
+        "status": "interrupted",
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct TurnBody {
+    text: String,
+    #[serde(default = "default_intent")]
+    intent: String,
+    #[serde(default)]
+    stream: bool,
+    #[allow(dead_code)]
+    client_turn_id: Option<String>,
+}
+
+fn default_intent() -> String {
+    "auto".into()
+}
+
+async fn handle_turn(
+    State(state): State<Arc<GatewayState>>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<TurnBody>,
+) -> Result<Response, ApiError> {
+    let principal = state.authenticator.authenticate(auth_header(&headers))?;
+    require_scope(&principal, "session:chat", None)?;
+    let record = load_owned_session(&state, &principal, &session_id)?;
+    if record.status != "active" {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "session_closed",
+            "Session is closed.",
+        ));
+    }
+
+    let user_text = body.text.trim().to_string();
+    if user_text.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "'text' must be a non-empty string.",
+        ));
+    }
+
+    let sensitivity = authorize_turn_intent(&principal, &user_text, &body.intent)?;
+    let accept_sse = headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"));
+    let wants_stream = body.stream || accept_sse;
+
+    let shared_excerpts = if record.shared_context_channels.is_empty() {
+        Vec::new()
+    } else {
+        let allowed = validate_shared_context_channels(&principal, &record.shared_context_channels)?;
+        state
+            .store
+            .get_authorized_context_excerpts(
+                &principal.subject,
+                &allowed,
+                principal.has_scope("personal:read"),
+                3,
+            )
+            .map_err(|e| {
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "store_error", e.to_string())
+            })?
+    };
+
+    let agent_cfg = &state.config.agents[&record.agent];
+    let prompt = build_adapter_prompt(
+        &user_text,
+        sensitivity,
+        agent_cfg.read_only_guardrail,
+        &shared_excerpts,
+    );
+
+    let turn_id = random_id("turn");
+    let cancel = state.acquire_turn(&record.session_id, turn_id.clone())?;
+    let adapter = Arc::clone(&state.adapters[&record.agent]);
+
+    let request = TurnRequest {
+        turn_id: turn_id.clone(),
+        session_id: record.session_id.clone(),
+        channel: record.channel.clone(),
+        prompt,
+        raw_user_text: user_text,
+        sensitivity,
+        backend_session_id: record.backend_session_id.clone(),
+        timeout_seconds: state.config.server.turn_timeout_seconds,
+    };
+
+    if wants_stream {
+        Ok(execute_streaming_turn(state, principal, record, adapter, request, cancel).into_response())
+    } else {
+        let json_resp =
+            execute_json_turn(state, principal, record, adapter, request, cancel).await?;
+        Ok(json_resp.into_response())
+    }
+}
+
+async fn execute_json_turn(
+    state: Arc<GatewayState>,
+    principal: TokenPrincipal,
+    record: SessionRecord,
+    adapter: Arc<dyn AgentAdapter>,
+    request: TurnRequest,
+    cancel: CancellationToken,
+) -> Result<Json<Value>, ApiError> {
+    let started = Instant::now();
+    let result = adapter.run_turn(request.clone(), cancel, None).await;
+    state.release_turn(&record.session_id, &request.turn_id);
+
+    let result = result.map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "adapter_error", e.0))?;
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    if let Some(ref bsid) = result.backend_session_id {
+        let _ = state
+            .store
+            .update_backend_session_id(&record.session_id, bsid);
+    }
+    let _ = state.store.record_turn(TurnInsert {
+        turn_id: &request.turn_id,
+        session_id: &record.session_id,
+        subject: &principal.subject,
+        channel: &record.channel,
+        user_text: &request.raw_user_text,
+        reply_text: &result.text,
+        sensitivity: request.sensitivity.as_str(),
+        status: result.status,
+        interrupted: result.interrupted,
+        duration_ms,
+    });
+
+    Ok(Json(json!({
+        "turn_id": request.turn_id,
+        "session_id": record.session_id,
+        "status": result.status,
+        "text": result.text,
+        "sensitivity": request.sensitivity.as_str(),
+        "interrupted": result.interrupted,
+        "duration_ms": duration_ms,
+    })))
+}
+
+fn sse_event(name: &str, payload: &Value) -> Result<Event, Infallible> {
+    let data = serde_json::to_string(payload).unwrap_or_else(|_| "{}".into());
+    Ok(Event::default().event(name).data(data))
+}
+
+fn execute_streaming_turn(
+    state: Arc<GatewayState>,
+    principal: TokenPrincipal,
+    record: SessionRecord,
+    adapter: Arc<dyn AgentAdapter>,
+    request: TurnRequest,
+    cancel: CancellationToken,
+) -> impl IntoResponse {
+    let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+
+    tokio::spawn(async move {
+        let started = Instant::now();
+        let _ = sse_tx
+            .send(sse_event(
+                "turn.started",
+                &json!({
+                    "turn_id": request.turn_id,
+                    "session_id": record.session_id,
+                    "sensitivity": request.sensitivity.as_str(),
+                }),
+            ))
+            .await;
+
+        let (ev_tx, mut ev_rx) = mpsc::channel::<TurnEvent>(64);
+        let forward_tx = sse_tx.clone();
+        let forward_turn_id = request.turn_id.clone();
+        let forward_cancel = cancel.clone();
+        let forwarder = tokio::spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                let mut payload = ev.payload;
+                if let Value::Object(ref mut map) = payload {
+                    map.insert("turn_id".into(), json!(forward_turn_id));
+                }
+                if forward_tx.send(sse_event(ev.event_type, &payload)).await.is_err() {
+                    forward_cancel.cancel();
+                    break;
+                }
+            }
+        });
+
+        let result = adapter.run_turn(request.clone(), cancel, Some(ev_tx)).await;
+        let _ = forwarder.await;
+        state.release_turn(&record.session_id, &request.turn_id);
+
+        match result {
+            Ok(res) => {
+                let duration_ms = started.elapsed().as_millis() as u64;
+                if let Some(ref bsid) = res.backend_session_id {
+                    let _ = state
+                        .store
+                        .update_backend_session_id(&record.session_id, bsid);
+                }
+                let _ = state.store.record_turn(TurnInsert {
+                    turn_id: &request.turn_id,
+                    session_id: &record.session_id,
+                    subject: &principal.subject,
+                    channel: &record.channel,
+                    user_text: &request.raw_user_text,
+                    reply_text: &res.text,
+                    sensitivity: request.sensitivity.as_str(),
+                    status: res.status,
+                    interrupted: res.interrupted,
+                    duration_ms,
+                });
+                let terminal = if res.interrupted {
+                    "turn.interrupted"
+                } else {
+                    "turn.completed"
+                };
+                let _ = sse_tx
+                    .send(sse_event(
+                        terminal,
+                        &json!({
+                            "turn_id": request.turn_id,
+                            "session_id": record.session_id,
+                            "status": res.status,
+                            "text": res.text,
+                            "sensitivity": request.sensitivity.as_str(),
+                            "interrupted": res.interrupted,
+                            "duration_ms": duration_ms,
+                        }),
+                    ))
+                    .await;
+            }
+            Err(err) => {
+                let _ = sse_tx
+                    .send(sse_event(
+                        "turn.error",
+                        &json!({
+                            "turn_id": request.turn_id,
+                            "code": "adapter_error",
+                            "message": err.0,
+                        }),
+                    ))
+                    .await;
+            }
+        }
+    });
+
+    Sse::new(ReceiverStream::new(sse_rx)).keep_alive(KeepAlive::default())
+}

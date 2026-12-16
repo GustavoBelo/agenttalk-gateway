@@ -1,0 +1,64 @@
+//! Pluggable agent adapters (Hermes, Mock, and future backends).
+
+pub mod hermes;
+pub mod mock;
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde_json::Value;
+use thiserror::Error;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{AdapterKind, AgentConfig};
+use crate::policy::Sensitivity;
+
+#[derive(Debug, Error)]
+#[error("{0}")]
+pub struct AdapterError(pub String);
+
+#[derive(Debug, Clone)]
+pub struct TurnRequest {
+    pub turn_id: String,
+    pub session_id: String,
+    pub channel: String,
+    pub prompt: String,
+    pub raw_user_text: String,
+    pub sensitivity: Sensitivity,
+    pub backend_session_id: Option<String>,
+    pub timeout_seconds: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnEvent {
+    pub event_type: &'static str,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnResult {
+    pub text: String,
+    pub backend_session_id: Option<String>,
+    pub interrupted: bool,
+    pub status: &'static str,
+}
+
+#[async_trait]
+pub trait AgentAdapter: Send + Sync {
+    fn supports_interrupt(&self) -> bool;
+
+    async fn run_turn(
+        &self,
+        request: TurnRequest,
+        cancel: CancellationToken,
+        events_tx: Option<mpsc::Sender<TurnEvent>>,
+    ) -> Result<TurnResult, AdapterError>;
+}
+
+pub fn build_adapter(config: &AgentConfig) -> Arc<dyn AgentAdapter> {
+    match config.adapter {
+        AdapterKind::Hermes => Arc::new(hermes::HermesAdapter::new(config.clone())),
+        AdapterKind::Mock => Arc::new(mock::MockAdapter::new(config.clone())),
+    }
+}
