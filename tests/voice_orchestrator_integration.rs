@@ -27,7 +27,7 @@ use agenttalk_gateway::config::{
     AdapterKind, AgentConfig, AgentVoiceConfig, AiStudioBackendConfig, CodexLiveConfig,
     CodexTransport, GatewayConfig, GeminiBackendKind, GeminiPricingConfig, GeminiVoiceConfig,
     HermesTransport, ServerConfig, SpendBudgetConfig, SpendPeriod, TokenPrincipal,
-    VertexBackendConfig, VoiceConfig,
+    VertexBackendConfig, VoiceConfig, WebConfig,
 };
 use agenttalk_gateway::server::{GatewayState, build_router};
 
@@ -71,6 +71,7 @@ fn build_gateway(tmp: &TempDir, voice: VoiceConfig) -> Arc<GatewayState> {
     let owner = TokenPrincipal {
         client_id: "voice-owner".into(),
         subject: "owner".into(),
+        display_name: None,
         token: "tok-orch".into(),
         channel: "voice-desktop".into(),
         agent: "assistant".into(),
@@ -89,8 +90,10 @@ fn build_gateway(tmp: &TempDir, voice: VoiceConfig) -> Arc<GatewayState> {
             turn_timeout_seconds: 10.0,
         },
         voice,
+        web: WebConfig::default(),
         agents,
         tokens: vec![owner],
+        web_users: vec![],
     };
     GatewayState::new(cfg).unwrap()
 }

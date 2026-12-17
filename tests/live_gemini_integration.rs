@@ -23,7 +23,7 @@ use tokio_tungstenite::{accept_hdr_async, connect_async};
 use agenttalk_gateway::config::{
     AdapterKind, AgentConfig, AgentVoiceConfig, AiStudioBackendConfig, GatewayConfig,
     GeminiBackendKind, GeminiPricingConfig, GeminiVoiceConfig, HermesTransport, ServerConfig,
-    SpendBudgetConfig, SpendPeriod, TokenPrincipal, VertexBackendConfig, VoiceConfig,
+    SpendBudgetConfig, SpendPeriod, TokenPrincipal, VertexBackendConfig, VoiceConfig, WebConfig,
 };
 use agenttalk_gateway::server::{GatewayState, build_router};
 use agenttalk_gateway::voice::gcp_auth::GcpTokenProvider;
@@ -63,6 +63,7 @@ fn build_test_gateway(tmp: &TempDir, voice: VoiceConfig, mock_delay_ms: u64) -> 
     let owner = TokenPrincipal {
         client_id: "voice-owner".into(),
         subject: "owner".into(),
+        display_name: None,
         token: "tok-owner".into(),
         channel: "voice-desktop".into(),
         agent: "assistant".into(),
@@ -75,6 +76,7 @@ fn build_test_gateway(tmp: &TempDir, voice: VoiceConfig, mock_delay_ms: u64) -> 
     let guest = TokenPrincipal {
         client_id: "voice-guest".into(),
         subject: "guest".into(),
+        display_name: None,
         token: "tok-guest".into(),
         channel: "guest-voice".into(),
         agent: "assistant".into(),
@@ -93,8 +95,10 @@ fn build_test_gateway(tmp: &TempDir, voice: VoiceConfig, mock_delay_ms: u64) -> 
             turn_timeout_seconds: 10.0,
         },
         voice,
+        web: WebConfig::default(),
         agents,
         tokens: vec![owner, guest],
+        web_users: vec![],
     };
     GatewayState::new(cfg).unwrap()
 }

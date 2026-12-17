@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 
 use agenttalk_gateway::config::{
     AdapterKind, AgentConfig, AgentVoiceConfig, CodexLiveConfig, CodexTransport, GatewayConfig,
-    HermesTransport, ServerConfig, TokenPrincipal, VoiceConfig,
+    HermesTransport, ServerConfig, TokenPrincipal, VoiceConfig, WebConfig,
 };
 use agenttalk_gateway::server::GatewayState;
 use agenttalk_gateway::voice::codex_live::{
@@ -136,6 +136,7 @@ fn owner() -> TokenPrincipal {
     TokenPrincipal {
         client_id: "voice-owner".into(),
         subject: "owner".into(),
+        display_name: None,
         token: "tok-owner".into(),
         channel: "voice-desktop".into(),
         agent: "assistant".into(),
@@ -188,8 +189,10 @@ fn build_gateway(tmp: &TempDir, codex: CodexLiveConfig, mock_delay_ms: u64) -> A
             codex_live: codex,
             ..VoiceConfig::default()
         },
+        web: WebConfig::default(),
         agents,
         tokens: vec![owner()],
+        web_users: vec![],
     };
     GatewayState::new(cfg).unwrap()
 }

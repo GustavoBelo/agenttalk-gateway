@@ -14,7 +14,7 @@ use agenttalk_gateway::config::{
     AdapterKind, AgentConfig, AgentVoiceConfig, AiStudioBackendConfig, CodexLiveConfig,
     CodexTransport, GatewayConfig, GeminiBackendKind, GeminiPricingConfig, GeminiVoiceConfig,
     HermesTransport, ServerConfig, SpendBudgetConfig, SpendPeriod, TokenPrincipal,
-    VertexBackendConfig, VoiceConfig, VoiceEngineId, load_config,
+    VertexBackendConfig, VoiceConfig, VoiceEngineId, WebConfig, load_config,
 };
 use agenttalk_gateway::server::{GatewayState, build_router};
 use agenttalk_gateway::voice::meter::{
@@ -559,16 +559,19 @@ async fn voice_status_endpoint_requires_auth_and_never_leaks_secrets() {
             turn_timeout_seconds: 10.0,
         },
         voice,
+        web: WebConfig::default(),
         agents,
         tokens: vec![TokenPrincipal {
             client_id: "voice-1".into(),
             subject: "owner".into(),
+            display_name: None,
             token: "tok-status-test".into(),
             channel: "voice-desktop".into(),
             agent: "assistant".into(),
             scopes,
             allowed_context_sources: vec![],
         }],
+        web_users: vec![],
     };
 
     let state = GatewayState::new(cfg).unwrap();

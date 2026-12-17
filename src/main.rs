@@ -1,11 +1,13 @@
 //! CLI entrypoint for agenttalk-gateway.
 
+use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
 
+use agenttalk_gateway::auth::hash_password;
 use agenttalk_gateway::config::load_config;
 use agenttalk_gateway::server::{GatewayState, build_router};
 
@@ -40,6 +42,8 @@ enum Commands {
         #[arg(short, long)]
         config: PathBuf,
     },
+    /// Read a password from stdin and print an Argon2id PHC hash for [[web_users]].
+    HashPassword,
 }
 
 #[tokio::main]
@@ -49,11 +53,12 @@ async fn main() -> ExitCode {
         Commands::CheckConfig { config } => match load_config(&config) {
             Ok(cfg) => {
                 println!(
-                    "Config OK: bind={}:{} agents={} tokens={}",
+                    "Config OK: bind={}:{} agents={} tokens={} web_users={}",
                     cfg.server.host,
                     cfg.server.port,
                     cfg.agents.len(),
-                    cfg.tokens.len()
+                    cfg.tokens.len(),
+                    cfg.web_users.len(),
                 );
                 ExitCode::SUCCESS
             }
@@ -62,6 +67,29 @@ async fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Commands::HashPassword => {
+            let mut input = String::new();
+            let stdin = std::io::stdin();
+            if let Err(err) = stdin.lock().read_line(&mut input) {
+                eprintln!("Failed to read password from stdin: {err}");
+                return ExitCode::from(1);
+            }
+            let password = input.trim_end_matches(['\r', '\n']);
+            if password.is_empty() {
+                eprintln!("Password from stdin must not be empty.");
+                return ExitCode::from(2);
+            }
+            match hash_password(password) {
+                Ok(hash) => {
+                    println!("{hash}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         Commands::Serve { config, host, port } => {
             let mut cfg = match load_config(&config) {
                 Ok(c) => c,

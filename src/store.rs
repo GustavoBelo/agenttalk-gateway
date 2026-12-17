@@ -1,10 +1,11 @@
 //! Thread-safe SQLite session and authorized-context store with strict channel isolation.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use rand::RngCore;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -34,6 +35,33 @@ pub struct TurnInsert<'a> {
     pub status: &'a str,
     pub interrupted: bool,
     pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct WebSessionRecord {
+    pub token_hash: String,
+    pub username: String,
+    pub display_name: String,
+    pub subject: String,
+    pub agent: String,
+    pub channel: String,
+    pub scopes: BTreeSet<String>,
+    pub created_at: String,
+    pub expires_at: String,
+    pub last_seen_at: String,
+    pub user_agent: String,
+}
+
+pub struct WebSessionInsert<'a> {
+    pub token_hash: &'a str,
+    pub username: &'a str,
+    pub display_name: &'a str,
+    pub subject: &'a str,
+    pub agent: &'a str,
+    pub channel: &'a str,
+    pub scopes: &'a BTreeSet<String>,
+    pub ttl_days: u64,
+    pub user_agent: &'a str,
 }
 
 pub struct SessionStore {
@@ -95,7 +123,24 @@ impl SessionStore {
                  created_at TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_turns_subject_channel
-                 ON turns (subject, channel, created_at DESC);",
+                 ON turns (subject, channel, created_at DESC);
+             CREATE TABLE IF NOT EXISTS web_sessions (
+                 token_hash TEXT PRIMARY KEY,
+                 username TEXT NOT NULL,
+                 display_name TEXT NOT NULL,
+                 subject TEXT NOT NULL,
+                 agent TEXT NOT NULL,
+                 channel TEXT NOT NULL,
+                 scopes_json TEXT NOT NULL,
+                 created_at TEXT NOT NULL,
+                 expires_at TEXT NOT NULL,
+                 last_seen_at TEXT NOT NULL,
+                 user_agent TEXT NOT NULL DEFAULT ''
+             );
+             CREATE INDEX IF NOT EXISTS idx_web_sessions_expires
+                 ON web_sessions (expires_at);
+             CREATE INDEX IF NOT EXISTS idx_web_sessions_username
+                 ON web_sessions (username);",
         )?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -310,5 +355,112 @@ impl SessionStore {
                 (ch, format!("User: {u} | Reply: {r}"))
             })
             .collect())
+    }
+
+    fn row_to_web_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebSessionRecord> {
+        let scopes_json: String = row.get("scopes_json")?;
+        let scopes: BTreeSet<String> = serde_json::from_str(&scopes_json).unwrap_or_default();
+        Ok(WebSessionRecord {
+            token_hash: row.get("token_hash")?,
+            username: row.get("username")?,
+            display_name: row.get("display_name")?,
+            subject: row.get("subject")?,
+            agent: row.get("agent")?,
+            channel: row.get("channel")?,
+            scopes,
+            created_at: row.get("created_at")?,
+            expires_at: row.get("expires_at")?,
+            last_seen_at: row.get("last_seen_at")?,
+            user_agent: row.get("user_agent")?,
+        })
+    }
+
+    pub fn create_web_session(
+        &self,
+        entry: WebSessionInsert<'_>,
+    ) -> rusqlite::Result<WebSessionRecord> {
+        let now_dt = Utc::now();
+        let now = now_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let expires_at = (now_dt + Duration::days(entry.ttl_days as i64))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let scopes_vec: Vec<&String> = entry.scopes.iter().collect();
+        let scopes_json = serde_json::to_string(&scopes_vec).unwrap_or_else(|_| "[]".into());
+        let user_agent: String = entry.user_agent.trim().chars().take(256).collect();
+
+        let conn = self.conn.lock().expect("sqlite lock");
+        conn.execute(
+            "INSERT INTO web_sessions (
+                token_hash, username, display_name, subject, agent, channel,
+                scopes_json, created_at, expires_at, last_seen_at, user_agent
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                entry.token_hash,
+                entry.username,
+                entry.display_name,
+                entry.subject,
+                entry.agent,
+                entry.channel,
+                scopes_json,
+                now,
+                expires_at,
+                now,
+                user_agent,
+            ],
+        )?;
+        conn.query_row(
+            "SELECT * FROM web_sessions WHERE token_hash = ?1",
+            params![entry.token_hash],
+            Self::row_to_web_session,
+        )
+    }
+
+    pub fn get_valid_web_session(
+        &self,
+        token_hash: &str,
+    ) -> rusqlite::Result<Option<WebSessionRecord>> {
+        let now = utc_now();
+        let conn = self.conn.lock().expect("sqlite lock");
+        let record = conn
+            .query_row(
+                "SELECT * FROM web_sessions WHERE token_hash = ?1",
+                params![token_hash],
+                Self::row_to_web_session,
+            )
+            .optional()?;
+        let Some(mut rec) = record else {
+            return Ok(None);
+        };
+        if rec.expires_at <= now {
+            let _ = conn.execute(
+                "DELETE FROM web_sessions WHERE token_hash = ?1",
+                params![token_hash],
+            );
+            return Ok(None);
+        }
+        let _ = conn.execute(
+            "UPDATE web_sessions SET last_seen_at = ?1 WHERE token_hash = ?2",
+            params![now, token_hash],
+        );
+        rec.last_seen_at = now;
+        Ok(Some(rec))
+    }
+
+    pub fn delete_web_session(&self, token_hash: &str) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        let deleted = conn.execute(
+            "DELETE FROM web_sessions WHERE token_hash = ?1",
+            params![token_hash],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    pub fn purge_expired_web_sessions(&self) -> rusqlite::Result<usize> {
+        let now = utc_now();
+        let conn = self.conn.lock().expect("sqlite lock");
+        conn.execute(
+            "DELETE FROM web_sessions WHERE expires_at <= ?1",
+            params![now],
+        )
     }
 }

@@ -20,7 +20,7 @@ use agenttalk_gateway::auth::{
 };
 use agenttalk_gateway::config::{
     AdapterKind, AgentConfig, AgentVoiceConfig, GatewayConfig, HermesTransport, ServerConfig,
-    TokenPrincipal, VoiceConfig,
+    TokenPrincipal, VoiceConfig, WebConfig,
 };
 use agenttalk_gateway::policy::{
     Sensitivity, authorize_turn_intent, build_adapter_prompt, is_personal_query,
@@ -69,11 +69,13 @@ async fn spawn_test_server() -> (String, TempDir, tokio::task::JoinHandle<()>) {
             turn_timeout_seconds: 10.0,
         },
         voice: VoiceConfig::default(),
+        web: WebConfig::default(),
         agents,
         tokens: vec![
             TokenPrincipal {
                 client_id: "voice-owner".into(),
                 subject: "owner".into(),
+                display_name: None,
                 token: "tok-owner".into(),
                 channel: "voice-desktop".into(),
                 agent: "assistant".into(),
@@ -83,6 +85,7 @@ async fn spawn_test_server() -> (String, TempDir, tokio::task::JoinHandle<()>) {
             TokenPrincipal {
                 client_id: "cli-owner".into(),
                 subject: "owner".into(),
+                display_name: None,
                 token: "tok-cli".into(),
                 channel: "cli".into(),
                 agent: "assistant".into(),
@@ -92,6 +95,7 @@ async fn spawn_test_server() -> (String, TempDir, tokio::task::JoinHandle<()>) {
             TokenPrincipal {
                 client_id: "guest-no-personal".into(),
                 subject: "guest".into(),
+                display_name: None,
                 token: "tok-guest".into(),
                 channel: "guest-voice".into(),
                 agent: "assistant".into(),
@@ -101,6 +105,7 @@ async fn spawn_test_server() -> (String, TempDir, tokio::task::JoinHandle<()>) {
             TokenPrincipal {
                 client_id: "voice-slow".into(),
                 subject: "owner".into(),
+                display_name: None,
                 token: "tok-slow".into(),
                 channel: "voice-slow".into(),
                 agent: "slow".into(),
@@ -110,6 +115,7 @@ async fn spawn_test_server() -> (String, TempDir, tokio::task::JoinHandle<()>) {
             TokenPrincipal {
                 client_id: "voice-no-int".into(),
                 subject: "owner".into(),
+                display_name: None,
                 token: "tok-noint".into(),
                 channel: "voice-noint".into(),
                 agent: "no_interrupt".into(),
@@ -117,6 +123,7 @@ async fn spawn_test_server() -> (String, TempDir, tokio::task::JoinHandle<()>) {
                 allowed_context_sources: vec![],
             },
         ],
+        web_users: vec![],
     };
 
     let state = GatewayState::new(cfg).expect("gateway state");
@@ -134,6 +141,7 @@ fn auth_policy_and_channel_isolation() {
     let owner = TokenPrincipal {
         client_id: "voice-1".into(),
         subject: "user-a".into(),
+        display_name: None,
         token: "tok-voice".into(),
         channel: "voice-desktop".into(),
         agent: "assistant".into(),
@@ -143,6 +151,7 @@ fn auth_policy_and_channel_isolation() {
     let guest = TokenPrincipal {
         client_id: "guest-1".into(),
         subject: "user-a".into(),
+        display_name: None,
         token: "tok-guest".into(),
         channel: "guest-cli".into(),
         agent: "assistant".into(),

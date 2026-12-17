@@ -521,9 +521,64 @@ pub struct AgentConfig {
 }
 
 #[derive(Debug, Clone)]
+pub struct WebConfig {
+    pub enabled: bool,
+    pub cookie_secure: bool,
+    pub session_ttl_days: u64,
+    pub app_title: String,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cookie_secure: true,
+            session_ttl_days: 30,
+            app_title: "AgentTalk Voice".into(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct WebUserConfig {
+    pub username: String,
+    pub display_name: String,
+    pub password_hash: String,
+    pub subject: String,
+    pub agent: String,
+    pub channel: String,
+    pub scopes: BTreeSet<String>,
+    pub allowed_context_sources: Vec<String>,
+}
+
+// Manual Debug so `{:?}` of GatewayConfig never prints password hashes.
+impl std::fmt::Debug for WebUserConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebUserConfig")
+            .field("username", &self.username)
+            .field("display_name", &self.display_name)
+            .field(
+                "password_hash",
+                &if self.password_hash.is_empty() {
+                    "<unset>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("subject", &self.subject)
+            .field("agent", &self.agent)
+            .field("channel", &self.channel)
+            .field("scopes", &self.scopes)
+            .field("allowed_context_sources", &self.allowed_context_sources)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct TokenPrincipal {
     pub client_id: String,
     pub subject: String,
+    pub display_name: Option<String>,
     pub token: String,
     pub channel: String,
     pub agent: String,
@@ -538,14 +593,24 @@ impl TokenPrincipal {
         }
         self.scopes.contains(scope)
     }
+
+    pub fn speaker_label(&self) -> &str {
+        self.display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.subject.as_str())
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
     pub server: ServerConfig,
     pub voice: VoiceConfig,
+    pub web: WebConfig,
     pub agents: BTreeMap<String, AgentConfig>,
     pub tokens: Vec<TokenPrincipal>,
+    pub web_users: Vec<WebUserConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -555,9 +620,21 @@ struct RawConfig {
     #[serde(default)]
     voice: Option<RawVoiceConfig>,
     #[serde(default)]
+    web: Option<RawWebConfig>,
+    #[serde(default)]
     agents: BTreeMap<String, RawAgentConfig>,
     #[serde(default)]
     tokens: Vec<RawTokenConfig>,
+    #[serde(default)]
+    web_users: Vec<RawWebUserConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawWebConfig {
+    enabled: Option<bool>,
+    cookie_secure: Option<bool>,
+    session_ttl_days: Option<u64>,
+    app_title: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -691,12 +768,26 @@ struct RawAgentConfig {
 struct RawTokenConfig {
     client_id: String,
     subject: String,
+    display_name: Option<String>,
     token_env: Option<String>,
     token: Option<String>,
     channel: String,
     agent: String,
     #[serde(default)]
     scopes: Vec<String>,
+    #[serde(default)]
+    allowed_context_sources: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawWebUserConfig {
+    username: String,
+    display_name: String,
+    password_hash: String,
+    subject: String,
+    agent: String,
+    channel: Option<String>,
+    scopes: Option<Vec<String>>,
     #[serde(default)]
     allowed_context_sources: Vec<String>,
 }
@@ -1143,6 +1234,35 @@ fn parse_voice_config(
     Ok(cfg)
 }
 
+fn parse_web_config(raw_opt: Option<RawWebConfig>) -> Result<WebConfig, ConfigError> {
+    let mut cfg = WebConfig::default();
+    let Some(raw) = raw_opt else {
+        return Ok(cfg);
+    };
+    if let Some(enabled) = raw.enabled {
+        cfg.enabled = enabled;
+    }
+    if let Some(cookie_secure) = raw.cookie_secure {
+        cfg.cookie_secure = cookie_secure;
+    }
+    if let Some(ttl) = raw.session_ttl_days {
+        if ttl == 0 || ttl > 3650 {
+            return Err(ConfigError::Validation(
+                "web.session_ttl_days must be between 1 and 3650".into(),
+            ));
+        }
+        cfg.session_ttl_days = ttl;
+    }
+    if let Some(title) = raw
+        .app_title
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        cfg.app_title = title;
+    }
+    Ok(cfg)
+}
+
 pub fn load_config(path: impl AsRef<Path>) -> Result<GatewayConfig, ConfigError> {
     let config_path = path.as_ref();
     if !config_path.is_file() {
@@ -1179,6 +1299,7 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<GatewayConfig, ConfigError>
     };
 
     let voice = parse_voice_config(raw.voice, base_dir)?;
+    let web = parse_web_config(raw.web)?;
 
     if raw.agents.is_empty() {
         return Err(ConfigError::Validation(
@@ -1315,9 +1436,9 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<GatewayConfig, ConfigError>
         );
     }
 
-    if raw.tokens.is_empty() {
+    if raw.tokens.is_empty() && raw.web_users.is_empty() {
         return Err(ConfigError::Validation(
-            "At least one [[tokens]] entry is required".into(),
+            "At least one [[tokens]] or [[web_users]] entry is required".into(),
         ));
     }
 
@@ -1327,6 +1448,10 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<GatewayConfig, ConfigError>
     for (idx, entry) in raw.tokens.into_iter().enumerate() {
         let client_id = entry.client_id.trim().to_string();
         let subject = entry.subject.trim().to_string();
+        let display_name = entry
+            .display_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let channel = entry.channel.trim().to_string();
         let agent = entry.agent.trim().to_string();
         if client_id.is_empty() || subject.is_empty() || channel.is_empty() || agent.is_empty() {
@@ -1381,6 +1506,7 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<GatewayConfig, ConfigError>
         tokens.push(TokenPrincipal {
             client_id,
             subject,
+            display_name,
             token: token_val,
             channel,
             agent,
@@ -1389,11 +1515,84 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<GatewayConfig, ConfigError>
         });
     }
 
+    let mut web_users = Vec::with_capacity(raw.web_users.len());
+    let mut seen_usernames = BTreeSet::new();
+
+    for (idx, entry) in raw.web_users.into_iter().enumerate() {
+        let username = entry.username.trim().to_string();
+        let display_name = entry.display_name.trim().to_string();
+        let password_hash = entry.password_hash.trim().to_string();
+        let subject = entry.subject.trim().to_string();
+        let agent = entry.agent.trim().to_string();
+        let channel = entry
+            .channel
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "voice-web".into());
+
+        if username.is_empty()
+            || display_name.is_empty()
+            || password_hash.is_empty()
+            || subject.is_empty()
+            || agent.is_empty()
+        {
+            return Err(ConfigError::Validation(format!(
+                "web_users[{idx}] requires username, display_name, password_hash, subject, and agent"
+            )));
+        }
+        if !seen_usernames.insert(username.to_ascii_lowercase()) {
+            return Err(ConfigError::Validation(format!(
+                "Duplicate web_users username: '{username}'"
+            )));
+        }
+        if !agents.contains_key(&agent) {
+            return Err(ConfigError::Validation(format!(
+                "web_users[{idx}] ('{username}') references unknown agent '{agent}'"
+            )));
+        }
+        let parsed_hash = argon2::PasswordHash::new(&password_hash).map_err(|e| {
+            ConfigError::Validation(format!(
+                "web_users[{idx}] ('{username}') has invalid password_hash: {e}"
+            ))
+        })?;
+        if parsed_hash.algorithm.as_str() != "argon2id" {
+            return Err(ConfigError::Validation(format!(
+                "web_users[{idx}] ('{username}') password_hash must use argon2id"
+            )));
+        }
+
+        let raw_scopes = entry
+            .scopes
+            .unwrap_or_else(|| vec!["session:chat".into(), "personal:read".into()]);
+        let mut scopes = BTreeSet::new();
+        for scope in clean_list(raw_scopes) {
+            if !VALID_SCOPES.contains(&scope.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "Unknown scope '{scope}' for web user '{username}'"
+                )));
+            }
+            scopes.insert(scope);
+        }
+
+        web_users.push(WebUserConfig {
+            username,
+            display_name,
+            password_hash,
+            subject,
+            agent,
+            channel,
+            scopes,
+            allowed_context_sources: clean_list(entry.allowed_context_sources),
+        });
+    }
+
     Ok(GatewayConfig {
         server,
         voice,
+        web,
         agents,
         tokens,
+        web_users,
     })
 }
 
@@ -1514,5 +1713,83 @@ scopes = ["session:chat"]
         );
         let cfg = load_config(&ok).unwrap();
         assert_eq!(cfg.voice.gemini.pricing.audio_output_per_1m_usd, 12.5);
+    }
+
+    #[test]
+    fn web_config_and_users_parse_defaults_and_redact_hash() {
+        let hash = crate::auth::hash_password("test-pass-123").unwrap();
+        let (_tmp, path) = write_cfg(&format!(
+            r#"
+[web]
+enabled = true
+cookie_secure = false
+session_ttl_days = 14
+app_title = "Household Voice"
+
+[[web_users]]
+username = "alice"
+display_name = "Alice"
+password_hash = "{hash}"
+subject = "alice"
+agent = "assistant"
+"#
+        ));
+        let cfg = load_config(&path).unwrap();
+        assert!(cfg.web.enabled);
+        assert!(!cfg.web.cookie_secure);
+        assert_eq!(cfg.web.session_ttl_days, 14);
+        assert_eq!(cfg.web.app_title, "Household Voice");
+        assert_eq!(cfg.web_users.len(), 1);
+        assert_eq!(cfg.web_users[0].channel, "voice-web");
+        assert!(cfg.web_users[0].scopes.contains("session:chat"));
+        assert!(cfg.web_users[0].scopes.contains("personal:read"));
+        let dbg = format!("{:?}", cfg.web_users[0]);
+        assert!(!dbg.contains(&hash));
+        assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn web_users_reject_duplicate_username_and_bad_hash() {
+        let hash = crate::auth::hash_password("secret").unwrap();
+        let (_tmp, dup) = write_cfg(&format!(
+            r#"
+[[web_users]]
+username = "alice"
+display_name = "Alice"
+password_hash = "{hash}"
+subject = "alice"
+agent = "assistant"
+
+[[web_users]]
+username = "ALICE"
+display_name = "Alice 2"
+password_hash = "{hash}"
+subject = "alice2"
+agent = "assistant"
+"#
+        ));
+        assert!(
+            load_config(&dup)
+                .unwrap_err()
+                .to_string()
+                .contains("Duplicate web_users username")
+        );
+
+        let (_tmp2, bad) = write_cfg(
+            r#"
+[[web_users]]
+username = "bob"
+display_name = "Bob"
+password_hash = "not-a-phc-hash"
+subject = "bob"
+agent = "assistant"
+"#,
+        );
+        assert!(
+            load_config(&bad)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid password_hash")
+        );
     }
 }

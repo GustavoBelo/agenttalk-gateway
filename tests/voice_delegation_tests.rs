@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use agenttalk_gateway::config::{
     AdapterKind, AgentConfig, AgentVoiceConfig, GatewayConfig, HermesTransport, ServerConfig,
-    TokenPrincipal, VoiceConfig,
+    TokenPrincipal, VoiceConfig, WebConfig,
 };
 use agenttalk_gateway::policy::Sensitivity;
 use agenttalk_gateway::server::GatewayState;
@@ -113,6 +113,7 @@ fn build_state(mock_delay_ms: u64) -> (Arc<GatewayState>, TokenPrincipal, TokenP
     let owner = TokenPrincipal {
         client_id: "voice-owner".into(),
         subject: "owner".into(),
+        display_name: None,
         token: "tok-owner".into(),
         channel: "voice-desktop".into(),
         agent: "assistant".into(),
@@ -125,6 +126,7 @@ fn build_state(mock_delay_ms: u64) -> (Arc<GatewayState>, TokenPrincipal, TokenP
     let guest = TokenPrincipal {
         client_id: "voice-guest".into(),
         subject: "guest".into(),
+        display_name: None,
         token: "tok-guest".into(),
         channel: "guest-voice".into(),
         agent: "assistant".into(),
@@ -143,8 +145,10 @@ fn build_state(mock_delay_ms: u64) -> (Arc<GatewayState>, TokenPrincipal, TokenP
             turn_timeout_seconds: 10.0,
         },
         voice: VoiceConfig::default(),
+        web: WebConfig::default(),
         agents,
         tokens: vec![owner.clone(), guest.clone()],
+        web_users: vec![],
     };
     let state = GatewayState::new(cfg).unwrap();
     (state, owner, guest, tmp)

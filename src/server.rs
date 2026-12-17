@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -20,12 +20,16 @@ use tokio_util::sync::CancellationToken;
 use crate::VERSION;
 use crate::adapters::{AgentAdapter, TurnEvent, TurnRequest, build_adapter};
 use crate::auth::{
-    ApiError, Authenticator, require_channel_access, require_scope, require_session_ownership,
-    validate_shared_context_channels,
+    ApiError, Authenticator, LoginRateLimiter, build_clear_session_cookie, build_session_cookie,
+    extract_session_cookie, generate_session_token, hash_session_token, require_channel_access,
+    require_scope, require_session_ownership, validate_shared_context_channels, verify_password,
+    verify_password_dummy,
 };
 use crate::config::{GatewayConfig, GeminiBackendKind, TokenPrincipal};
 use crate::policy::{authorize_turn_intent, build_adapter_prompt};
-use crate::store::{SessionRecord, SessionStore, TurnInsert, random_id};
+use crate::store::{
+    SessionRecord, SessionStore, TurnInsert, WebSessionInsert, WebSessionRecord, random_id,
+};
 use crate::voice::meter::VoiceMeter;
 use crate::voice::orchestrator::EngineOrchestrator;
 
@@ -38,6 +42,7 @@ struct ActiveTurn {
 pub struct GatewayState {
     pub config: GatewayConfig,
     pub authenticator: Authenticator,
+    pub login_limiter: LoginRateLimiter,
     pub store: SessionStore,
     pub voice_meter: VoiceMeter,
     pub voice_orchestrator: EngineOrchestrator,
@@ -51,6 +56,7 @@ impl GatewayState {
         let voice_meter = VoiceMeter::open(&config.server.state_db)?;
         let voice_orchestrator = EngineOrchestrator::new();
         let authenticator = Authenticator::new(config.tokens.clone());
+        let login_limiter = LoginRateLimiter::default();
         let adapters = config
             .agents
             .iter()
@@ -59,12 +65,90 @@ impl GatewayState {
         Ok(Arc::new(Self {
             config,
             authenticator,
+            login_limiter,
             store,
             voice_meter,
             voice_orchestrator,
             adapters,
             active_turns: Mutex::new(HashMap::new()),
         }))
+    }
+
+    pub fn authenticate_cookie_session(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<(WebSessionRecord, TokenPrincipal), ApiError> {
+        let raw_token = extract_session_cookie(headers).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Missing session cookie.",
+            )
+        })?;
+        let token_hash = hash_session_token(&raw_token);
+        let session = self
+            .store
+            .get_valid_web_session(&token_hash)
+            .map_err(|e| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "store_error",
+                    e.to_string(),
+                )
+            })?
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "Invalid or expired session.",
+                )
+            })?;
+
+        let user_cfg = self
+            .config
+            .web_users
+            .iter()
+            .find(|u| u.username.eq_ignore_ascii_case(&session.username))
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "Web user is no longer configured.",
+                )
+            })?;
+        if !self.config.agents.contains_key(&session.agent) {
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Session agent is no longer configured.",
+            ));
+        }
+
+        let principal = TokenPrincipal {
+            client_id: format!("web:{}", session.username),
+            subject: session.subject.clone(),
+            display_name: Some(session.display_name.clone()),
+            token: String::new(),
+            channel: session.channel.clone(),
+            agent: session.agent.clone(),
+            scopes: session.scopes.clone(),
+            allowed_context_sources: user_cfg.allowed_context_sources.clone(),
+        };
+        Ok((session, principal))
+    }
+
+    /// Authenticates either a Bearer token (`Authorization` header) or a valid `agenttalk_session`
+    /// web session cookie.
+    pub fn authenticate_request(&self, headers: &HeaderMap) -> Result<TokenPrincipal, ApiError> {
+        if let Some(auth) = auth_header(headers) {
+            return self.authenticator.authenticate(Some(auth));
+        }
+        if extract_session_cookie(headers).is_some() {
+            return self
+                .authenticate_cookie_session(headers)
+                .map(|(_, principal)| principal);
+        }
+        self.authenticator.authenticate(None)
     }
 
     pub fn cancel_all(&self) {
@@ -157,6 +241,9 @@ impl GatewayState {
 pub fn build_router(state: Arc<GatewayState>) -> Router {
     Router::new()
         .route("/healthz", get(handle_healthz))
+        .route("/v1/web/login", post(handle_web_login))
+        .route("/v1/web/me", get(handle_web_me))
+        .route("/v1/web/logout", post(handle_web_logout))
         .route("/v1/capabilities", get(handle_capabilities))
         .route("/v1/voice/status", get(handle_voice_status))
         .route("/v1/sessions", post(handle_create_or_resume_session))
@@ -224,11 +311,160 @@ async fn handle_healthz(State(state): State<Arc<GatewayState>>) -> Json<Value> {
     }))
 }
 
+#[derive(Debug, Deserialize)]
+struct WebLoginBody {
+    username: String,
+    password: String,
+}
+
+async fn handle_web_login(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Json(body): Json<WebLoginBody>,
+) -> Result<Response, ApiError> {
+    let username = body.username.trim().to_string();
+    if username.is_empty() || body.password.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid_credentials",
+            "Invalid username or password.",
+        ));
+    }
+
+    if !state.login_limiter.check_and_record(&username) {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many login attempts. Try again in a minute.",
+        ));
+    }
+
+    let matched_user = state
+        .config
+        .web_users
+        .iter()
+        .find(|u| u.username.eq_ignore_ascii_case(&username))
+        .cloned();
+
+    let password = body.password;
+    let verified = match matched_user.as_ref() {
+        Some(user) => {
+            let hash = user.password_hash.clone();
+            tokio::task::spawn_blocking(move || verify_password(&password, &hash))
+                .await
+                .unwrap_or(false)
+        }
+        None => {
+            let _ = tokio::task::spawn_blocking(move || verify_password_dummy(&password)).await;
+            false
+        }
+    };
+
+    let Some(user) = matched_user.filter(|_| verified) else {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid_credentials",
+            "Invalid username or password.",
+        ));
+    };
+
+    let raw_token = generate_session_token();
+    let token_hash = hash_session_token(&raw_token);
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let ttl_days = state.config.web.session_ttl_days;
+
+    let _ = state.store.purge_expired_web_sessions();
+    state
+        .store
+        .create_web_session(WebSessionInsert {
+            token_hash: &token_hash,
+            username: &user.username,
+            display_name: &user.display_name,
+            subject: &user.subject,
+            agent: &user.agent,
+            channel: &user.channel,
+            scopes: &user.scopes,
+            ttl_days,
+            user_agent,
+        })
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                e.to_string(),
+            )
+        })?;
+
+    let max_age_secs = ttl_days.saturating_mul(86_400);
+    let cookie = build_session_cookie(&raw_token, max_age_secs, state.config.web.cookie_secure);
+
+    let mut resp = Json(json!({
+        "username": user.username,
+        "display_name": user.display_name,
+        "subject": user.subject,
+        "agent": user.agent,
+        "channel": user.channel,
+    }))
+    .into_response();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, val);
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+async fn handle_web_me(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let (session, _principal) = state.authenticate_cookie_session(&headers)?;
+    let mut resp = Json(json!({
+        "username": session.username,
+        "display_name": session.display_name,
+        "subject": session.subject,
+        "agent": session.agent,
+        "channel": session.channel,
+        "app_title": state.config.web.app_title,
+    }))
+    .into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+async fn handle_web_logout(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if let Some(raw_token) = extract_session_cookie(&headers) {
+        let token_hash = hash_session_token(&raw_token);
+        state.store.delete_web_session(&token_hash).map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                e.to_string(),
+            )
+        })?;
+    }
+    let clear_cookie = build_clear_session_cookie(state.config.web.cookie_secure);
+    let mut resp = Json(json!({ "ok": true })).into_response();
+    if let Ok(val) = HeaderValue::from_str(&clear_cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, val);
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
 async fn handle_capabilities(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let principal = state.authenticator.authenticate(auth_header(&headers))?;
+    let principal = state.authenticate_request(&headers)?;
     let adapter = &state.adapters[&principal.agent];
     let scopes: Vec<&String> = principal.scopes.iter().collect();
     Ok(Json(json!({
@@ -251,7 +487,7 @@ async fn handle_voice_status(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let principal = state.authenticator.authenticate(auth_header(&headers))?;
+    let principal = state.authenticate_request(&headers)?;
     require_scope(&principal, "session:chat", None)?;
 
     let agent_cfg = &state.config.agents[&principal.agent];
@@ -384,7 +620,7 @@ async fn handle_create_or_resume_session(
     headers: HeaderMap,
     body: Option<Json<SessionRequestBody>>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let principal = state.authenticator.authenticate(auth_header(&headers))?;
+    let principal = state.authenticate_request(&headers)?;
     require_scope(&principal, "session:chat", None)?;
     let req = body.map(|Json(v)| v).unwrap_or_default();
 
@@ -472,7 +708,7 @@ async fn handle_get_session(
     Path(session_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let principal = state.authenticator.authenticate(auth_header(&headers))?;
+    let principal = state.authenticate_request(&headers)?;
     require_scope(&principal, "session:chat", None)?;
     let record = load_owned_session(&state, &principal, &session_id)?;
     Ok(Json(state.format_session(&record, &principal, None)))
@@ -483,7 +719,7 @@ async fn handle_delete_session(
     Path(session_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let principal = state.authenticator.authenticate(auth_header(&headers))?;
+    let principal = state.authenticate_request(&headers)?;
     require_scope(&principal, "session:chat", None)?;
     let record = load_owned_session(&state, &principal, &session_id)?;
     if let Some(active) = state.get_active_turn(&record.session_id) {
@@ -515,7 +751,7 @@ async fn handle_interrupt(
     headers: HeaderMap,
     body: Option<Json<InterruptBody>>,
 ) -> Result<Json<Value>, ApiError> {
-    let principal = state.authenticator.authenticate(auth_header(&headers))?;
+    let principal = state.authenticate_request(&headers)?;
     require_scope(&principal, "session:interrupt", None)?;
     let record = load_owned_session(&state, &principal, &session_id)?;
     let adapter = &state.adapters[&record.agent];
@@ -583,7 +819,7 @@ async fn handle_turn(
     headers: HeaderMap,
     Json(body): Json<TurnBody>,
 ) -> Result<Response, ApiError> {
-    let principal = state.authenticator.authenticate(auth_header(&headers))?;
+    let principal = state.authenticate_request(&headers)?;
     require_scope(&principal, "session:chat", None)?;
     let record = load_owned_session(&state, &principal, &session_id)?;
     if record.status != "active" {

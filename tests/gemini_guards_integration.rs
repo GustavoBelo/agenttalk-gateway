@@ -20,7 +20,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use agenttalk_gateway::config::{
     AdapterKind, AgentConfig, AgentVoiceConfig, AiStudioBackendConfig, GatewayConfig,
     GeminiBackendKind, GeminiPricingConfig, GeminiVoiceConfig, HermesTransport, ServerConfig,
-    SpendBudgetConfig, SpendPeriod, TokenPrincipal, VoiceConfig,
+    SpendBudgetConfig, SpendPeriod, TokenPrincipal, VoiceConfig, WebConfig,
 };
 use agenttalk_gateway::server::GatewayState;
 use agenttalk_gateway::voice::delegation::TranscriptRingBuffer;
@@ -34,6 +34,7 @@ fn owner() -> TokenPrincipal {
     TokenPrincipal {
         client_id: "voice-owner".into(),
         subject: "owner".into(),
+        display_name: None,
         token: "tok-owner".into(),
         channel: "voice-desktop".into(),
         agent: "assistant".into(),
@@ -83,8 +84,10 @@ fn build_gateway(tmp: &TempDir, voice: VoiceConfig) -> Arc<GatewayState> {
             turn_timeout_seconds: 10.0,
         },
         voice,
+        web: WebConfig::default(),
         agents,
         tokens: vec![owner()],
+        web_users: vec![],
     };
     GatewayState::new(cfg).unwrap()
 }

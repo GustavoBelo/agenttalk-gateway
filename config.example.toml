@@ -134,3 +134,32 @@ channel = "guest-cli"
 agent = "assistant"
 scopes = ["session:chat"]
 allowed_context_sources = []
+
+# Embedded Voice Live PWA & per-device cookie authentication (optional).
+[web]
+enabled = true
+# Set cookie_secure = false ONLY for local HTTP development without TLS.
+cookie_secure = true
+session_ttl_days = 30
+app_title = "AgentTalk Voice"
+
+# Generate Argon2id hashes with:
+#   printf 'your-password\n' | agenttalk-gateway hash-password
+#
+# [[web_users]]
+# username = "alice"
+# display_name = "Alice"
+# password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."
+# subject = "alice"
+# agent = "assistant"
+# channel = "voice-web"
+# scopes = ["session:chat", "personal:read"]
+#
+# [[web_users]]
+# username = "bob"
+# display_name = "Bob"
+# password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."
+# subject = "bob"
+# agent = "assistant"
+# channel = "voice-web"
+# scopes = ["session:chat", "personal:read"]

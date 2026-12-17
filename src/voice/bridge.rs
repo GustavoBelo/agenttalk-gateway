@@ -32,10 +32,7 @@ pub async fn handle_live_ws(
     headers: HeaderMap,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let auth_header = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
-    let principal = state.authenticator.authenticate(auth_header)?;
+    let principal = state.authenticate_request(&headers)?;
     require_scope(&principal, "session:chat", None)?;
 
     let record = state
