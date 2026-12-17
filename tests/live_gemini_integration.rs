@@ -550,7 +550,7 @@ async fn gemini_live_vertex_hard_stop_fails_over_to_ai_studio_then_local_cascade
                 warn_usd: 5.0,
                 soft_stop_usd: 8.0,
                 hard_stop_usd: 10.0,
-                expires_at: None,
+                expires_at: Some(chrono::Utc::now() + chrono::Duration::days(30)),
             },
             ..VertexBackendConfig::default()
         },
@@ -595,16 +595,23 @@ async fn gemini_live_vertex_hard_stop_fails_over_to_ai_studio_then_local_cascade
         *vertex_auth.lock().unwrap(),
         "Bearer ya29.vertex-trial-token"
     );
-    // Must see live.ready(vertex) -> meta(backend_from: vertex) -> live.ready(ai-studio) -> engine.fallback(local-cascade)
+    // Must see live.ready(vertex) -> usage.update -> meta(ai-studio) -> live.ready(ai-studio) -> engine.fallback(local-cascade)
     assert!(
         events
             .iter()
             .any(|e| e["type"] == "live.ready" && e["backend"] == "vertex")
     );
+    assert!(events.iter().any(|e| {
+        e["type"] == "usage.update"
+            && e["engine"] == "gemini-live"
+            && e["backend"] == "vertex"
+            && e["gemini_credit_status"] == "hard_stop"
+            && e["gemini_credit_cap_usd"] == 10.0
+    }));
     assert!(
         events
             .iter()
-            .any(|e| e["type"] == "meta" && e["backend_from"] == "vertex")
+            .any(|e| e["type"] == "meta" && e["backend"] == "ai-studio")
     );
     assert!(
         events

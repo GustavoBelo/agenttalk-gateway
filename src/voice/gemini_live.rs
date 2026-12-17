@@ -150,6 +150,18 @@ async fn build_ws_request(
             Ok(req)
         }
         GeminiBackendKind::Vertex => {
+            // Fail-closed UTC cutoff and cumulative cap check before every Vertex request/reconnect.
+            let snap = state
+                .voice_meter
+                .gemini_backend_spend(GeminiBackendKind::Vertex, &gemini_cfg.vertex.budget)
+                .map_err(|_| ("vertex_meter_error".into(), 600))?;
+            if snap.status == crate::voice::meter::SpendStatus::Expired {
+                return Err(("vertex_trial_expired".into(), 900));
+            }
+            if snap.must_stop_active_session() {
+                return Err(("vertex_credit_cap_reached".into(), 900));
+            }
+
             let provider = GcpTokenProvider::new(gemini_cfg.vertex.clone());
             let access = provider
                 .access_token()

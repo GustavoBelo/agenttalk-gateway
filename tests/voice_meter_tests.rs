@@ -571,3 +571,119 @@ async fn voice_status_endpoint_requires_auth_and_never_leaks_secrets() {
 
     handle.abort();
 }
+
+#[test]
+fn vertex_fail_closed_hard_cutoff_date_and_cumulative_cap_with_safety_margin() {
+    let tmp = TempDir::new().expect("tempdir");
+    let meter = VoiceMeter::open(&tmp.path().join("vertex-guard.sqlite3")).unwrap();
+
+    // 1. Default Vertex trial budget enforces 2027-03-15 UTC cutoff and $250 hard cap
+    let default_budget = SpendBudgetConfig::default_vertex_trial();
+    assert_eq!(default_budget.period, SpendPeriod::Total);
+    assert_eq!(default_budget.hard_stop_usd, 250.0);
+    assert_eq!(
+        default_budget.expires_at,
+        Some(Utc.with_ymd_and_hms(2027, 3, 15, 0, 0, 0).unwrap())
+    );
+
+    // Before cutoff: Ok
+    let before = Utc.with_ymd_and_hms(2027, 3, 14, 23, 59, 59).unwrap();
+    let s_before = meter
+        .gemini_backend_spend_at(GeminiBackendKind::Vertex, &default_budget, before)
+        .unwrap();
+    assert_eq!(s_before.status, SpendStatus::Ok);
+    assert!(s_before.can_start_session());
+
+    // At and after 2027-03-15 00:00:00Z: fail-closed Expired even at $0 spend!
+    let at_cutoff = Utc.with_ymd_and_hms(2027, 3, 15, 0, 0, 0).unwrap();
+    let s_cutoff = meter
+        .gemini_backend_spend_at(GeminiBackendKind::Vertex, &default_budget, at_cutoff)
+        .unwrap();
+    assert_eq!(s_cutoff.status, SpendStatus::Expired);
+    assert!(!s_cutoff.can_start_session());
+    assert!(s_cutoff.must_stop_active_session());
+    assert_eq!(s_cutoff.remaining_usd, 0.0);
+
+    // 2. Missing cutoff date (expires_at = None) on Total budget MUST fail closed as Expired
+    let missing_cutoff = SpendBudgetConfig {
+        expires_at: None,
+        ..default_budget.clone()
+    };
+    let s_missing = meter
+        .gemini_backend_spend_at(GeminiBackendKind::Vertex, &missing_cutoff, before)
+        .unwrap();
+    assert_eq!(s_missing.status, SpendStatus::Expired);
+    assert!(!s_missing.can_start_session());
+    assert!(s_missing.must_stop_active_session());
+
+    // 3. Cumulative Vertex cap with 1.15 safety margin:
+    // $220 raw * 1.15 = $253.00 >= $250.00 -> HardStop before raw spend reaches $250!
+    let unit_pricing = GeminiPricingConfig {
+        audio_input_per_1m_usd: 1_000_000.0,
+        audio_output_per_1m_usd: 0.0,
+        text_input_per_1m_usd: 0.0,
+        text_output_per_1m_usd: 0.0,
+    };
+    let s_cap = meter
+        .record_gemini_usage_at(
+            GeminiBackendKind::Vertex,
+            "sess_trial",
+            "gemini-live",
+            GeminiUsageTokens {
+                audio_in: 220,
+                ..Default::default()
+            },
+            &unit_pricing,
+            1.15,
+            &default_budget,
+            before,
+        )
+        .unwrap();
+    assert!((s_cap.spent_usd - 253.0).abs() < 1e-4);
+    assert_eq!(s_cap.status, SpendStatus::HardStop);
+    assert!(s_cap.must_stop_active_session());
+    assert_eq!(s_cap.remaining_usd, 0.0);
+}
+
+#[test]
+fn ai_studio_loads_api_key_from_api_key_file() {
+    let tmp = TempDir::new().unwrap();
+    let key_file = tmp.path().join("aistudio.key");
+    fs::write(&key_file, "file-loaded-mock-key\n").unwrap();
+
+    let cfg_path = tmp.path().join("gw.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[server]
+state_db = "./gw.sqlite3"
+
+[voice.gemini]
+enabled = true
+
+[voice.gemini.ai_studio]
+enabled = true
+api_key_env = "UNSET_ENV_FOR_FILE_TEST"
+api_key_file = {:?}
+
+[agents.assistant]
+adapter = "mock"
+
+[[tokens]]
+client_id = "c1"
+subject = "owner"
+token = "tok1"
+channel = "voice"
+agent = "assistant"
+scopes = ["session:chat"]
+"#,
+            key_file.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let cfg = load_config(&cfg_path).unwrap();
+    assert!(cfg.voice.gemini.ai_studio.is_configured());
+    assert_eq!(cfg.voice.gemini.ai_studio.api_key, "file-loaded-mock-key");
+}

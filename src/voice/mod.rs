@@ -6,6 +6,7 @@ pub mod delegation;
 pub mod gcp_auth;
 pub mod gemini_live;
 pub mod meter;
+pub mod orchestrator;
 
 use serde_json::{Value, json};
 
@@ -104,11 +105,15 @@ impl LiveServerEvent {
                 status,
             } => Some(json!({
                 "type": "usage.update",
+                "engine": "gemini-live",
                 "backend": backend.as_str(),
                 "spent_usd": spent_usd,
                 "remaining_usd": remaining_usd,
                 "cap_usd": cap_usd,
                 "status": status.as_str(),
+                "gemini_credit_remaining_usd": remaining_usd,
+                "gemini_credit_cap_usd": cap_usd,
+                "gemini_credit_status": status.as_str(),
             })),
             Self::Meta(v) => Some(v.clone()),
             Self::EngineFallback { from, to, reason } => Some(json!({

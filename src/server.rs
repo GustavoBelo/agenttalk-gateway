@@ -27,6 +27,7 @@ use crate::config::{GatewayConfig, GeminiBackendKind, TokenPrincipal};
 use crate::policy::{authorize_turn_intent, build_adapter_prompt};
 use crate::store::{SessionRecord, SessionStore, TurnInsert, random_id};
 use crate::voice::meter::VoiceMeter;
+use crate::voice::orchestrator::EngineOrchestrator;
 
 #[derive(Clone)]
 struct ActiveTurn {
@@ -39,6 +40,7 @@ pub struct GatewayState {
     pub authenticator: Authenticator,
     pub store: SessionStore,
     pub voice_meter: VoiceMeter,
+    pub voice_orchestrator: EngineOrchestrator,
     pub adapters: BTreeMap<String, Arc<dyn AgentAdapter>>,
     active_turns: Mutex<HashMap<String, ActiveTurn>>,
 }
@@ -47,6 +49,7 @@ impl GatewayState {
     pub fn new(config: GatewayConfig) -> rusqlite::Result<Arc<Self>> {
         let store = SessionStore::open(&config.server.state_db)?;
         let voice_meter = VoiceMeter::open(&config.server.state_db)?;
+        let voice_orchestrator = EngineOrchestrator::new();
         let authenticator = Authenticator::new(config.tokens.clone());
         let adapters = config
             .agents
@@ -58,6 +61,7 @@ impl GatewayState {
             authenticator,
             store,
             voice_meter,
+            voice_orchestrator,
             adapters,
             active_turns: Mutex::new(HashMap::new()),
         }))
@@ -311,12 +315,14 @@ async fn handle_voice_status(
     let codex_rate_limits = state.voice_meter.cached_codex_rate_limits();
     let codex_configured =
         voice_cfg.codex_live.enabled && !voice_cfg.codex_live.codex_bin.is_empty();
+    let cooldowns = state.voice_orchestrator.active_cooldowns_secs();
 
     Ok(Json(json!({
         "agent": principal.agent,
         "default_language": voice_cfg.default_language,
         "engine_order": effective_order,
         "allow_cloud_personal": agent_cfg.voice.allow_cloud_personal,
+        "cooldowns_secs": cooldowns,
         "engines": {
             "gemini-live": {
                 "enabled": voice_cfg.gemini.enabled,

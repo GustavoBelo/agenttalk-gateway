@@ -143,13 +143,17 @@ pub struct SpendBudgetConfig {
 
 impl SpendBudgetConfig {
     pub fn default_vertex_trial() -> Self {
+        // Fail-closed hard cutoff 2 days prior to trial expiry so billing lag cannot charge the card.
+        let default_cutoff = DateTime::parse_from_rfc3339("2027-03-15T00:00:00Z")
+            .expect("valid static RFC3339 cutoff")
+            .with_timezone(&Utc);
         Self {
             period: SpendPeriod::Total,
             credit_usd: 250.0,
             warn_usd: 200.0,
             soft_stop_usd: 230.0,
-            hard_stop_usd: 245.0,
-            expires_at: None,
+            hard_stop_usd: 250.0,
+            expires_at: Some(default_cutoff),
         }
     }
 
@@ -306,6 +310,7 @@ impl VertexBackendConfig {
 pub struct AiStudioBackendConfig {
     pub enabled: bool,
     pub api_key_env: String,
+    pub api_key_file: Option<PathBuf>,
     pub api_key: String,
     pub endpoint: String,
     pub model: String,
@@ -317,6 +322,7 @@ impl Default for AiStudioBackendConfig {
         Self {
             enabled: false,
             api_key_env: "AGENTTALK_GEMINI_API_KEY".into(),
+            api_key_file: None,
             api_key: String::new(),
             endpoint: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent".into(),
             model: "models/gemini-2.5-flash-native-audio-preview-12-2025".into(),
@@ -559,6 +565,7 @@ struct RawVertexBackendConfig {
 struct RawAiStudioBackendConfig {
     enabled: Option<bool>,
     api_key_env: Option<String>,
+    api_key_file: Option<String>,
     endpoint: Option<String>,
     model: Option<String>,
     monthly_credit_usd: Option<f64>,
@@ -883,7 +890,9 @@ fn parse_voice_config(
             if let Some(hs) = rv.hard_stop_usd {
                 v.budget.hard_stop_usd = hs;
             }
-            v.budget.expires_at = parse_expiry(rv.expires_at, "voice.gemini.vertex")?;
+            if rv.expires_at.is_some() {
+                v.budget.expires_at = parse_expiry(rv.expires_at, "voice.gemini.vertex")?;
+            }
             v.budget.validate("voice.gemini.vertex")?;
             g.vertex = v;
         }
@@ -910,11 +919,29 @@ fn parse_voice_config(
             {
                 a.api_key_env = env_name;
             }
+            if let Some(key_file) = ra
+                .api_key_file
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                let expanded = expand_tilde(&key_file);
+                a.api_key_file = Some(if expanded.is_absolute() {
+                    expanded
+                } else {
+                    base_dir.join(expanded)
+                });
+            }
             if !a.api_key_env.is_empty() {
                 a.api_key = env::var(&a.api_key_env)
                     .unwrap_or_default()
                     .trim()
                     .to_string();
+            }
+            if a.api_key.is_empty()
+                && let Some(ref key_path) = a.api_key_file
+                && let Ok(content) = fs::read_to_string(key_path)
+            {
+                a.api_key = content.trim().to_string();
             }
             if let Some(ep) = ra
                 .endpoint

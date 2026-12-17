@@ -1,7 +1,7 @@
 //! Authenticated WebSocket bridge `GET /v1/sessions/{session_id}/live`.
 //! Streams binary PCM16LE audio and JSON control frames between voice clients and live engines.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
@@ -10,15 +10,13 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::auth::{ApiError, require_scope, require_session_ownership};
-use crate::config::{GeminiBackendKind, TokenPrincipal, VoiceEngineId};
+use crate::config::{TokenPrincipal, VoiceEngineId};
 use crate::server::GatewayState;
-use crate::voice::delegation::TranscriptRingBuffer;
-use crate::voice::gemini_live::{GeminiLiveParams, run_gemini_live_session};
-use crate::voice::{EngineExitReason, LiveClientEvent, LiveServerEvent};
+use crate::voice::{LiveClientEvent, LiveServerEvent};
 
 #[derive(Debug, Default, Deserialize)]
 pub struct LiveQueryParams {
@@ -226,195 +224,21 @@ async fn run_live_bridge(
         }
     });
 
-    let transcript_buf = Arc::new(Mutex::new(TranscriptRingBuffer::new(6)));
-
-    // Run Gemini dual-backend failover loop (PR 1.3); full multi-engine EngineOrchestrator
-    // (Gemini -> Codex Live -> local-cascade) plugs in here in PR 3.2.
-    run_gemini_stage(
-        state,
-        principal,
-        &session_id,
-        &requested_engine,
-        output_sample_rate,
-        &language,
-        &mut client_rx,
-        &server_tx,
-        transcript_buf,
-    )
-    .await;
+    state
+        .voice_orchestrator
+        .run_session(
+            Arc::clone(&state),
+            principal,
+            &session_id,
+            &requested_engine,
+            output_sample_rate,
+            &language,
+            &mut client_rx,
+            &server_tx,
+        )
+        .await;
 
     drop(server_tx);
     let _ = writer_task.await;
     reader_task.abort();
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_gemini_stage(
-    state: Arc<GatewayState>,
-    principal: TokenPrincipal,
-    session_id: &str,
-    requested_engine: &str,
-    output_sample_rate: u32,
-    language: &str,
-    client_rx: &mut mpsc::Receiver<LiveClientEvent>,
-    server_tx: &mpsc::Sender<LiveServerEvent>,
-    transcript_buf: Arc<Mutex<TranscriptRingBuffer>>,
-) {
-    let agent_cfg = &state.config.agents[&principal.agent];
-
-    if requested_engine == "local-cascade" {
-        let _ = server_tx
-            .send(LiveServerEvent::EngineFallback {
-                from: "none".into(),
-                to: "local-cascade".into(),
-                reason: "requested_local_cascade".into(),
-            })
-            .await;
-        return;
-    }
-
-    if !agent_cfg.voice.allow_cloud_personal && principal.has_scope("personal:read") {
-        let _ = server_tx
-            .send(LiveServerEvent::EngineFallback {
-                from: "gemini-live".into(),
-                to: "local-cascade".into(),
-                reason: "cloud_personal_disabled".into(),
-            })
-            .await;
-        return;
-    }
-
-    let gemini_cfg = &state.config.voice.gemini;
-    if !gemini_cfg.enabled {
-        let _ = server_tx
-            .send(LiveServerEvent::EngineFallback {
-                from: "gemini-live".into(),
-                to: "local-cascade".into(),
-                reason: "gemini_disabled".into(),
-            })
-            .await;
-        return;
-    }
-
-    let display_name = agent_cfg
-        .voice
-        .display_name
-        .clone()
-        .unwrap_or_else(|| agent_cfg.name.clone());
-    let voice_name = agent_cfg
-        .voice
-        .gemini_voice
-        .clone()
-        .unwrap_or_else(|| gemini_cfg.voice.clone());
-
-    let mut last_reason = "gemini_credit_cap_reached".to_string();
-    let mut tried_any = false;
-    let backend_order = gemini_cfg.backend_order.clone();
-
-    for (idx, backend) in backend_order.iter().copied().enumerate() {
-        let (configured, budget) = match backend {
-            GeminiBackendKind::Vertex => {
-                (gemini_cfg.vertex.is_configured(), &gemini_cfg.vertex.budget)
-            }
-            GeminiBackendKind::AiStudio => (
-                gemini_cfg.ai_studio.is_configured(),
-                &gemini_cfg.ai_studio.budget,
-            ),
-        };
-        if !configured {
-            continue;
-        }
-        let now = chrono::Utc::now();
-        let Ok(snap) = state
-            .voice_meter
-            .gemini_backend_spend_at(backend, budget, now)
-        else {
-            continue;
-        };
-        if !snap.can_start_session() {
-            last_reason = if snap.status == crate::voice::meter::SpendStatus::Expired {
-                format!("{}_trial_expired", backend.as_str())
-            } else {
-                format!("{}_credit_cap_reached", backend.as_str())
-            };
-            continue;
-        }
-
-        tried_any = true;
-        let params = GeminiLiveParams {
-            backend,
-            session_id: session_id.to_string(),
-            language: language.to_string(),
-            output_sample_rate,
-            voice_name: voice_name.clone(),
-            display_name: display_name.clone(),
-            persona: agent_cfg.voice.system_persona.clone(),
-        };
-
-        let exit = run_gemini_live_session(
-            Arc::clone(&state),
-            principal.clone(),
-            params,
-            client_rx,
-            server_tx,
-            Arc::clone(&transcript_buf),
-        )
-        .await;
-
-        match exit {
-            EngineExitReason::ClientClosed => return,
-            EngineExitReason::SwitchRequested { target } => {
-                let _ = server_tx
-                    .send(LiveServerEvent::EngineFallback {
-                        from: "gemini-live".into(),
-                        to: target,
-                        reason: "client_switch_requested".into(),
-                    })
-                    .await;
-                return;
-            }
-            EngineExitReason::Fallback { reason, .. } => {
-                last_reason = reason;
-                // If another Gemini backend remains (e.g. vertex -> ai-studio), notify meta and continue.
-                let has_next_gemini = backend_order[idx + 1..].iter().any(|&next_b| {
-                    let (ok, b_cfg) = match next_b {
-                        GeminiBackendKind::Vertex => {
-                            (gemini_cfg.vertex.is_configured(), &gemini_cfg.vertex.budget)
-                        }
-                        GeminiBackendKind::AiStudio => (
-                            gemini_cfg.ai_studio.is_configured(),
-                            &gemini_cfg.ai_studio.budget,
-                        ),
-                    };
-                    ok && state
-                        .voice_meter
-                        .gemini_backend_spend_at(next_b, b_cfg, chrono::Utc::now())
-                        .is_ok_and(|s| s.can_start_session())
-                });
-                if has_next_gemini {
-                    let _ = server_tx
-                        .send(LiveServerEvent::Meta(json!({
-                            "type": "meta",
-                            "engine": "gemini-live",
-                            "backend_from": backend.as_str(),
-                            "fallback_reason": last_reason,
-                        })))
-                        .await;
-                    continue;
-                }
-            }
-        }
-    }
-
-    if !tried_any && last_reason == "gemini_credit_cap_reached" {
-        last_reason = "no_live_engine_available".into();
-    }
-
-    let _ = server_tx
-        .send(LiveServerEvent::EngineFallback {
-            from: "gemini-live".into(),
-            to: "local-cascade".into(),
-            reason: last_reason,
-        })
-        .await;
 }

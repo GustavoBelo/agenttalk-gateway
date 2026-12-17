@@ -220,3 +220,44 @@ Interrupts any active turn and closes the session.
   "status": "closed"
 }
 ```
+
+
+## Live Voice Endpoints (`v1`)
+
+### `GET /v1/voice/status`
+
+Authenticated (`session:chat`) snapshot of live voice engines, per-backend Gemini spend meters
+(`vertex` trial total + hard cutoff date, `ai-studio` monthly UTC), Codex rolling voice usage and
+cached ChatGPT rate limits, and active circuit-breaker cooldowns. Never exposes API keys, tokens,
+or raw filesystem paths.
+
+### `GET /v1/sessions/{session_id}/live` (WebSocket)
+
+Upgrades an active session belonging to the authenticated caller into a full-duplex live voice
+bridge.
+
+Query parameters:
+
+- `engine`: `"auto"` (default), `"gemini-live"`, `"gpt-live-subscription"`, or `"local-cascade"`.
+  Requesting `engine=gemini-live` explicitly when all configured Gemini backends are exhausted or
+  past cutoff returns `402 Payment Required` (`credit_exhausted`) instead of spending over cap.
+- `output_rate`: `24000` (default) or `16000` (PCM16LE mono Hz).
+- `language`: optional BCP-47 hint (defaults to server `voice.default_language`).
+
+Wire frames:
+
+- **Binary frames (Client → Gateway):** mono PCM16LE at 16 kHz.
+- **Binary frames (Gateway → Client):** mono PCM16LE at the negotiated `output_rate`.
+- **Text JSON frames (Client → Gateway):**
+  - `{"type": "barge_in"}`
+  - `{"type": "engine.switch", "engine": "<auto|gemini-live|gpt-live-subscription|local-cascade>"}`
+  - `{"type": "ping"}`
+- **Text JSON frames (Gateway → Client):**
+  - `{"type": "live.ready", "engine": "...", "backend": "vertex|ai-studio|null", "output_sample_rate": 24000, "gemini_credit_remaining_usd": ..., "gemini_credit_cap_usd": ..., "gemini_credit_status": "ok|warn|soft_stop|hard_stop|expired"}`
+  - `{"type": "state", "state": "listening|processing|speaking"}`
+  - `{"type": "transcript", "role": "user|assistant", "text": "...", "final": true}`
+  - `{"type": "playback.flush"}`
+  - `{"type": "usage.update", "engine": "gemini-live", "backend": "...", "spent_usd": ..., "remaining_usd": ..., "cap_usd": ..., "status": "...", "gemini_credit_remaining_usd": ..., "gemini_credit_cap_usd": ..., "gemini_credit_status": "..."}`
+  - `{"type": "meta", "engine": "...", "fallback_reason": "...", "gemini_credit_remaining_usd": ..., "gemini_credit_cap_usd": ..., "gemini_credit_status": "..."}`
+  - `{"type": "engine.fallback", "from": "...", "to": "local-cascade", "reason": "..."}` (followed by normal WebSocket close `1000`)
+  - `{"type": "pong"}`

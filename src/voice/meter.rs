@@ -202,11 +202,19 @@ pub fn evaluate_spend_status(
     budget: &SpendBudgetConfig,
     now: DateTime<Utc>,
 ) -> SpendStatus {
-    if let Some(expiry) = budget.expires_at
+    // Fail-closed: Total/trial budgets (Vertex AI) MUST carry an active future cutoff date
+    // so billing cannot spill onto the underlying card once promotional credit expires.
+    if budget.period == SpendPeriod::Total {
+        match budget.expires_at {
+            Some(expiry) if now < expiry => {}
+            _ => return SpendStatus::Expired,
+        }
+    } else if let Some(expiry) = budget.expires_at
         && now >= expiry
     {
         return SpendStatus::Expired;
     }
+
     if spent_usd >= budget.hard_stop_usd {
         SpendStatus::HardStop
     } else if spent_usd >= budget.soft_stop_usd {

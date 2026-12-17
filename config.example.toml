@@ -1,12 +1,81 @@
 # Example configuration for agenttalk-gateway.
 # Copy to config.local.toml (gitignored) and adjust for your environment.
-# Never commit real tokens, private hostnames, or personal profile names.
+# Never commit real tokens, API keys, GCP project IDs, private hostnames, or personal profile names.
 
 [server]
 host = "127.0.0.1"
 port = 8787
 state_db = "./agenttalk-gateway.sqlite3"
 turn_timeout_seconds = 90
+
+# Multi-engine live voice configuration (optional).
+# Priority order: gemini-live (vertex -> ai-studio) -> gpt-live-subscription -> local-cascade.
+
+[voice]
+engine_order = ["gemini-live", "gpt-live-subscription", "local-cascade"]
+default_language = "pt-BR"
+max_delegation_reply_chars = 3500
+
+[voice.gemini]
+enabled = false
+backend_order = ["vertex", "ai-studio"]
+voice = "Charon"
+context_compression_trigger_tokens = 10000
+context_compression_target_tokens = 4000
+safety_margin_multiplier = 1.15
+
+[voice.gemini.pricing]
+audio_input_per_1m_usd = 3.00
+audio_output_per_1m_usd = 12.00
+text_input_per_1m_usd = 0.75
+text_output_per_1m_usd = 4.50
+
+# Vertex AI Gemini Live backend (Service Account or ADC).
+# Fail-closed safeguards: BOTH `expires_at` (hard UTC cutoff date) AND cumulative `hard_stop_usd`
+# are enforced before every Vertex session/reconnect so promotional credits never spill onto a card.
+[voice.gemini.vertex]
+enabled = false
+project_id = "your-gcp-project-id"
+location = "us-central1"
+model = "gemini-live-2.5-flash-native-audio"
+credentials_path = "~/.agenttalk/vertex-sa.json"
+trial_credit_usd = 250.0
+warn_usd = 200.0
+soft_stop_usd = 230.0
+hard_stop_usd = 250.0
+expires_at = "2027-03-15"
+
+# Google AI Studio Gemini Live backend (monthly UTC budget cap).
+[voice.gemini.ai_studio]
+enabled = false
+api_key_env = "AGENTTALK_GEMINI_API_KEY"
+# Optional alternative to api_key_env: read key from a chmod-600 file.
+# api_key_file = "~/.agenttalk/aistudio-api-key"
+endpoint = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+model = "models/gemini-2.5-flash-native-audio-preview-12-2025"
+monthly_credit_usd = 10.00
+warn_usd = 7.50
+soft_stop_usd = 8.50
+hard_stop_usd = 9.00
+
+# Codex GPT-Live subscription backend (`codex app-server`).
+# Uses a dedicated `codex_home` so its ChatGPT login never collides with another tool's auth.
+# Note: `transport = "webrtc"` is required on codex-cli 0.177.4 for ChatGPT subscription auth.
+[voice.codex_live]
+enabled = false
+codex_bin = "codex"
+codex_home = "~/.agenttalk/codex"
+transport = "webrtc"
+webrtc_helper = "./scripts/codex-webrtc-bridge.py"
+# Optional launcher override (e.g. "uv" to run PEP 723 dependencies automatically)
+# webrtc_python_bin = "uv"
+protocol_version = "v3"
+voice = "cove"
+delegation_ack_filler = true
+# Quota guards for ChatGPT Plus shared with background agents
+max_weekly_quota_pct = 85
+max_5h_voice_minutes = 12.0
+rate_limit_poll_seconds = 60
 
 # Logical agents configured strictly on the server.
 # Clients only see the logical agent key (e.g. "assistant"), never raw profile names.
@@ -30,6 +99,14 @@ personal_read_toolsets = ["memory", "session_search", "skills"]
 read_only_guardrail = true
 # Optional reasoning effort override ("low", "medium", "high", etc.)
 # reasoning = "low"
+
+[agents.assistant.voice]
+display_name = "Assistant"
+engine_order = ["gemini-live", "gpt-live-subscription", "local-cascade"]
+gemini_voice = "Charon"
+codex_voice = "cove"
+# Must be explicitly true to allow cloud live-voice engines when `personal:read` is enabled.
+allow_cloud_personal = false
 
 [agents.simulator]
 adapter = "mock"
