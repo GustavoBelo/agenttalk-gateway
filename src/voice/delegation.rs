@@ -609,11 +609,10 @@ pub async fn execute_delegation(
     let agent_cfg = &state.config.agents[&record.agent];
     // Documents the user attached during this call ride along as untrusted data: those no
     // completed turn has carried yet, plus all of them when the voice model asked for them.
-    let documents = state.session_documents.select_for_turn(
-        &record.session_id,
-        principal,
-        with_documents,
-    );
+    let documents =
+        state
+            .session_documents
+            .select_for_turn(&record.session_id, principal, with_documents);
     let composed_input = build_delegation_input_with_documents(
         principal.display_name.as_deref(),
         &record.subject,

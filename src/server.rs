@@ -5,8 +5,8 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use axum::extract::{Path, State};
 use axum::body::Body;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -948,8 +948,7 @@ async fn handle_upload_document(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     let filename = upload_filename(&headers).unwrap_or_default();
-    let kind =
-        DocumentKind::detect(&filename, content_type).ok_or_else(unsupported_type_error)?;
+    let kind = DocumentKind::detect(&filename, content_type).ok_or_else(unsupported_type_error)?;
     let reservation = state
         .session_documents
         .reserve(&record.session_id, &principal)?;

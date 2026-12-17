@@ -1868,9 +1868,8 @@ scopes = ["session:chat"]
         }
 
         // One document can never be larger than what a single turn is allowed to carry.
-        let (_t2, bad2) = write_cfg(
-            "[voice.documents]\nmax_extract_chars = 20000\nmax_total_chars = 10000\n",
-        );
+        let (_t2, bad2) =
+            write_cfg("[voice.documents]\nmax_extract_chars = 20000\nmax_total_chars = 10000\n");
         let err = load_config(&bad2).unwrap_err().to_string();
         assert!(err.contains("max_total_chars"), "{err}");
     }
