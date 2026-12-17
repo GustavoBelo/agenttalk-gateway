@@ -9,6 +9,7 @@ use tokio::net::TcpListener;
 
 use agenttalk_gateway::auth::hash_password;
 use agenttalk_gateway::config::load_config;
+use agenttalk_gateway::push::generate_vapid_keys_into;
 use agenttalk_gateway::server::{GatewayState, build_router};
 
 #[derive(Debug, Parser)]
@@ -44,6 +45,12 @@ enum Commands {
     },
     /// Read a password from stdin and print an Argon2id PHC hash for [[web_users]].
     HashPassword,
+    /// Generate the P-256 VAPID keypair for Web Push ([web.push]).
+    VapidKeys {
+        /// Directory that receives `vapid.key` (mode 0600) and `vapid.pub`.
+        #[arg(long)]
+        out_dir: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -90,6 +97,31 @@ async fn main() -> ExitCode {
                 }
             }
         }
+        Commands::VapidKeys { out_dir } => match generate_vapid_keys_into(&out_dir) {
+            Ok((priv_path, pub_path)) => {
+                let public = std::fs::read_to_string(&pub_path)
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                println!("VAPID keys written:");
+                println!(
+                    "  private (mode 0600, keep secret): {}",
+                    priv_path.display()
+                );
+                println!("  public: {}", pub_path.display());
+                println!();
+                println!("Add to the gateway config:");
+                println!("[web.push]");
+                println!("enabled = true");
+                println!("vapid_private_key_file = \"{}\"", priv_path.display());
+                println!("vapid_public_key = \"{public}\"");
+                println!("subject = \"mailto:you@example.com\"");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::from(2)
+            }
+        },
         Commands::Serve { config, host, port } => {
             let mut cfg = match load_config(&config) {
                 Ok(c) => c,

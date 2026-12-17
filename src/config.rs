@@ -565,6 +565,19 @@ pub struct WebConfig {
     pub cookie_secure: bool,
     pub session_ttl_days: u64,
     pub app_title: String,
+    pub push: WebPushConfig,
+}
+
+/// Web Push settings (`[web.push]`). Off unless `enabled = true`.
+#[derive(Debug, Clone, Default)]
+pub struct WebPushConfig {
+    pub enabled: bool,
+    pub vapid_public_key: String,
+    pub vapid_private_key_file: Option<PathBuf>,
+    pub subject: String,
+    /// Test-only: accept `http://` and loopback/private push endpoints. Leaving this off keeps a
+    /// logged-in user from turning the gateway into a request client for internal services.
+    pub allow_private_endpoints: bool,
 }
 
 impl Default for WebConfig {
@@ -574,6 +587,7 @@ impl Default for WebConfig {
             cookie_secure: true,
             session_ttl_days: 30,
             app_title: "AgentTalk Voice".into(),
+            push: WebPushConfig::default(),
         }
     }
 }
@@ -674,6 +688,16 @@ struct RawWebConfig {
     cookie_secure: Option<bool>,
     session_ttl_days: Option<u64>,
     app_title: Option<String>,
+    push: Option<RawWebPushConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawWebPushConfig {
+    enabled: Option<bool>,
+    vapid_public_key: Option<String>,
+    vapid_private_key_file: Option<String>,
+    subject: Option<String>,
+    allow_private_endpoints: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1375,7 +1399,10 @@ fn parse_document_config(
     Ok(cfg)
 }
 
-fn parse_web_config(raw_opt: Option<RawWebConfig>) -> Result<WebConfig, ConfigError> {
+fn parse_web_config(
+    raw_opt: Option<RawWebConfig>,
+    base_dir: &Path,
+) -> Result<WebConfig, ConfigError> {
     let mut cfg = WebConfig::default();
     let Some(raw) = raw_opt else {
         return Ok(cfg);
@@ -1401,7 +1428,66 @@ fn parse_web_config(raw_opt: Option<RawWebConfig>) -> Result<WebConfig, ConfigEr
     {
         cfg.app_title = title;
     }
+    cfg.push = parse_web_push_config(raw.push, base_dir, cfg.enabled)?;
     Ok(cfg)
+}
+
+/// Validates `[web.push]` up front (key file readable only by the service, key parses, subject
+/// well-formed) so `check-config` catches a broken setup before it reaches a running server.
+fn parse_web_push_config(
+    raw_opt: Option<RawWebPushConfig>,
+    base_dir: &Path,
+    web_enabled: bool,
+) -> Result<WebPushConfig, ConfigError> {
+    let mut push = WebPushConfig::default();
+    let Some(raw) = raw_opt else {
+        return Ok(push);
+    };
+    push.enabled = raw.enabled.unwrap_or(false);
+    push.allow_private_endpoints = raw.allow_private_endpoints.unwrap_or(false);
+    if !push.enabled {
+        return Ok(push);
+    }
+    if !web_enabled {
+        return Err(ConfigError::Validation(
+            "web.push.enabled requires web.enabled = true (pushes open the web app)".into(),
+        ));
+    }
+    let key_file = raw
+        .vapid_private_key_file
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let expanded = expand_tilde(&s);
+            if expanded.is_absolute() {
+                expanded
+            } else {
+                base_dir.join(expanded)
+            }
+        })
+        .ok_or_else(|| {
+            ConfigError::Validation(
+                "web.push.enabled requires web.push.vapid_private_key_file".into(),
+            )
+        })?;
+    let pair = crate::push::VapidKeyPair::load_from_file(&key_file)
+        .map_err(|e| ConfigError::Validation(format!("web.push.vapid_private_key_file: {e}")))?;
+    push.vapid_public_key = pair.public_key_b64();
+    if let Some(configured) = raw
+        .vapid_public_key
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        && configured != push.vapid_public_key
+    {
+        return Err(ConfigError::Validation(
+            "web.push.vapid_public_key does not match the key in web.push.vapid_private_key_file"
+                .into(),
+        ));
+    }
+    push.subject = crate::push::validate_vapid_subject(raw.subject.as_deref().unwrap_or_default())
+        .map_err(|e| ConfigError::Validation(e.to_string()))?;
+    push.vapid_private_key_file = Some(key_file);
+    Ok(push)
 }
 
 pub fn load_config(path: impl AsRef<Path>) -> Result<GatewayConfig, ConfigError> {
@@ -1440,7 +1526,7 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<GatewayConfig, ConfigError>
     };
 
     let voice = parse_voice_config(raw.voice, base_dir)?;
-    let web = parse_web_config(raw.web)?;
+    let web = parse_web_config(raw.web, base_dir)?;
 
     if raw.agents.is_empty() {
         return Err(ConfigError::Validation(
@@ -1965,6 +2051,76 @@ agent = "assistant"
                 .unwrap_err()
                 .to_string()
                 .contains("invalid password_hash")
+        );
+    }
+
+    #[test]
+    fn web_push_is_off_by_default_and_validates_keys_when_enabled() {
+        use crate::push::{VapidKeyPair, generate_vapid_keys_into};
+
+        let (_tmp, off) = write_cfg("[web]\n[web.push]\nvapid_private_key_file = \"none\"\n");
+        let cfg = load_config(&off).unwrap();
+        assert!(!cfg.web.push.enabled);
+        assert!(cfg.web.push.vapid_private_key_file.is_none());
+
+        // Key paths resolve against the config file, like every other path.
+        let on_tmp = write_cfg("");
+        let keys = generate_vapid_keys_into(&on_tmp.0.path().join("keys")).unwrap();
+        let public = VapidKeyPair::load_from_file(&keys.0)
+            .unwrap()
+            .public_key_b64();
+        let other_public = VapidKeyPair::generate().unwrap().public_key_b64();
+        let on = write_cfg(&format!(
+            "[web]\n[web.push]\nenabled = true\nvapid_private_key_file = \"keys/vapid.key\"\n\
+             vapid_public_key = \"{public}\"\nsubject = \"https://example.com/contact\"\n\
+             allow_private_endpoints = true\n"
+        ));
+        // Copy the key next to this config so the relative path points at a real file.
+        std::fs::create_dir_all(on.0.path().join("keys")).unwrap();
+        std::fs::copy(&keys.0, on.0.path().join("keys/vapid.key")).unwrap();
+        let cfg = load_config(&on.1).unwrap();
+        assert!(cfg.web.push.enabled);
+        assert_eq!(cfg.web.push.vapid_public_key, public);
+        assert_eq!(cfg.web.push.subject, "https://example.com/contact");
+        assert!(cfg.web.push.allow_private_endpoints);
+        assert!(cfg.web.push.vapid_private_key_file.unwrap().is_absolute());
+
+        let key_line = "vapid_private_key_file = \"keys/vapid.key\"\n";
+        for (body, needle) in [
+            ("enabled = true\n".to_string(), "vapid_private_key_file"),
+            (format!("enabled = true\n{key_line}"), "subject"),
+            (
+                format!("enabled = true\n{key_line}subject = \"http://example.com\"\n"),
+                "subject",
+            ),
+            (
+                format!("enabled = true\n{key_line}vapid_public_key = \"{other_public}\"\nsubject = \"mailto:ops@example.com\"\n"),
+                "does not match",
+            ),
+            (
+                "enabled = true\nvapid_private_key_file = \"keys/missing.key\"\nsubject = \"mailto:ops@example.com\"\n".to_string(),
+                "vapid_private_key_file",
+            ),
+        ] {
+            let (_t, bad) = write_cfg(&format!("[web]\n[web.push]\n{body}"));
+            std::fs::create_dir_all(bad.parent().unwrap().join("keys")).unwrap();
+            std::fs::copy(&keys.0, bad.parent().unwrap().join("keys/vapid.key")).unwrap();
+            let err = load_config(&bad).unwrap_err().to_string();
+            assert!(err.contains(needle), "{body}: {err}");
+        }
+
+        // Pushes open the web app, so they cannot run while it is disabled.
+        let (_t2, no_web) = write_cfg(
+            "[web]\nenabled = false\n[web.push]\nenabled = true\n\
+             vapid_private_key_file = \"keys/vapid.key\"\nsubject = \"mailto:ops@example.com\"\n",
+        );
+        std::fs::create_dir_all(no_web.parent().unwrap().join("keys")).unwrap();
+        std::fs::copy(&keys.0, no_web.parent().unwrap().join("keys/vapid.key")).unwrap();
+        assert!(
+            load_config(&no_web)
+                .unwrap_err()
+                .to_string()
+                .contains("requires web.enabled")
         );
     }
 }
