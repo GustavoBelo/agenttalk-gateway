@@ -9,5 +9,6 @@ pub mod server;
 pub mod store;
 pub mod voice;
 pub mod web;
+pub mod web_api;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

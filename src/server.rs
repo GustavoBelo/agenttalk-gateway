@@ -10,7 +10,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -29,6 +29,7 @@ use crate::auth::{
 };
 use crate::config::{DelegationDepth, GatewayConfig, GeminiBackendKind, TokenPrincipal};
 use crate::policy::{authorize_turn_intent, build_adapter_prompt};
+use crate::push::{VapidKeyPair, WebPushSender};
 use crate::store::{
     SessionRecord, SessionStore, TurnInsert, WebSessionInsert, WebSessionRecord, random_id,
 };
@@ -53,7 +54,29 @@ pub struct GatewayState {
     pub voice_orchestrator: EngineOrchestrator,
     pub session_documents: SessionDocuments,
     pub adapters: BTreeMap<String, Arc<dyn AgentAdapter>>,
+    /// `None` unless `[web.push]` is enabled and its key loads.
+    pub push: Option<WebPushSender>,
     active_turns: Mutex<HashMap<String, ActiveTurn>>,
+}
+
+/// The config loader already validated the key, so a failure here (a hand-built test config, a
+/// key deleted since) only disables push instead of keeping the gateway from starting.
+fn build_push_sender(config: &GatewayConfig) -> Option<WebPushSender> {
+    let push = &config.web.push;
+    if !push.enabled {
+        return None;
+    }
+    let key_file = push.vapid_private_key_file.as_ref()?;
+    let built = VapidKeyPair::load_from_file(key_file).and_then(|pair| {
+        WebPushSender::new(pair, push.subject.clone(), push.allow_private_endpoints)
+    });
+    match built {
+        Ok(sender) => Some(sender),
+        Err(err) => {
+            eprintln!("Web Push disabled: {err}");
+            None
+        }
+    }
 }
 
 impl GatewayState {
@@ -69,6 +92,7 @@ impl GatewayState {
             .iter()
             .map(|(name, cfg)| (name.clone(), build_adapter(cfg)))
             .collect();
+        let push = build_push_sender(&config);
         Ok(Arc::new(Self {
             config,
             authenticator,
@@ -78,6 +102,7 @@ impl GatewayState {
             voice_orchestrator,
             session_documents,
             adapters,
+            push,
             active_turns: Mutex::new(HashMap::new()),
         }))
     }
@@ -256,6 +281,18 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/v1/web/login", post(handle_web_login))
         .route("/v1/web/me", get(handle_web_me))
         .route("/v1/web/logout", post(handle_web_logout))
+        .route(
+            "/v1/web/push/vapid-public-key",
+            get(crate::web_api::handle_vapid_public_key),
+        )
+        .route(
+            "/v1/web/push/subscriptions",
+            post(crate::web_api::handle_push_subscribe),
+        )
+        .route(
+            "/v1/web/push/subscriptions/{id}",
+            delete(crate::web_api::handle_push_unsubscribe),
+        )
         .route("/v1/capabilities", get(handle_capabilities))
         .route("/v1/voice/status", get(handle_voice_status))
         .route("/v1/sessions", post(handle_create_or_resume_session))
@@ -446,6 +483,7 @@ async fn handle_web_me(
         "channel": session.channel,
         "app_title": state.config.web.app_title,
         "documents": state.session_documents.limits_json(),
+        "push_enabled": state.push.is_some(),
     }))
     .into_response();
     resp.headers_mut()
@@ -459,6 +497,10 @@ async fn handle_web_logout(
 ) -> Result<Response, ApiError> {
     if let Some(raw_token) = extract_session_cookie(&headers) {
         let token_hash = hash_session_token(&raw_token);
+        // A logged-out browser must stop receiving this user's notifications.
+        let _ = state
+            .store
+            .delete_push_subscriptions_for_session(&token_hash);
         state.store.delete_web_session(&token_hash).map_err(|e| {
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,

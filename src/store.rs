@@ -64,6 +64,30 @@ pub struct WebSessionInsert<'a> {
     pub user_agent: &'a str,
 }
 
+/// One browser Web Push subscription, owned by the `subject` that registered it.
+#[derive(Debug, Clone)]
+pub struct PushSubscriptionRecord {
+    pub id: String,
+    pub subject: String,
+    pub endpoint: String,
+    pub p256dh: String,
+    pub auth: String,
+    pub created_at: String,
+}
+
+pub struct PushSubscriptionInsert<'a> {
+    pub subject: &'a str,
+    pub endpoint: &'a str,
+    pub p256dh: &'a str,
+    pub auth: &'a str,
+    /// Hash of the web session cookie that registered it, so logging out can unsubscribe.
+    pub session_token_hash: &'a str,
+    pub user_agent: &'a str,
+}
+
+/// Most subscriptions one subject may hold (one per browser/device); the oldest are dropped.
+pub const MAX_PUSH_SUBSCRIPTIONS_PER_SUBJECT: usize = 10;
+
 pub struct SessionStore {
     conn: Mutex<Connection>,
 }
@@ -140,7 +164,21 @@ impl SessionStore {
              CREATE INDEX IF NOT EXISTS idx_web_sessions_expires
                  ON web_sessions (expires_at);
              CREATE INDEX IF NOT EXISTS idx_web_sessions_username
-                 ON web_sessions (username);",
+                 ON web_sessions (username);
+             CREATE TABLE IF NOT EXISTS web_push_subscriptions (
+                 id TEXT PRIMARY KEY,
+                 subject TEXT NOT NULL,
+                 endpoint TEXT NOT NULL UNIQUE,
+                 p256dh TEXT NOT NULL,
+                 auth TEXT NOT NULL,
+                 session_token_hash TEXT NOT NULL DEFAULT '',
+                 user_agent TEXT NOT NULL DEFAULT '',
+                 created_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_web_push_subject
+                 ON web_push_subscriptions (subject, created_at);
+             CREATE INDEX IF NOT EXISTS idx_web_push_session
+                 ON web_push_subscriptions (session_token_hash);",
         )?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -459,8 +497,115 @@ impl SessionStore {
         let now = utc_now();
         let conn = self.conn.lock().expect("sqlite lock");
         conn.execute(
+            "DELETE FROM web_push_subscriptions WHERE session_token_hash IN
+                 (SELECT token_hash FROM web_sessions WHERE expires_at <= ?1)",
+            params![now],
+        )?;
+        conn.execute(
             "DELETE FROM web_sessions WHERE expires_at <= ?1",
             params![now],
+        )
+    }
+
+    /// Registers (or re-registers) a browser subscription. The endpoint is unique, so the same
+    /// browser subscribing again just takes over the row, including after a different user
+    /// logs in on that device.
+    pub fn upsert_push_subscription(
+        &self,
+        sub: PushSubscriptionInsert<'_>,
+    ) -> rusqlite::Result<PushSubscriptionRecord> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        let id = random_id("push");
+        conn.execute(
+            "INSERT INTO web_push_subscriptions
+                 (id, subject, endpoint, p256dh, auth, session_token_hash, user_agent, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(endpoint) DO UPDATE SET
+                 subject = excluded.subject,
+                 p256dh = excluded.p256dh,
+                 auth = excluded.auth,
+                 session_token_hash = excluded.session_token_hash,
+                 user_agent = excluded.user_agent",
+            params![
+                id,
+                sub.subject,
+                sub.endpoint,
+                sub.p256dh,
+                sub.auth,
+                sub.session_token_hash,
+                sub.user_agent,
+                utc_now()
+            ],
+        )?;
+        conn.execute(
+            "DELETE FROM web_push_subscriptions WHERE subject = ?1 AND id NOT IN (
+                 SELECT id FROM web_push_subscriptions WHERE subject = ?1
+                 ORDER BY created_at DESC, rowid DESC LIMIT ?2)",
+            params![sub.subject, MAX_PUSH_SUBSCRIPTIONS_PER_SUBJECT as i64],
+        )?;
+        conn.query_row(
+            "SELECT id, subject, endpoint, p256dh, auth, created_at
+             FROM web_push_subscriptions WHERE endpoint = ?1",
+            params![sub.endpoint],
+            Self::row_to_push_subscription,
+        )
+    }
+
+    fn row_to_push_subscription(
+        row: &rusqlite::Row<'_>,
+    ) -> rusqlite::Result<PushSubscriptionRecord> {
+        Ok(PushSubscriptionRecord {
+            id: row.get(0)?,
+            subject: row.get(1)?,
+            endpoint: row.get(2)?,
+            p256dh: row.get(3)?,
+            auth: row.get(4)?,
+            created_at: row.get(5)?,
+        })
+    }
+
+    pub fn list_push_subscriptions(
+        &self,
+        subject: &str,
+    ) -> rusqlite::Result<Vec<PushSubscriptionRecord>> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        let mut stmt = conn.prepare(
+            "SELECT id, subject, endpoint, p256dh, auth, created_at
+             FROM web_push_subscriptions WHERE subject = ?1 ORDER BY created_at, rowid",
+        )?;
+        stmt.query_map(params![subject], Self::row_to_push_subscription)?
+            .collect()
+    }
+
+    /// Deletes one subscription, but only if it belongs to `subject`.
+    pub fn delete_push_subscription(&self, subject: &str, id: &str) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        let deleted = conn.execute(
+            "DELETE FROM web_push_subscriptions WHERE id = ?1 AND subject = ?2",
+            params![id, subject],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    /// Drops a subscription the push service reported as gone (HTTP 404/410).
+    pub fn delete_push_subscription_by_endpoint(&self, endpoint: &str) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        let deleted = conn.execute(
+            "DELETE FROM web_push_subscriptions WHERE endpoint = ?1",
+            params![endpoint],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    /// Logging out unsubscribes the browser that registered through that web session.
+    pub fn delete_push_subscriptions_for_session(
+        &self,
+        token_hash: &str,
+    ) -> rusqlite::Result<usize> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        conn.execute(
+            "DELETE FROM web_push_subscriptions WHERE session_token_hash = ?1",
+            params![token_hash],
         )
     }
 }

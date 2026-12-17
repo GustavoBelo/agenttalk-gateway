@@ -326,6 +326,23 @@ fn decode_b64_flexible(raw: &str) -> PushResult<Vec<u8>> {
         .map_err(|e| PushError(format!("base64 decode failed: {e}")))
 }
 
+/// Rejects subscription keys that could never encrypt a payload: `p256dh` is an uncompressed
+/// P-256 point (65 bytes) and `auth` a 16-byte secret.
+pub fn validate_subscription_keys(p256dh: &str, auth: &str) -> PushResult<()> {
+    let key = decode_b64_flexible(p256dh)?;
+    if key.len() != 65 || key[0] != 0x04 {
+        return Err(PushError(
+            "push subscription p256dh must be an uncompressed P-256 public key".into(),
+        ));
+    }
+    if decode_b64_flexible(auth)?.len() != 16 {
+        return Err(PushError(
+            "push subscription auth must be a 16-byte secret".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn endpoint_origin(endpoint: &str) -> PushResult<String> {
     let parsed =
         reqwest::Url::parse(endpoint).map_err(|_| PushError("invalid push endpoint URL".into()))?;
