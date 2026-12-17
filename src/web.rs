@@ -68,6 +68,15 @@ pub fn add_routes(router: Router<Arc<GatewayState>>) -> Router<Arc<GatewayState>
         "no-cache"
     );
     let r = static_route!(r, "/icon.svg", "image/svg+xml", "icon.svg", "no-cache");
+    // iOS ignores SVG for home-screen icons, so ship raster copies.
+    let r = static_route!(
+        r,
+        "/apple-touch-icon.png",
+        "image/png",
+        "apple-touch-icon.png",
+        "no-cache"
+    );
+    let r = static_route!(r, "/icon-512.png", "image/png", "icon-512.png", "no-cache");
     let r = static_route!(
         r,
         "/worklet.js",

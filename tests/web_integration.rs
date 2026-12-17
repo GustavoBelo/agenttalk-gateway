@@ -284,6 +284,8 @@ async fn pwa_routes_serve_expected_content_types_and_csp() {
         ("/manifest.webmanifest", "application/manifest+json"),
         ("/sw.js", "text/javascript"),
         ("/icon.svg", "image/svg+xml"),
+        ("/apple-touch-icon.png", "image/png"),
+        ("/icon-512.png", "image/png"),
         ("/worklet.js", "text/javascript"),
         ("/app.js", "text/javascript"),
         ("/styles.css", "text/css"),
