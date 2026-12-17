@@ -43,6 +43,7 @@ trial_credit_usd = 250.0
 warn_usd = 200.0
 soft_stop_usd = 230.0
 hard_stop_usd = 250.0
+# Date-only values mean 00:00:00Z at the START of that UTC day (fail-closed); use RFC3339 for an exact time.
 expires_at = "2027-03-15"
 
 # Google AI Studio Gemini Live backend (monthly UTC budget cap).
@@ -59,7 +60,8 @@ soft_stop_usd = 8.50
 hard_stop_usd = 9.00
 
 # Codex GPT-Live subscription backend (`codex app-server`).
-# Uses a dedicated `codex_home` so its ChatGPT login never collides with another tool's auth.
+# Uses a dedicated `codex_home` (REQUIRED when enabled) so its ChatGPT login never collides with
+# another tool's auth. Child processes only inherit a minimal environment allowlist plus CODEX_HOME.
 # Note: `transport = "webrtc"` is required on codex-cli 0.177.4 for ChatGPT subscription auth.
 [voice.codex_live]
 enabled = false

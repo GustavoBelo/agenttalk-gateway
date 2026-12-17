@@ -13,7 +13,8 @@ use tokio::sync::mpsc;
 use crate::config::{GeminiBackendKind, TokenPrincipal, VoiceEngineId};
 use crate::server::GatewayState;
 use crate::voice::codex_live::{
-    CodexLiveParams, CodexQuotaDecision, evaluate_codex_quota, run_codex_live_session,
+    CodexLiveParams, CodexQuotaDecision, evaluate_codex_quota, refresh_codex_rate_limits_if_stale,
+    run_codex_live_session,
 };
 use crate::voice::delegation::TranscriptRingBuffer;
 use crate::voice::gemini_live::{GeminiLiveParams, run_gemini_live_session};
@@ -264,6 +265,16 @@ impl EngineOrchestrator {
                         }
                         if self.is_in_cooldown(COOLDOWN_CODEX) {
                             fallback_reason = "codex_in_cooldown".into();
+                            continue;
+                        }
+                        // Keep the weekly-quota snapshot fresh (honours `rate_limit_poll_seconds`);
+                        // if it cannot be read the quota is unknown, so skip Codex (fail closed).
+                        if refresh_codex_rate_limits_if_stale(codex_cfg, &state.voice_meter)
+                            .await
+                            .is_err()
+                        {
+                            self.record_cooldown(COOLDOWN_CODEX, 300);
+                            fallback_reason = "codex_rate_limits_unavailable".into();
                             continue;
                         }
                         if let CodexQuotaDecision::Blocked {

@@ -9,6 +9,7 @@
 //! process while keeping pure PCM16LE over WebSocket to `agenttalk-voice`.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,6 +24,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{CodexLiveConfig, CodexTransport, TokenPrincipal, VoiceEngineId};
@@ -63,8 +65,8 @@ pub enum CodexQuotaDecision {
     Blocked { reason: String, cooldown_secs: u64 },
 }
 
-/// Evaluates both the local 5-hour rolling voice cap and the cached ChatGPT weekly quota guard.
-pub fn evaluate_codex_quota(
+/// Local guard only: engine enabled and the rolling 5-hour voice cap (an unreadable ledger blocks).
+fn evaluate_local_voice_cap(
     cfg: &CodexLiveConfig,
     meter: &VoiceMeter,
     extra_minutes: f64,
@@ -75,31 +77,69 @@ pub fn evaluate_codex_quota(
             cooldown_secs: 600,
         };
     }
+    match meter.codex_voice_usage() {
+        Ok(usage) if usage.rolling_5h_minutes + extra_minutes >= cfg.max_5h_voice_minutes => {
+            CodexQuotaDecision::Blocked {
+                reason: "codex_5h_voice_limit_reached".into(),
+                cooldown_secs: 600,
+            }
+        }
+        Ok(_) => CodexQuotaDecision::Allowed,
+        Err(_) => CodexQuotaDecision::Blocked {
+            reason: "codex_meter_error".into(),
+            cooldown_secs: 600,
+        },
+    }
+}
 
-    if let Ok(usage) = meter.codex_voice_usage()
-        && usage.rolling_5h_minutes + extra_minutes >= cfg.max_5h_voice_minutes
+/// Evaluates both the local 5-hour rolling voice cap and the ChatGPT weekly quota guard.
+///
+/// Fails closed: with no rate-limit snapshot, or one older than twice `rate_limit_poll_seconds`,
+/// the quota is unknown and the engine is blocked rather than assumed to have headroom.
+pub fn evaluate_codex_quota(
+    cfg: &CodexLiveConfig,
+    meter: &VoiceMeter,
+    extra_minutes: f64,
+) -> CodexQuotaDecision {
+    evaluate_codex_quota_at(cfg, meter, extra_minutes, Utc::now().timestamp())
+}
+
+pub fn evaluate_codex_quota_at(
+    cfg: &CodexLiveConfig,
+    meter: &VoiceMeter,
+    extra_minutes: f64,
+    now_secs: i64,
+) -> CodexQuotaDecision {
+    if let blocked @ CodexQuotaDecision::Blocked { .. } =
+        evaluate_local_voice_cap(cfg, meter, extra_minutes)
     {
+        return blocked;
+    }
+
+    let max_age_secs = cfg.rate_limit_poll_seconds.saturating_mul(2).max(30) as i64;
+    let Some(rl) = meter.cached_codex_rate_limits().filter(|rl| {
+        rl.fetched_at_epoch_secs
+            .is_some_and(|fetched| now_secs - fetched <= max_age_secs)
+    }) else {
         return CodexQuotaDecision::Blocked {
-            reason: "codex_5h_voice_limit_reached".into(),
+            reason: "codex_rate_limits_unavailable".into(),
+            cooldown_secs: 300,
+        };
+    };
+
+    if rl.ordinary_usage_allowed == Some(false) {
+        return CodexQuotaDecision::Blocked {
+            reason: "codex_usage_disallowed".into(),
             cooldown_secs: 600,
         };
     }
-
-    if let Some(rl) = meter.cached_codex_rate_limits() {
-        if rl.ordinary_usage_allowed == Some(false) {
-            return CodexQuotaDecision::Blocked {
-                reason: "codex_usage_disallowed".into(),
-                cooldown_secs: 600,
-            };
-        }
-        if let Some(weekly_pct) = rl.secondary_used_pct
-            && weekly_pct >= cfg.max_weekly_quota_pct
-        {
-            return CodexQuotaDecision::Blocked {
-                reason: "codex_weekly_quota_guard".into(),
-                cooldown_secs: 600,
-            };
-        }
+    if let Some(weekly_pct) = rl.secondary_used_pct
+        && weekly_pct >= cfg.max_weekly_quota_pct
+    {
+        return CodexQuotaDecision::Blocked {
+            reason: "codex_weekly_quota_guard".into(),
+            cooldown_secs: 600,
+        };
     }
 
     CodexQuotaDecision::Allowed
@@ -118,44 +158,138 @@ pub fn parse_rejected_field_name(message: &str) -> Option<String> {
 }
 
 /// Optional `thread/realtime/start` fields that may be safely dropped if an older/newer
-/// `codex app-server` rejects them as unknown. `clientManagedHandoffs` is intentionally NOT here.
+/// `codex app-server` rejects them as unknown. `clientManagedHandoffs` and
+/// `realtimeStartInstructions` are intentionally NOT here: the latter carries the "answer only
+/// `skip`" instruction that stops phantom tool calls from draining the shared weekly quota.
 fn droppable_fields_for(normalized_field: &str) -> Option<&'static [&'static str]> {
     match normalized_field {
         "delegationackfiller" => Some(&["delegationAckFiller"]),
         "includestartupcontext" => Some(&["includeStartupContext"]),
         "initialitems" => Some(&["initialItems"]),
         "voice" => Some(&["voice"]),
-        "realtimestartinstructions" | "prompt" => Some(&["realtimeStartInstructions", "prompt"]),
+        "prompt" => Some(&["prompt"]),
         _ => None,
     }
 }
 
 pub fn parse_rate_limits_response(val: &Value) -> CodexRateLimitSnapshot {
+    parse_rate_limits_response_with_prev(val, None)
+}
+
+/// Parses `account/rateLimits/read` and `account/rateLimits/updated` payloads. The `updated`
+/// notification may omit fields (notably `ordinaryUsageAllowed`); an omitted field keeps the last
+/// known value so a partial update can never silently lift an earlier block.
+pub fn parse_rate_limits_response_with_prev(
+    val: &Value,
+    prev: Option<&CodexRateLimitSnapshot>,
+) -> CodexRateLimitSnapshot {
     let rl = val.get("rateLimits").unwrap_or(&Value::Null);
     let primary = rl.get("primary");
     let secondary = rl.get("secondary");
 
+    let plan_type = rl
+        .get("planType")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| prev.and_then(|p| p.plan_type.clone()));
+    let ordinary_usage_allowed = val
+        .get("ordinaryUsageAllowed")
+        .and_then(Value::as_bool)
+        .or_else(|| prev.and_then(|p| p.ordinary_usage_allowed));
+    let primary_used_pct = primary
+        .and_then(|p| p.get("usedPercent"))
+        .and_then(Value::as_u64)
+        .map(|v| v as u32)
+        .or_else(|| prev.and_then(|p| p.primary_used_pct));
+    let primary_resets_at = primary
+        .and_then(|p| p.get("resetsAt"))
+        .and_then(Value::as_i64)
+        .or_else(|| prev.and_then(|p| p.primary_resets_at));
+    let secondary_used_pct = secondary
+        .and_then(|s| s.get("usedPercent"))
+        .and_then(Value::as_u64)
+        .map(|v| v as u32)
+        .or_else(|| prev.and_then(|p| p.secondary_used_pct));
+    let secondary_resets_at = secondary
+        .and_then(|s| s.get("resetsAt"))
+        .and_then(Value::as_i64)
+        .or_else(|| prev.and_then(|p| p.secondary_resets_at));
+
     CodexRateLimitSnapshot {
-        plan_type: rl
-            .get("planType")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        ordinary_usage_allowed: val.get("ordinaryUsageAllowed").and_then(Value::as_bool),
-        primary_used_pct: primary
-            .and_then(|p| p.get("usedPercent"))
-            .and_then(Value::as_u64)
-            .map(|v| v as u32),
-        primary_resets_at: primary
-            .and_then(|p| p.get("resetsAt"))
-            .and_then(Value::as_i64),
-        secondary_used_pct: secondary
-            .and_then(|s| s.get("usedPercent"))
-            .and_then(Value::as_u64)
-            .map(|v| v as u32),
-        secondary_resets_at: secondary
-            .and_then(|s| s.get("resetsAt"))
-            .and_then(Value::as_i64),
+        plan_type,
+        ordinary_usage_allowed,
+        primary_used_pct,
+        primary_resets_at,
+        secondary_used_pct,
+        secondary_resets_at,
         fetched_at_epoch_secs: Some(Utc::now().timestamp()),
+    }
+}
+
+/// Environment variables a spawned child may inherit. Everything else (Gemini/Google/gateway
+/// secrets, OpenAI/Codex API keys, ...) is dropped so a compromised or chatty child can never read
+/// them. `CODEX_HOME` is added separately from config.
+const CHILD_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+fn sanitized_child_env<I>(cfg: &CodexLiveConfig, parent: I) -> Vec<(OsString, OsString)>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    let mut out: Vec<(OsString, OsString)> = parent
+        .into_iter()
+        .filter(|(k, _)| k.to_str().is_some_and(|k| CHILD_ENV_ALLOWLIST.contains(&k)))
+        .collect();
+    if let Some(home) = &cfg.codex_home {
+        out.push((OsString::from("CODEX_HOME"), home.clone().into_os_string()));
+    }
+    out
+}
+
+/// Clears the inherited environment (allowlist only) and moves the child into its own process
+/// group so the whole tree can be killed together.
+fn harden_child_command(cmd: &mut Command, cfg: &CodexLiveConfig) {
+    cmd.env_clear();
+    cmd.envs(sanitized_child_env(cfg, std::env::vars_os()));
+    #[cfg(unix)]
+    cmd.process_group(0);
+}
+
+/// Kills the child's whole process group when dropped, so helpers it spawned (browsers, python
+/// workers, ...) never outlive the session. The child is its own group leader (`process_group(0)`).
+struct ProcessGroupGuard {
+    pgid: Option<i32>,
+}
+
+impl ProcessGroupGuard {
+    fn for_child(child: &Child) -> Self {
+        Self {
+            pgid: child.id().and_then(|pid| i32::try_from(pid).ok()),
+        }
+    }
+
+    fn kill(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            // SAFETY: plain syscall on a pid we created and own; a stale pgid only yields ESRCH.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill();
     }
 }
 
@@ -163,6 +297,7 @@ type PendingRpcMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String
 
 struct CodexAppServer {
     child: Child,
+    process_group: ProcessGroupGuard,
     stdin: Arc<AsyncMutex<ChildStdin>>,
     pending: PendingRpcMap,
     seq: AtomicU64,
@@ -181,12 +316,10 @@ impl CodexAppServer {
             "-c",
             "suppress_unstable_features_warning=true",
         ]);
-        // Strip API keys so codex app-server strictly uses the ChatGPT subscription auth.
-        cmd.env_remove("OPENAI_API_KEY");
-        cmd.env_remove("CODEX_API_KEY");
-        if let Some(ref home) = cfg.codex_home {
-            cmd.env("CODEX_HOME", home);
-        }
+        // Allowlist-only environment: this also strips OPENAI_API_KEY/CODEX_API_KEY so
+        // codex app-server strictly uses the ChatGPT subscription auth, and keeps every
+        // Gemini/Google/gateway secret out of the child.
+        harden_child_command(&mut cmd, cfg);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -203,6 +336,9 @@ impl CodexAppServer {
             .stdout
             .take()
             .ok_or_else(|| "codex app-server stdout unavailable".to_string())?;
+        let process_group = ProcessGroupGuard::for_child(&child);
+        let stdin = Arc::new(AsyncMutex::new(stdin));
+        let stdin_reader = Arc::clone(&stdin);
 
         let pending: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_reader = Arc::clone(&pending);
@@ -218,7 +354,23 @@ impl CodexAppServer {
                 let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
                     continue;
                 };
-                if let Some(id) = val.get("id").and_then(Value::as_u64) {
+                let has_method = val.get("method").is_some();
+                // Server-initiated requests carry BOTH `id` and `method`; they must never be
+                // mistaken for the response to one of our own (colliding) request ids.
+                if has_method && let Some(req_id) = val.get("id").cloned() {
+                    // Nothing here may approve or run anything on the server's behalf: deny.
+                    let reject = json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32601, "message": "unsupported server request" }
+                    });
+                    if let Ok(mut line) = serde_json::to_string(&reject) {
+                        line.push('\n');
+                        let mut stdin = stdin_reader.lock().await;
+                        let _ = stdin.write_all(line.as_bytes()).await;
+                        let _ = stdin.flush().await;
+                    }
+                } else if !has_method && let Some(id) = val.get("id").and_then(Value::as_u64) {
                     let tx = pending_reader.lock().expect("pending lock").remove(&id);
                     if let Some(tx) = tx {
                         if let Some(err) = val.get("error") {
@@ -232,15 +384,18 @@ impl CodexAppServer {
                             let _ = tx.send(Ok(val.get("result").cloned().unwrap_or(Value::Null)));
                         }
                     }
-                } else if val.get("method").is_some() && notifs_tx.send(val).await.is_err() {
+                } else if has_method && notifs_tx.send(val).await.is_err() {
                     break;
                 }
             }
+            // App-server gone: fail every in-flight request now instead of after its timeout.
+            pending_reader.lock().expect("pending lock").clear();
         });
 
         let server = Self {
             child,
-            stdin: Arc::new(AsyncMutex::new(stdin)),
+            process_group,
+            stdin,
             pending,
             seq: AtomicU64::new(0),
             notifs_rx,
@@ -314,15 +469,33 @@ impl CodexAppServer {
                 Duration::from_secs(10),
             )
             .await?;
-        let snap = parse_rate_limits_response(&res);
+        let snap =
+            parse_rate_limits_response_with_prev(&res, meter.cached_codex_rate_limits().as_ref());
         meter.update_codex_rate_limits(snap.clone());
         Ok(snap)
     }
 
+    /// Reuses the cached snapshot while it is younger than `rate_limit_poll_seconds`, otherwise
+    /// asks the running app-server. Errors are returned so callers can fail closed.
+    async fn refresh_rate_limits_if_stale(
+        &self,
+        cfg: &CodexLiveConfig,
+        meter: &VoiceMeter,
+    ) -> Result<CodexRateLimitSnapshot, String> {
+        if let Some(cached) = fresh_rate_limits(cfg, meter) {
+            return Ok(cached);
+        }
+        self.refresh_rate_limits(meter).await
+    }
+
     async fn start_thread(&self, cfg: &CodexLiveConfig) -> Result<String, String> {
+        // The agent thread exists only to host the realtime session; it must never be able to run
+        // tools or touch the filesystem, even if a phantom tool call slips past the skip prompt.
         let mut body = json!({
             "cwd": "/tmp",
-            "modelProvider": "openai"
+            "modelProvider": "openai",
+            "approvalPolicy": "never",
+            "sandbox": "read-only"
         });
         if let Some(ref model) = cfg.agent_model
             && !model.is_empty()
@@ -370,6 +543,11 @@ impl CodexAppServer {
                             .collect();
                         if norm == "clientmanagedhandoffs" {
                             return Err(("codex_handoff_unsupported".into(), 900));
+                        }
+                        // Without the skip instruction (with client-managed handoffs) the model may
+                        // run phantom tool calls against the weekly quota: refuse to start.
+                        if norm == "realtimestartinstructions" {
+                            return Err(("codex_skip_instructions_unsupported".into(), 900));
                         }
                         if let Some(group) = droppable_fields_for(&norm) {
                             let mut removed = false;
@@ -435,8 +613,19 @@ impl CodexAppServer {
                 )
                 .await;
         }
+        self.process_group.kill();
         let _ = self.child.kill().await;
     }
+}
+
+/// Cached snapshot younger than `rate_limit_poll_seconds`, if any.
+fn fresh_rate_limits(cfg: &CodexLiveConfig, meter: &VoiceMeter) -> Option<CodexRateLimitSnapshot> {
+    let now_secs = Utc::now().timestamp();
+    meter.cached_codex_rate_limits().filter(|cached| {
+        cached
+            .fetched_at_epoch_secs
+            .is_some_and(|fetched| now_secs - fetched < cfg.rate_limit_poll_seconds as i64)
+    })
 }
 
 /// Probes `account/rateLimits/read` if the cached snapshot is missing or older than `rate_limit_poll_seconds`.
@@ -447,11 +636,7 @@ pub async fn refresh_codex_rate_limits_if_stale(
     if !cfg.enabled {
         return Ok(None);
     }
-    let now_secs = Utc::now().timestamp();
-    if let Some(cached) = meter.cached_codex_rate_limits()
-        && let Some(fetched) = cached.fetched_at_epoch_secs
-        && now_secs - fetched < cfg.rate_limit_poll_seconds as i64
-    {
+    if let Some(cached) = fresh_rate_limits(cfg, meter) {
         return Ok(Some(cached));
     }
     let mut server = CodexAppServer::spawn(cfg).await?;
@@ -462,6 +647,7 @@ pub async fn refresh_codex_rate_limits_if_stale(
 
 struct WebRtcHelperProcess {
     child: Child,
+    process_group: ProcessGroupGuard,
     stdin: ChildStdin,
     events_rx: mpsc::Receiver<Value>,
 }
@@ -488,6 +674,9 @@ impl WebRtcHelperProcess {
             Command::new(&helper_path)
         };
 
+        // The helper terminates third-party WebRTC media: it gets the same minimal environment
+        // (no Gemini/Google/gateway secrets) and its own process group as the app-server.
+        harden_child_command(&mut cmd, cfg);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -499,6 +688,7 @@ impl WebRtcHelperProcess {
                 helper_path.display()
             )
         })?;
+        let process_group = ProcessGroupGuard::for_child(&child);
         let stdin = child
             .stdin
             .take()
@@ -553,6 +743,7 @@ impl WebRtcHelperProcess {
         Ok((
             Self {
                 child,
+                process_group,
                 stdin,
                 events_rx,
             },
@@ -575,6 +766,7 @@ impl WebRtcHelperProcess {
 
     async fn close(&mut self) {
         let _ = self.send_json(json!({ "type": "close" })).await;
+        self.process_group.kill();
         let _ = self.child.kill().await;
     }
 }
@@ -583,6 +775,81 @@ struct DelegationDone {
     item_id: String,
     response_text: String,
     via_oai_dc: bool,
+    /// Token of the task that produced this result; cancelled means a barge-in discarded it.
+    cancel: CancellationToken,
+}
+
+/// A result from a task that was cancelled (barge-in) must neither be spoken nor be allowed to
+/// clear the bookkeeping of a newer delegation that started after the barge-in.
+fn delegation_done_is_stale(done: &DelegationDone) -> bool {
+    done.cancel.is_cancelled()
+}
+
+/// Per-session voice usage that feeds the rolling 5-hour cap. Rows are persisted incrementally, so
+/// only the part not yet written ("unpersisted") must be added on top of the stored rolling total.
+struct SessionUsage {
+    started: Instant,
+    audio_ms: u64,
+    persisted_audio_ms: u64,
+    persisted_wall_ms: u64,
+}
+
+impl SessionUsage {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            audio_ms: 0,
+            persisted_audio_ms: 0,
+            persisted_wall_ms: 0,
+        }
+    }
+
+    fn wall_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    /// Same `MAX(audio, wall)` rule the meter applies per stored row.
+    fn unpersisted_ms(&self) -> u64 {
+        let audio = self.audio_ms.saturating_sub(self.persisted_audio_ms);
+        let wall = self.wall_ms().saturating_sub(self.persisted_wall_ms);
+        audio.max(wall)
+    }
+
+    fn unpersisted_minutes(&self) -> f64 {
+        self.unpersisted_ms() as f64 / 60_000.0
+    }
+
+    /// Writes the not-yet-persisted delta as one row; no-op when nothing accrued.
+    fn persist(&mut self, meter: &VoiceMeter, session_id: &str) -> rusqlite::Result<()> {
+        let wall_total = self.wall_ms();
+        let audio_delta = self.audio_ms.saturating_sub(self.persisted_audio_ms);
+        let wall_delta = wall_total.saturating_sub(self.persisted_wall_ms);
+        if audio_delta == 0 && wall_delta == 0 {
+            return Ok(());
+        }
+        meter.record_codex_voice_usage(session_id, audio_delta, wall_delta)?;
+        self.persisted_audio_ms = self.audio_ms;
+        self.persisted_wall_ms = wall_total;
+        Ok(())
+    }
+}
+
+/// Timing knobs for the in-session quota guards. Production uses [`Default`]; tests shorten them.
+#[derive(Debug, Clone, Copy)]
+pub struct CodexLiveTiming {
+    /// How often the 5-hour voice cap and the rate-limit freshness are enforced.
+    pub tick: Duration,
+    /// How often accrued voice usage is written to SQLite (it is also written on exit).
+    pub persist_interval: Duration,
+}
+
+impl Default for CodexLiveTiming {
+    fn default() -> Self {
+        Self {
+            tick: Duration::from_secs(10),
+            persist_interval: Duration::from_secs(30),
+        }
+    }
 }
 
 struct QueuedDelegation {
@@ -593,7 +860,7 @@ struct QueuedDelegation {
 }
 
 /// Runs a `gpt-live-subscription` session via `codex app-server` (WebRTC bridge default or WebSocket).
-/// Persists audio/wall duration into `codex_voice_usage` on exit.
+/// Persists audio/wall duration into `codex_voice_usage` periodically and on exit.
 pub async fn run_codex_live_session(
     state: Arc<GatewayState>,
     principal: TokenPrincipal,
@@ -602,11 +869,35 @@ pub async fn run_codex_live_session(
     server_tx: &mpsc::Sender<LiveServerEvent>,
     transcript_buf: Arc<Mutex<TranscriptRingBuffer>>,
 ) -> EngineExitReason {
+    run_codex_live_session_with_timing(
+        state,
+        principal,
+        params,
+        client_rx,
+        server_tx,
+        transcript_buf,
+        CodexLiveTiming::default(),
+    )
+    .await
+}
+
+/// Same as [`run_codex_live_session`] with explicit guard timings (used by tests).
+pub async fn run_codex_live_session_with_timing(
+    state: Arc<GatewayState>,
+    principal: TokenPrincipal,
+    params: CodexLiveParams,
+    client_rx: &mut mpsc::Receiver<LiveClientEvent>,
+    server_tx: &mpsc::Sender<LiveServerEvent>,
+    transcript_buf: Arc<Mutex<TranscriptRingBuffer>>,
+    timing: CodexLiveTiming,
+) -> EngineExitReason {
     let codex_cfg = state.config.voice.codex_live.clone();
+    // Cheap local pre-check before spawning anything. The weekly-quota snapshot is (re)fetched
+    // from the app-server just below and then evaluated, failing closed.
     if let CodexQuotaDecision::Blocked {
         reason,
         cooldown_secs,
-    } = evaluate_codex_quota(&codex_cfg, &state.voice_meter, 0.0)
+    } = evaluate_local_voice_cap(&codex_cfg, &state.voice_meter, 0.0)
     {
         return EngineExitReason::Fallback {
             reason,
@@ -625,11 +916,22 @@ pub async fn run_codex_live_session(
     };
 
     // Refresh rate limits before opening a voice session so shared weekly quota is protected.
-    if server.refresh_rate_limits(&state.voice_meter).await.is_ok()
-        && let CodexQuotaDecision::Blocked {
-            reason,
-            cooldown_secs,
-        } = evaluate_codex_quota(&codex_cfg, &state.voice_meter, 0.0)
+    // If the quota cannot be read the engine fails closed instead of assuming headroom.
+    if server
+        .refresh_rate_limits_if_stale(&codex_cfg, &state.voice_meter)
+        .await
+        .is_err()
+    {
+        server.shutdown(None).await;
+        return EngineExitReason::Fallback {
+            reason: "codex_rate_limits_unavailable".into(),
+            cooldown_secs: 300,
+        };
+    }
+    if let CodexQuotaDecision::Blocked {
+        reason,
+        cooldown_secs,
+    } = evaluate_codex_quota(&codex_cfg, &state.voice_meter, 0.0)
     {
         server.shutdown(None).await;
         return EngineExitReason::Fallback {
@@ -806,9 +1108,12 @@ pub async fn run_codex_live_session(
         .send(LiveServerEvent::State { state: "listening" })
         .await;
 
-    let session_started = Instant::now();
-    let mut audio_duration_ms: u64 = 0;
+    let mut usage = SessionUsage::new();
+    let mut bot_speaking = false;
     let mut current_bot_turn_id = String::new();
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + timing.tick, timing.tick);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut last_persist = Instant::now();
     let mut active_deleg_cancel: Option<CancellationToken> = None;
     let mut queued_deleg: Option<QueuedDelegation> = None;
     let (deleg_tx, mut deleg_rx) = mpsc::channel::<DelegationDone>(8);
@@ -830,6 +1135,7 @@ pub async fn run_codex_live_session(
                         if let Some(tok) = active_deleg_cancel.take() {
                             tok.cancel();
                         }
+                        bot_speaking = false;
                         let _ = server_tx.send(LiveServerEvent::PlaybackFlush).await;
                         let _ = server_tx.send(LiveServerEvent::State { state: "listening" }).await;
                         if !current_bot_turn_id.is_empty() {
@@ -880,24 +1186,30 @@ pub async fn run_codex_live_session(
 
             maybe_done = deleg_rx.recv() => {
                 if let Some(done) = maybe_done {
-                    active_deleg_cancel = None;
-                    let prefix = if is_portuguese(&params.language) {
-                        "Resultado da tarefa (responda ao usuário de forma breve e natural): "
-                    } else {
-                        "Task result (answer the user briefly and naturally): "
-                    };
-                    let msg_text = format!("{prefix}{}", done.response_text);
-                    let _ = send_delegation_response(
-                        &server,
-                        &mut helper_opt,
-                        &active_thread_id,
-                        &done.item_id,
-                        &msg_text,
-                        done.via_oai_dc,
-                    ).await;
+                    // A cancelled (barge-in) task's late result is dropped and must not clear the
+                    // bookkeeping of a newer delegation started after the barge-in.
+                    if !delegation_done_is_stale(&done) {
+                        active_deleg_cancel = None;
+                        let prefix = if is_portuguese(&params.language) {
+                            "Resultado da tarefa (responda ao usuário de forma breve e natural): "
+                        } else {
+                            "Task result (answer the user briefly and naturally): "
+                        };
+                        let msg_text = format!("{prefix}{}", done.response_text);
+                        let _ = send_delegation_response(
+                            &server,
+                            &mut helper_opt,
+                            &active_thread_id,
+                            &done.item_id,
+                            &msg_text,
+                            done.via_oai_dc,
+                        ).await;
+                    }
 
-                    // Drain single-slot queue if within 60s TTL
-                    if let Some(q) = queued_deleg.take() {
+                    // Drain single-slot queue if idle and within 60s TTL
+                    if active_deleg_cancel.is_none()
+                        && let Some(q) = queued_deleg.take()
+                    {
                         if q.queued_at.elapsed() <= QUEUED_DELEGATION_TTL {
                             let cancel = spawn_delegation_task(
                                 Arc::clone(&state),
@@ -930,6 +1242,37 @@ pub async fn run_codex_live_session(
                 }
             }
 
+            // In-session quota guard: enforces the rolling 5h voice cap against wall-clock time
+            // even if the server never reports `session.usage.updated`, keeps the weekly-quota
+            // snapshot fresh, and persists accrued usage so a crash cannot lose it.
+            _ = tick.tick() => {
+                if server
+                    .refresh_rate_limits_if_stale(&codex_cfg, &state.voice_meter)
+                    .await
+                    .is_err()
+                {
+                    break EngineExitReason::Fallback {
+                        reason: "codex_rate_limits_unavailable".into(),
+                        cooldown_secs: 300,
+                    };
+                }
+                if let CodexQuotaDecision::Blocked { reason, cooldown_secs } =
+                    evaluate_codex_quota(&codex_cfg, &state.voice_meter, usage.unpersisted_minutes())
+                {
+                    break EngineExitReason::Fallback { reason, cooldown_secs };
+                }
+                if last_persist.elapsed() >= timing.persist_interval {
+                    last_persist = Instant::now();
+                    if let Err(err) = usage.persist(&state.voice_meter, &params.session_id) {
+                        eprintln!("voice: codex usage persistence failed, failing closed: {err}");
+                        break EngineExitReason::Fallback {
+                            reason: "codex_meter_error".into(),
+                            cooldown_secs: 600,
+                        };
+                    }
+                }
+            }
+
             maybe_helper = recv_helper(&mut helper_opt) => {
                 let Some(ev) = maybe_helper else {
                     break EngineExitReason::Fallback {
@@ -942,13 +1285,7 @@ pub async fn run_codex_live_session(
                         if let Some(b64) = ev.get("data").and_then(Value::as_str)
                             && let Ok(pcm24) = BASE64_STD.decode(b64.as_bytes())
                         {
-                            let _ = server_tx.send(LiveServerEvent::State { state: "speaking" }).await;
-                            let out = if params.output_sample_rate == 16_000 {
-                                resample_pcm16_24k_to_16k(&pcm24)
-                            } else {
-                                pcm24
-                            };
-                            let _ = server_tx.send(LiveServerEvent::AudioChunk(out)).await;
+                            emit_bot_audio(server_tx, params.output_sample_rate, pcm24, &mut bot_speaking).await;
                         }
                     }
                     "oai_event" => {
@@ -964,7 +1301,8 @@ pub async fn run_codex_live_session(
                                 &active_thread_id,
                                 &transcript_buf,
                                 server_tx,
-                                &mut audio_duration_ms,
+                                &mut usage,
+                                &mut bot_speaking,
                                 &mut current_bot_turn_id,
                                 &mut active_deleg_cancel,
                                 &mut queued_deleg,
@@ -1000,13 +1338,7 @@ pub async fn run_codex_live_session(
                         if let Some(b64) = p.get("audio").and_then(|a| a.get("data")).and_then(Value::as_str)
                             && let Ok(pcm24) = BASE64_STD.decode(b64.as_bytes())
                         {
-                            let _ = server_tx.send(LiveServerEvent::State { state: "speaking" }).await;
-                            let out = if params.output_sample_rate == 16_000 {
-                                resample_pcm16_24k_to_16k(&pcm24)
-                            } else {
-                                pcm24
-                            };
-                            let _ = server_tx.send(LiveServerEvent::AudioChunk(out)).await;
+                            emit_bot_audio(server_tx, params.output_sample_rate, pcm24, &mut bot_speaking).await;
                         }
                     }
                     "thread/realtime/transcript/done" => {
@@ -1054,8 +1386,15 @@ pub async fn run_codex_live_session(
                         };
                     }
                     "account/rateLimits/updated" => {
-                        let snap = parse_rate_limits_response(p);
+                        let prev = state.voice_meter.cached_codex_rate_limits();
+                        let snap = parse_rate_limits_response_with_prev(p, prev.as_ref());
                         state.voice_meter.update_codex_rate_limits(snap);
+                        // Enforce the weekly guard mid-session, not only at session start.
+                        if let CodexQuotaDecision::Blocked { reason, cooldown_secs } =
+                            evaluate_codex_quota(&codex_cfg, &state.voice_meter, usage.unpersisted_minutes())
+                        {
+                            break EngineExitReason::Fallback { reason, cooldown_secs };
+                        }
                     }
                     _ => {}
                 }
@@ -1071,16 +1410,33 @@ pub async fn run_codex_live_session(
     }
     server.shutdown(Some(&active_thread_id)).await;
 
-    let wall_ms = session_started.elapsed().as_millis() as u64;
-    if audio_duration_ms > 0 || wall_ms > 0 {
-        let _ = state.voice_meter.record_codex_voice_usage(
-            &params.session_id,
-            audio_duration_ms,
-            wall_ms,
-        );
+    if let Err(err) = usage.persist(&state.voice_meter, &params.session_id) {
+        eprintln!("voice: codex usage persistence on exit failed: {err}");
     }
 
     exit_reason
+}
+
+/// Forwards one chunk of bot audio. `State{speaking}` is emitted only on the listening->speaking
+/// transition, never per audio chunk.
+async fn emit_bot_audio(
+    server_tx: &mpsc::Sender<LiveServerEvent>,
+    output_sample_rate: u32,
+    pcm24: Vec<u8>,
+    bot_speaking: &mut bool,
+) {
+    if !*bot_speaking {
+        *bot_speaking = true;
+        let _ = server_tx
+            .send(LiveServerEvent::State { state: "speaking" })
+            .await;
+    }
+    let out = if output_sample_rate == 16_000 {
+        resample_pcm16_24k_to_16k(&pcm24)
+    } else {
+        pcm24
+    };
+    let _ = server_tx.send(LiveServerEvent::AudioChunk(out)).await;
 }
 
 async fn recv_helper(helper: &mut Option<WebRtcHelperProcess>) -> Option<Value> {
@@ -1118,7 +1474,8 @@ async fn handle_oai_event(
     thread_id: &str,
     transcript_buf: &Arc<Mutex<TranscriptRingBuffer>>,
     server_tx: &mpsc::Sender<LiveServerEvent>,
-    audio_duration_ms: &mut u64,
+    usage: &mut SessionUsage,
+    bot_speaking: &mut bool,
     current_bot_turn_id: &mut String,
     active_deleg_cancel: &mut Option<CancellationToken>,
     queued_deleg: &mut Option<QueuedDelegation>,
@@ -1156,6 +1513,7 @@ async fn handle_oai_event(
                         .await;
                 }
                 if role == "assistant" {
+                    *bot_speaking = false;
                     let _ = server_tx
                         .send(LiveServerEvent::State { state: "listening" })
                         .await;
@@ -1168,12 +1526,12 @@ async fn handle_oai_event(
                 .and_then(|u| u.get("audio_duration_ms"))
                 .and_then(Value::as_u64)
             {
-                *audio_duration_ms = (*audio_duration_ms).max(ms);
-                let extra_mins = *audio_duration_ms as f64 / 60_000.0;
+                usage.audio_ms = usage.audio_ms.max(ms);
                 if let CodexQuotaDecision::Blocked {
                     reason,
                     cooldown_secs,
-                } = evaluate_codex_quota(codex_cfg, &state.voice_meter, extra_mins)
+                } =
+                    evaluate_codex_quota(codex_cfg, &state.voice_meter, usage.unpersisted_minutes())
                 {
                     return Some(EngineExitReason::Fallback {
                         reason,
@@ -1325,6 +1683,7 @@ fn spawn_delegation_task(
 ) -> CancellationToken {
     let cancel = CancellationToken::new();
     let cancel_task = cancel.clone();
+    let cancel_done = cancel.clone();
     let sid = params.session_id.clone();
     let lang = params.language.clone();
     let recent_ctx = transcript_buf
@@ -1351,6 +1710,7 @@ fn spawn_delegation_task(
                 item_id,
                 response_text,
                 via_oai_dc,
+                cancel: cancel_done,
             })
             .await;
     });
@@ -1390,5 +1750,220 @@ async fn send_delegation_response(
             )
             .await
             .map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+            .collect()
+    }
+
+    fn snapshot(
+        fetched: i64,
+        weekly: Option<u32>,
+        allowed: Option<bool>,
+    ) -> CodexRateLimitSnapshot {
+        CodexRateLimitSnapshot {
+            plan_type: None,
+            ordinary_usage_allowed: allowed,
+            primary_used_pct: None,
+            primary_resets_at: None,
+            secondary_used_pct: weekly,
+            secondary_resets_at: None,
+            fetched_at_epoch_secs: Some(fetched),
+        }
+    }
+
+    fn meter() -> (tempfile::TempDir, VoiceMeter) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let meter = VoiceMeter::open(&tmp.path().join("m.sqlite3")).unwrap();
+        (tmp, meter)
+    }
+
+    #[test]
+    fn child_env_keeps_only_the_allowlist_plus_configured_codex_home() {
+        let cfg = CodexLiveConfig {
+            enabled: true,
+            codex_home: Some(PathBuf::from("/srv/isolated-home")),
+            ..CodexLiveConfig::default()
+        };
+        let parent = os(&[
+            ("PATH", "/usr/bin"),
+            ("HOME", "/home/u"),
+            ("USER", "u"),
+            ("LANG", "C.UTF-8"),
+            ("LC_ALL", "C.UTF-8"),
+            ("TMPDIR", "/tmp"),
+            ("SSL_CERT_FILE", "/etc/ssl/cert.pem"),
+            ("SSL_CERT_DIR", "/etc/ssl/certs"),
+            ("GEMINI_API_KEY", "secret-1"),
+            ("AGENTTALK_GEMINI_API_KEY", "secret-2"),
+            ("GOOGLE_APPLICATION_CREDENTIALS", "/x/sa.json"),
+            ("OPENAI_API_KEY", "secret-3"),
+            ("CODEX_API_KEY", "secret-4"),
+            ("AGENTTALK_TOKEN_VOICE", "secret-5"),
+            ("CODEX_HOME", "/home/u/.codex"),
+        ]);
+        let env: HashMap<String, String> = sanitized_child_env(&cfg, parent)
+            .into_iter()
+            .map(|(k, v)| (k.into_string().unwrap(), v.into_string().unwrap()))
+            .collect();
+
+        let mut keys: Vec<&str> = env.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "CODEX_HOME",
+                "HOME",
+                "LANG",
+                "LC_ALL",
+                "PATH",
+                "SSL_CERT_DIR",
+                "SSL_CERT_FILE",
+                "TMPDIR",
+                "USER"
+            ]
+        );
+        assert_eq!(
+            env["CODEX_HOME"], "/srv/isolated-home",
+            "config wins over the parent's value"
+        );
+    }
+
+    #[test]
+    fn child_env_has_no_codex_home_when_none_configured() {
+        let cfg = CodexLiveConfig::default();
+        let env = sanitized_child_env(
+            &cfg,
+            os(&[("CODEX_HOME", "/home/u/.codex"), ("PATH", "/bin")]),
+        );
+        assert_eq!(env, os(&[("PATH", "/bin")]));
+    }
+
+    #[test]
+    fn realtime_start_instructions_are_not_droppable_but_prompt_is() {
+        assert!(droppable_fields_for("realtimestartinstructions").is_none());
+        assert!(droppable_fields_for("clientmanagedhandoffs").is_none());
+        assert_eq!(droppable_fields_for("prompt"), Some(&["prompt"][..]));
+        assert_eq!(
+            droppable_fields_for("delegationackfiller"),
+            Some(&["delegationAckFiller"][..])
+        );
+    }
+
+    #[test]
+    fn quota_guard_fails_closed_without_a_fresh_snapshot() {
+        let (_tmp, meter) = meter();
+        let cfg = CodexLiveConfig {
+            enabled: true,
+            rate_limit_poll_seconds: 60,
+            ..CodexLiveConfig::default()
+        };
+        let now = 1_000_000;
+        let reason = |d: CodexQuotaDecision| match d {
+            CodexQuotaDecision::Blocked { reason, .. } => reason,
+            CodexQuotaDecision::Allowed => "allowed".to_string(),
+        };
+
+        // Nothing cached.
+        assert_eq!(
+            reason(evaluate_codex_quota_at(&cfg, &meter, 0.0, now)),
+            "codex_rate_limits_unavailable"
+        );
+        // Stale (older than 2x the poll interval).
+        meter.update_codex_rate_limits(snapshot(now - 121, Some(10), Some(true)));
+        assert_eq!(
+            reason(evaluate_codex_quota_at(&cfg, &meter, 0.0, now)),
+            "codex_rate_limits_unavailable"
+        );
+        // Fresh and under the limits.
+        meter.update_codex_rate_limits(snapshot(now - 30, Some(10), Some(true)));
+        assert_eq!(
+            reason(evaluate_codex_quota_at(&cfg, &meter, 0.0, now)),
+            "allowed"
+        );
+        // Fresh but weekly quota exhausted / usage disallowed.
+        meter.update_codex_rate_limits(snapshot(now - 30, Some(90), Some(true)));
+        assert_eq!(
+            reason(evaluate_codex_quota_at(&cfg, &meter, 0.0, now)),
+            "codex_weekly_quota_guard"
+        );
+        meter.update_codex_rate_limits(snapshot(now - 30, Some(10), Some(false)));
+        assert_eq!(
+            reason(evaluate_codex_quota_at(&cfg, &meter, 0.0, now)),
+            "codex_usage_disallowed"
+        );
+    }
+
+    #[test]
+    fn partial_rate_limit_update_keeps_previous_block_and_percentages() {
+        let prev = CodexRateLimitSnapshot {
+            ordinary_usage_allowed: Some(false),
+            secondary_used_pct: Some(91),
+            secondary_resets_at: Some(1_800_500_000),
+            plan_type: Some("plus".into()),
+            ..CodexRateLimitSnapshot::default()
+        };
+        // `account/rateLimits/updated` that only carries the primary window.
+        let update = json!({ "rateLimits": { "primary": { "usedPercent": 12, "resetsAt": 5 } } });
+        let merged = parse_rate_limits_response_with_prev(&update, Some(&prev));
+        assert_eq!(merged.ordinary_usage_allowed, Some(false));
+        assert_eq!(merged.secondary_used_pct, Some(91));
+        assert_eq!(merged.secondary_resets_at, Some(1_800_500_000));
+        assert_eq!(merged.plan_type.as_deref(), Some("plus"));
+        assert_eq!(merged.primary_used_pct, Some(12));
+
+        // Explicit values always win, and without history nothing is invented.
+        let explicit = json!({
+            "ordinaryUsageAllowed": true,
+            "rateLimits": { "secondary": { "usedPercent": 3 } }
+        });
+        let m2 = parse_rate_limits_response_with_prev(&explicit, Some(&prev));
+        assert_eq!(m2.ordinary_usage_allowed, Some(true));
+        assert_eq!(m2.secondary_used_pct, Some(3));
+        let m3 = parse_rate_limits_response(&update);
+        assert_eq!(m3.ordinary_usage_allowed, None);
+        assert_eq!(m3.secondary_used_pct, None);
+    }
+
+    #[test]
+    fn session_usage_counts_only_the_unpersisted_delta() {
+        let (_tmp, meter) = meter();
+        let mut usage = SessionUsage::new();
+        usage.audio_ms = 90_000;
+        // MAX(audio, wall): audio dominates here.
+        assert!((usage.unpersisted_minutes() - 1.5).abs() < 0.05);
+
+        usage.persist(&meter, "s1").unwrap();
+        let stored = meter.codex_voice_usage().unwrap().rolling_5h_minutes;
+        assert!((stored - 1.5).abs() < 0.05, "stored {stored}");
+        assert!(
+            usage.unpersisted_minutes() < 0.05,
+            "persisted time must not be counted twice"
+        );
+
+        usage.audio_ms = 150_000;
+        assert!((usage.unpersisted_minutes() - 1.0).abs() < 0.05);
+    }
+
+    #[tokio::test]
+    async fn cancelled_delegation_results_are_stale() {
+        let live = CancellationToken::new();
+        let done = |cancel: CancellationToken| DelegationDone {
+            item_id: "i".into(),
+            response_text: String::new(),
+            via_oai_dc: true,
+            cancel,
+        };
+        assert!(!delegation_done_is_stale(&done(live.clone())));
+        live.cancel();
+        assert!(delegation_done_is_stale(&done(live)));
     }
 }

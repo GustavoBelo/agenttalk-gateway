@@ -12,6 +12,7 @@ dependencies = [
  "chrono",
  "clap",
  "futures-util",
+ "libc",
  "rand 0.8.8",
  "regex",
  "reqwest",
