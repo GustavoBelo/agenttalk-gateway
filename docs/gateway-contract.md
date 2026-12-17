@@ -41,8 +41,15 @@ Standard error codes:
 | 403  | `permission_denied`       | Missing scope, cross-channel access, or unapproved context |
 | 404  | `not_found`               | Unknown route or unknown session                           |
 | 409  | `turn_in_progress`        | Another turn is already running on this session            |
+| 409  | `no_active_voice_session` | No live WebSocket is running on the session                |
+| 413  | `document_too_large`      | Upload exceeds `voice.documents.max_upload_bytes`          |
+| 415  | `unsupported_document_type` | Only TXT, MD and PDF with selectable text are accepted   |
+| 422  | `document_*`              | Extraction failed: not UTF-8 text, empty, no text layer, unreadable, or timed out |
+| 429  | `document_limit_reached`  | Per-call document limit reached                            |
+| 429  | `document_busy`           | Extraction queue stayed full until the deadline            |
 | 501  | `interrupt_not_supported` | Active adapter does not support turn interruption          |
 | 502  | `adapter_error`           | Upstream agent adapter failed                              |
+| 503  | `pdf_tool_unavailable`    | `pdftotext` is not installed on the gateway                |
 
 ## Endpoints
 
@@ -261,3 +268,52 @@ Wire frames:
   - `{"type": "meta", "engine": "...", "fallback_reason": "...", "gemini_credit_remaining_usd": ..., "gemini_credit_cap_usd": ..., "gemini_credit_status": "..."}`
   - `{"type": "engine.fallback", "from": "...", "to": "local-cascade", "reason": "..."}` (followed by normal WebSocket close `1000`)
   - `{"type": "pong"}`
+
+### `POST /v1/sessions/{session_id}/documents`
+
+Attaches one document to the session's **active live voice call**. The request body is the raw
+file; its name travels in `Content-Disposition` (`filename*=UTF-8''<percent-encoded>`, or a plain
+ASCII `filename=`). Nothing is written to disk.
+
+```
+POST /v1/sessions/sess_019f.../documents HTTP/1.1
+Content-Type: application/pdf
+Content-Disposition: attachment; filename*=UTF-8''orcamento.pdf
+
+<raw bytes>
+```
+
+Rules:
+
+- Requires `session:chat`, ownership of the session and an open live WebSocket on it (otherwise
+  `409 no_active_voice_session`). A cookie-authenticated browser must be same-origin.
+- Accepted: `.txt`, `.md`/`.markdown` (UTF-8) and `.pdf` with selectable text, extracted with
+  `pdftotext` over stdin. Any other extension is refused with `415 unsupported_document_type`
+  (DOCX is not supported; export it as PDF).
+- Every limit is hard, configured under `[voice.documents]` and capped server-side: upload bytes
+  (`413 document_too_large`, enforced while reading even without `Content-Length`), files per
+  call (`429 document_limit_reached`, held under concurrent uploads), extraction wall-clock time
+  (`422 document_extract_timeout`, the tool is killed), PDF pages and characters kept per
+  document.
+- The extract lives in memory until the call ends. It is never sent to the speech model. The next
+  delegated backend turn receives it as clearly labelled untrusted data, after the recent spoken
+  context and before the request; a turn marks it delivered only once the backend completed it,
+  so an interrupted request keeps it pending. A Gemini Live model can ask for the documents
+  again on any later turn with `with_documents`.
+
+Response (`201 Created`, `Cache-Control: no-store`):
+
+```json
+{
+  "document_id": "doc_019f...",
+  "name": "orcamento.pdf",
+  "kind": "pdf",
+  "chars": 3412,
+  "truncated": false,
+  "attached": 1,
+  "max_files": 4
+}
+```
+
+`name` is a sanitized display name (path separators, control and quoting characters removed); it
+never names a file on the server. `GET /v1/web/me` returns the same limits under `documents`.

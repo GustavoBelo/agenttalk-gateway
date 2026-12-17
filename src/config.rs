@@ -463,6 +463,43 @@ impl Default for CodexLiveConfig {
     }
 }
 
+/// Limits for documents a client attaches to a live voice session (see `voice::documents`).
+#[derive(Debug, Clone)]
+pub struct DocumentConfig {
+    pub max_upload_bytes: usize,
+    pub max_files_per_session: usize,
+    pub max_extract_chars: usize,
+    pub max_total_chars: usize,
+    pub max_pdf_pages: u32,
+    pub extract_timeout_seconds: u64,
+    pub pdftotext_bin: String,
+}
+
+impl Default for DocumentConfig {
+    fn default() -> Self {
+        Self {
+            max_upload_bytes: 8 * 1024 * 1024,
+            max_files_per_session: 4,
+            max_extract_chars: 12_000,
+            max_total_chars: 30_000,
+            max_pdf_pages: 40,
+            extract_timeout_seconds: 10,
+            pdftotext_bin: "pdftotext".into(),
+        }
+    }
+}
+
+impl DocumentConfig {
+    // Hard ceilings: the loader refuses any `[voice.documents]` value above them, so a
+    // misconfigured server still cannot allow unbounded uploads or extraction.
+    pub const MAX_UPLOAD_BYTES_CEILING: usize = 32 * 1024 * 1024;
+    pub const MAX_FILES_PER_SESSION_CEILING: usize = 8;
+    pub const MAX_EXTRACT_CHARS_CEILING: usize = 60_000;
+    pub const MAX_TOTAL_CHARS_CEILING: usize = 100_000;
+    pub const MAX_PDF_PAGES_CEILING: u32 = 200;
+    pub const MAX_EXTRACT_TIMEOUT_SECONDS_CEILING: u64 = 60;
+}
+
 #[derive(Debug, Clone)]
 pub struct VoiceConfig {
     pub engine_order: Vec<VoiceEngineId>,
@@ -470,6 +507,7 @@ pub struct VoiceConfig {
     pub max_delegation_reply_chars: usize,
     pub gemini: GeminiVoiceConfig,
     pub codex_live: CodexLiveConfig,
+    pub documents: DocumentConfig,
 }
 
 impl Default for VoiceConfig {
@@ -484,6 +522,7 @@ impl Default for VoiceConfig {
             max_delegation_reply_chars: 3500,
             gemini: GeminiVoiceConfig::default(),
             codex_live: CodexLiveConfig::default(),
+            documents: DocumentConfig::default(),
         }
     }
 }
@@ -652,6 +691,18 @@ struct RawVoiceConfig {
     max_delegation_reply_chars: Option<usize>,
     gemini: Option<RawGeminiVoiceConfig>,
     codex_live: Option<RawCodexLiveConfig>,
+    documents: Option<RawDocumentConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawDocumentConfig {
+    max_upload_bytes: Option<usize>,
+    max_files_per_session: Option<usize>,
+    max_extract_chars: Option<usize>,
+    max_total_chars: Option<usize>,
+    max_pdf_pages: Option<u32>,
+    extract_timeout_seconds: Option<u64>,
+    pdftotext_bin: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1231,6 +1282,96 @@ fn parse_voice_config(
         cfg.codex_live = c;
     }
 
+    cfg.documents = parse_document_config(raw.documents)?;
+
+    Ok(cfg)
+}
+
+fn parse_document_config(
+    raw_opt: Option<RawDocumentConfig>,
+) -> Result<DocumentConfig, ConfigError> {
+    let mut cfg = DocumentConfig::default();
+    let Some(raw) = raw_opt else {
+        return Ok(cfg);
+    };
+    const F: &str = "voice.documents";
+
+    fn bounded<T: PartialOrd + Copy + std::fmt::Display>(
+        field: &str,
+        value: T,
+        min: T,
+        max: T,
+    ) -> Result<T, ConfigError> {
+        if value < min || value > max {
+            return Err(ConfigError::Validation(format!(
+                "{field} must be between {min} and {max}"
+            )));
+        }
+        Ok(value)
+    }
+
+    if let Some(v) = raw.max_upload_bytes {
+        cfg.max_upload_bytes = bounded(
+            &format!("{F}.max_upload_bytes"),
+            v,
+            1,
+            DocumentConfig::MAX_UPLOAD_BYTES_CEILING,
+        )?;
+    }
+    if let Some(v) = raw.max_files_per_session {
+        cfg.max_files_per_session = bounded(
+            &format!("{F}.max_files_per_session"),
+            v,
+            1,
+            DocumentConfig::MAX_FILES_PER_SESSION_CEILING,
+        )?;
+    }
+    if let Some(v) = raw.max_extract_chars {
+        cfg.max_extract_chars = bounded(
+            &format!("{F}.max_extract_chars"),
+            v,
+            1,
+            DocumentConfig::MAX_EXTRACT_CHARS_CEILING,
+        )?;
+    }
+    if let Some(v) = raw.max_total_chars {
+        cfg.max_total_chars = bounded(
+            &format!("{F}.max_total_chars"),
+            v,
+            1,
+            DocumentConfig::MAX_TOTAL_CHARS_CEILING,
+        )?;
+    }
+    if let Some(v) = raw.max_pdf_pages {
+        cfg.max_pdf_pages = bounded(
+            &format!("{F}.max_pdf_pages"),
+            v,
+            1,
+            DocumentConfig::MAX_PDF_PAGES_CEILING,
+        )?;
+    }
+    if let Some(v) = raw.extract_timeout_seconds {
+        cfg.extract_timeout_seconds = bounded(
+            &format!("{F}.extract_timeout_seconds"),
+            v,
+            1,
+            DocumentConfig::MAX_EXTRACT_TIMEOUT_SECONDS_CEILING,
+        )?;
+    }
+    if let Some(bin) = raw
+        .pdftotext_bin
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        cfg.pdftotext_bin = expand_tilde(&bin).to_string_lossy().to_string();
+    }
+    // A single document must fit in what one turn may carry, otherwise it could never be delivered.
+    if cfg.max_extract_chars > cfg.max_total_chars {
+        return Err(ConfigError::Validation(format!(
+            "{F}.max_extract_chars must be <= {F}.max_total_chars"
+        )));
+    }
+
     Ok(cfg)
 }
 
@@ -1697,6 +1838,41 @@ scopes = ["session:chat"]
         // Disabled engines do not need a home.
         let (_tmp3, path3) = write_cfg("[voice.codex_live]\nenabled = false\n");
         assert!(load_config(&path3).is_ok());
+    }
+
+    #[test]
+    fn document_limits_default_safely_and_never_exceed_their_ceiling() {
+        let (_tmp, path) = write_cfg(
+            "[voice.documents]\nmax_files_per_session = 2\npdftotext_bin = \"~/bin/pdftotext\"\n",
+        );
+        let cfg = load_config(&path).unwrap();
+        assert_eq!(cfg.voice.documents.max_files_per_session, 2);
+        assert_eq!(
+            cfg.voice.documents.max_upload_bytes,
+            DocumentConfig::default().max_upload_bytes
+        );
+        assert!(Path::new(&cfg.voice.documents.pdftotext_bin).is_absolute()); // `~` expanded
+
+        for (field, value) in [
+            ("max_upload_bytes", "33554433"),
+            ("max_files_per_session", "9"),
+            ("max_files_per_session", "0"),
+            ("max_extract_chars", "60001"),
+            ("max_total_chars", "100001"),
+            ("max_pdf_pages", "201"),
+            ("extract_timeout_seconds", "61"),
+        ] {
+            let (_t, bad) = write_cfg(&format!("[voice.documents]\n{field} = {value}\n"));
+            let err = load_config(&bad).unwrap_err().to_string();
+            assert!(err.contains(field), "{field}={value} was accepted: {err}");
+        }
+
+        // One document can never be larger than what a single turn is allowed to carry.
+        let (_t2, bad2) = write_cfg(
+            "[voice.documents]\nmax_extract_chars = 20000\nmax_total_chars = 10000\n",
+        );
+        let err = load_config(&bad2).unwrap_err().to_string();
+        assert!(err.contains("max_total_chars"), "{err}");
     }
 
     #[test]

@@ -200,6 +200,7 @@ async fn delegation_enforces_personal_read_scope_and_persists_turns() {
         "pt-BR",
         CancellationToken::new(),
         None,
+        false,
     )
     .await;
     assert!(matches!(denied, DelegationOutcome::Denied { .. }));
@@ -220,6 +221,7 @@ async fn delegation_enforces_personal_read_scope_and_persists_turns() {
         "pt-BR",
         CancellationToken::new(),
         None,
+        false,
     )
     .await;
     match ok {
@@ -266,6 +268,7 @@ async fn delegation_cancellation_stops_slow_adapter_under_150ms() {
         "pt-BR",
         cancel,
         None,
+        false,
     )
     .await;
 

@@ -139,6 +139,19 @@ pub async fn handle_live_ws(
     }))
 }
 
+/// Closes the session's document slot whenever the bridge ends, including when the bridge task is
+/// dropped without running to completion (client disconnect, server shutdown).
+struct DocumentSlot<'a> {
+    state: &'a GatewayState,
+    session_id: String,
+}
+
+impl Drop for DocumentSlot<'_> {
+    fn drop(&mut self) {
+        self.state.session_documents.end(&self.session_id);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_live_bridge(
     state: Arc<GatewayState>,
@@ -150,6 +163,15 @@ async fn run_live_bridge(
     language: String,
     socket: WebSocket,
 ) {
+    // Documents the client attaches during the call live exactly as long as this bridge.
+    state
+        .session_documents
+        .begin(&session_id, &principal.subject, &principal.channel);
+    let _document_slot = DocumentSlot {
+        state: &state,
+        session_id: session_id.clone(),
+    };
+
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (client_tx, mut client_rx) = mpsc::channel::<LiveClientEvent>(128);
     let (server_tx, mut server_rx) = mpsc::channel::<LiveServerEvent>(128);

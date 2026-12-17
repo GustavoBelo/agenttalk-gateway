@@ -112,6 +112,12 @@ fn build_setup_payload(
                         "recent_context": {
                             "type": "STRING",
                             "description": "Optional brief spoken context needed to resolve pronouns or follow-ups."
+                        },
+                        "with_documents": {
+                            "type": "BOOLEAN",
+                            "description": "Set true whenever the user refers to a document they attached \
+                                from the app during this call (to read, summarize, compare or \
+                                extract from it). Only the backend agent receives the document text."
                         }
                     },
                     "required": ["request"]
@@ -891,6 +897,10 @@ pub async fn run_gemini_live_session_with_timing(
                                 .get("recent_context")
                                 .and_then(Value::as_str)
                                 .map(str::to_string);
+                            let with_documents = args
+                                .get("with_documents")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
 
                             let recent_ctx = explicit_ctx.or_else(|| {
                                 transcript_buf
@@ -924,6 +934,7 @@ pub async fn run_gemini_live_session_with_timing(
                                     &lang,
                                     cancel,
                                     None,
+                                    with_documents,
                                 )
                                 .await;
                                 let result_text = outcome.to_voice_response_text(&lang);

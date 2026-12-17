@@ -1710,6 +1710,9 @@ fn spawn_delegation_task(
             &lang,
             cancel_task,
             None,
+            // Codex realtime handoffs carry free text, so there is no explicit request flag:
+            // pending documents simply ride along with the next delegated turn.
+            false,
         )
         .await;
         let response_text = outcome.to_voice_response_text(&lang);

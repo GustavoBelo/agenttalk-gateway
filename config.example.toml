@@ -79,6 +79,20 @@ max_weekly_quota_pct = 85
 max_5h_voice_minutes = 12.0
 rate_limit_poll_seconds = 60
 
+# Documents attached from the Voice web app during a live call (TXT, MD, text PDF).
+# Extracts stay in memory for the call and reach the backend agent only, as untrusted data.
+# Every value has a hard server-side ceiling, so a mistake here cannot allow unbounded uploads.
+# PDFs need poppler's `pdftotext`; set an absolute path when the service runs without a PATH
+# (for example "/opt/homebrew/bin/pdftotext" under launchd).
+[voice.documents]
+max_upload_bytes = 8388608
+max_files_per_session = 4
+max_extract_chars = 12000
+max_total_chars = 30000
+max_pdf_pages = 40
+extract_timeout_seconds = 10
+pdftotext_bin = "pdftotext"
+
 # Logical agents configured strictly on the server.
 # Clients only see the logical agent key (e.g. "assistant"), never raw profile names.
 

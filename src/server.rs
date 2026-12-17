@@ -6,11 +6,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use axum::extract::{Path, State};
+use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -30,6 +32,9 @@ use crate::policy::{authorize_turn_intent, build_adapter_prompt};
 use crate::store::{
     SessionRecord, SessionStore, TurnInsert, WebSessionInsert, WebSessionRecord, random_id,
 };
+use crate::voice::documents::{
+    DocumentKind, SessionDocuments, unsupported_type_error, upload_too_large_error,
+};
 use crate::voice::meter::VoiceMeter;
 use crate::voice::orchestrator::EngineOrchestrator;
 
@@ -46,6 +51,7 @@ pub struct GatewayState {
     pub store: SessionStore,
     pub voice_meter: VoiceMeter,
     pub voice_orchestrator: EngineOrchestrator,
+    pub session_documents: SessionDocuments,
     pub adapters: BTreeMap<String, Arc<dyn AgentAdapter>>,
     active_turns: Mutex<HashMap<String, ActiveTurn>>,
 }
@@ -55,6 +61,7 @@ impl GatewayState {
         let store = SessionStore::open(&config.server.state_db)?;
         let voice_meter = VoiceMeter::open(&config.server.state_db)?;
         let voice_orchestrator = EngineOrchestrator::new();
+        let session_documents = SessionDocuments::new(config.voice.documents.clone());
         let authenticator = Authenticator::new(config.tokens.clone());
         let login_limiter = LoginRateLimiter::default();
         let adapters = config
@@ -69,6 +76,7 @@ impl GatewayState {
             store,
             voice_meter,
             voice_orchestrator,
+            session_documents,
             adapters,
             active_turns: Mutex::new(HashMap::new()),
         }))
@@ -257,6 +265,10 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         )
         .route("/v1/sessions/{session_id}/turns", post(handle_turn))
         .route(
+            "/v1/sessions/{session_id}/documents",
+            post(handle_upload_document),
+        )
+        .route(
             "/v1/sessions/{session_id}/interrupt",
             post(handle_interrupt),
         )
@@ -433,6 +445,7 @@ async fn handle_web_me(
         "agent": session.agent,
         "channel": session.channel,
         "app_title": state.config.web.app_title,
+        "documents": state.session_documents.limits_json(),
     }))
     .into_response();
     resp.headers_mut()
@@ -800,6 +813,153 @@ async fn handle_interrupt(
         "supported": true,
         "status": "interrupted",
     })))
+}
+
+/// Decodes percent-escapes as `encodeURIComponent` produces them. An invalid escape or non-UTF-8
+/// byte makes the whole name unusable rather than being silently repaired.
+fn percent_decode_utf8(encoded: &str) -> Option<String> {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = bytes.get(i + 1..i + 3)?;
+            let hi = (hex[0] as char).to_digit(16)?;
+            let lo = (hex[1] as char).to_digit(16)?;
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The name the client gave a file, read from `Content-Disposition`. `filename*=` (RFC 5987,
+/// UTF-8 percent-encoded) carries any Unicode name; a plain `filename=` is accepted as fallback.
+/// It is a label only: `documents::display_name` reduces it further and it never touches the
+/// filesystem.
+fn upload_filename(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(header::CONTENT_DISPOSITION)?.to_str().ok()?;
+    for param in value.split(';').skip(1) {
+        let Some((key, raw)) = param.trim().split_once('=') else {
+            continue;
+        };
+        let raw = raw.trim().trim_matches('"');
+        let decoded = match key.trim() {
+            k if k.eq_ignore_ascii_case("filename*") => {
+                // charset'language'percent-encoded
+                let mut parts = raw.splitn(3, '\'');
+                let charset = parts.next()?;
+                let _language = parts.next();
+                let encoded = parts.next()?;
+                if !charset.eq_ignore_ascii_case("utf-8") && !charset.eq_ignore_ascii_case("utf8") {
+                    return None;
+                }
+                percent_decode_utf8(encoded)?
+            }
+            k if k.eq_ignore_ascii_case("filename") => raw.to_string(),
+            _ => continue,
+        };
+        if !decoded.trim().is_empty() {
+            return Some(decoded);
+        }
+    }
+    None
+}
+
+/// Cookie auth relies on `SameSite=Lax`; this refuses cross-site sends even if that ever changes.
+/// Non-browser clients do not send the header and are unaffected.
+fn require_same_origin(headers: &HeaderMap) -> Result<(), ApiError> {
+    match headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        Some("same-origin") | Some("none") | None => Ok(()),
+        _ => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            "Document uploads must be same-origin.",
+        )),
+    }
+}
+
+/// Reads a request body up to `limit` bytes. Anything beyond is refused without being buffered,
+/// so a missing or lying `Content-Length` cannot turn into unbounded memory.
+async fn read_bounded_body(body: Body, limit: usize) -> Result<Vec<u8>, ApiError> {
+    let mut stream = body.into_data_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "Could not read the request body.",
+            )
+        })?;
+        if buf.len() + chunk.len() > limit {
+            return Err(upload_too_large_error(limit));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// `POST /v1/sessions/{session_id}/documents`: attaches one TXT/MD/PDF document to the session's
+/// active live voice call. The body is the raw file; its name travels in `Content-Disposition`.
+///
+/// The caller must own the session, a live bridge must be running on it, and a cookie-authenticated
+/// browser must be same-origin. Size, type and per-call file-count limits are enforced before any
+/// text is kept, and nothing is written to disk.
+async fn handle_upload_document(
+    State(state): State<Arc<GatewayState>>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, ApiError> {
+    let principal = state.authenticate_request(&headers)?;
+    require_scope(&principal, "session:chat", None)?;
+    if auth_header(&headers).is_none() {
+        require_same_origin(&headers)?;
+    }
+    let record = load_owned_session(&state, &principal, &session_id)?;
+    if record.status != "active" {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "session_closed",
+            "Session is closed.",
+        ));
+    }
+
+    let max_upload_bytes = state.session_documents.limits().max_upload_bytes;
+    if let Some(len) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        && len > max_upload_bytes as u64
+    {
+        return Err(upload_too_large_error(max_upload_bytes));
+    }
+
+    // Refused before the body is read: without a live call there is no reason to accept bytes.
+    state
+        .session_documents
+        .require_active(&record.session_id, &principal)?;
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let filename = upload_filename(&headers).unwrap_or_default();
+    let kind =
+        DocumentKind::detect(&filename, content_type).ok_or_else(unsupported_type_error)?;
+    let reservation = state
+        .session_documents
+        .reserve(&record.session_id, &principal)?;
+    let bytes = read_bounded_body(body, max_upload_bytes).await?;
+    let attached = reservation.attach(kind, &filename, bytes).await?;
+
+    let mut resp = (StatusCode::CREATED, Json(attached.to_json())).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
 }
 
 #[derive(Debug, Deserialize)]

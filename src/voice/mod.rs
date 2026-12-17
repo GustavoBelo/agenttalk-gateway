@@ -3,6 +3,7 @@
 pub mod bridge;
 pub mod codex_live;
 pub mod delegation;
+pub mod documents;
 pub mod gcp_auth;
 pub mod gemini_live;
 pub mod meter;
