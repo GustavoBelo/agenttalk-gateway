@@ -1,6 +1,7 @@
 //! Multi-engine live voice subsystem (spend/quota metering, delegation, Gemini Live, Codex Live, orchestration).
 
 pub mod bridge;
+pub mod codex_live;
 pub mod delegation;
 pub mod gcp_auth;
 pub mod gemini_live;
