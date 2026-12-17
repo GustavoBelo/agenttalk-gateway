@@ -165,6 +165,10 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/v1/sessions/{session_id}/interrupt",
             post(handle_interrupt),
         )
+        .route(
+            "/v1/sessions/{session_id}/live",
+            get(crate::voice::bridge::handle_live_ws),
+        )
         .fallback(handle_not_found)
         .with_state(state)
 }
