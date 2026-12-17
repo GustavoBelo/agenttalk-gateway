@@ -23,7 +23,9 @@
   for (const id of ['login', 'login-form', 'login-title', 'username', 'password', 'login-submit',
     'login-error', 'voice', 'speaker', 'engine-badge', 'logout', 'orb', 'status', 'notice', 'mic',
     'mic-label', 'icon-mic', 'icon-mic-off', 'sound', 'sound-label', 'icon-sound', 'icon-sound-off',
-    'connect', 'engine', 'doc-add', 'doc-label', 'doc-input', 'doc-status']) {
+    'connect', 'engine', 'engine-warning', 'doc-add', 'doc-label', 'doc-input', 'doc-status',
+    'tab-voice', 'tab-messages', 'unread', 'panel-voice', 'panel-messages', 'push-toggle',
+    'push-status', 'msg-list', 'msg-empty', 'msg-form', 'msg-input', 'msg-send']) {
     els[id] = $(id);
   }
 
@@ -78,6 +80,11 @@
     els.speaker.textContent = 'Falando como ' + user.display_name;
     show('voice');
     setState('ready');
+    startInbox();
+    initPush();
+    const wanted = new URLSearchParams(location.search).get('tab');
+    if (wanted === 'messages') showTab('messages');
+    if (wanted) history.replaceState(null, '', '/');
   }
 
   async function boot() {
@@ -119,6 +126,8 @@
 
   els.logout.addEventListener('click', async () => {
     hangUp();
+    stopInbox();
+    await disablePush(true);
     try { await api('/v1/web/logout', { method: 'POST' }); } catch (_) { /* cookie expires anyway */ }
     me = null;
     show('login');
@@ -268,6 +277,7 @@
     if (busy || connected) return;
     busy = true;
     notice('');
+    checkEngine();
     setState('connecting');
     els.connect.disabled = true;
     try {
@@ -337,8 +347,16 @@
     }
   }
 
+  // Keeps the screen on during a call. The browser drops the lock whenever the page is hidden,
+  // so it is re-requested from the visibilitychange handler below.
   async function requestWakeLock() {
-    try { if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request('screen'); } catch (_) { /* optional */ }
+    if (!navigator.wakeLock || wakeLock || !connected) return;
+    try {
+      const lock = await navigator.wakeLock.request('screen');
+      if (!connected) { lock.release().catch(() => {}); return; }
+      wakeLock = lock;
+      lock.addEventListener('release', () => { if (wakeLock === lock) wakeLock = null; });
+    } catch (_) { /* optional: denied or unsupported */ }
   }
 
   function cleanup() {
@@ -347,7 +365,7 @@
     flushPlayback();
     stopMic();
     if (ctx) { ctx.close().catch(() => {}); ctx = null; gain = null; }
-    if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+    if (wakeLock) { const lock = wakeLock; wakeLock = null; lock.release().catch(() => {}); }
     els.connect.textContent = 'Conectar';
     els.connect.classList.remove('live');
     els['engine-badge'].hidden = true;
@@ -375,7 +393,32 @@
     }
   });
 
+  // Tells the user up front when the chosen engine cannot take the call, instead of letting
+  // the connection fail or fall back without explanation.
+  function engineWarning(text) {
+    els['engine-warning'].textContent = text || '';
+    els['engine-warning'].hidden = !text;
+  }
+
+  async function checkEngine() {
+    engineWarning('');
+    if (els.engine.value !== 'gpt-live-subscription') return;
+    try {
+      const r = await api('/v1/voice/status');
+      if (!r.ok || !r.body || els.engine.value !== 'gpt-live-subscription') return;
+      const info = r.body.engines && r.body.engines['gpt-live-subscription'];
+      const wait = Number((r.body.cooldowns_secs || {})['gpt-live-subscription'] || 0);
+      if (!info || !info.enabled || !info.configured) {
+        engineWarning('O ChatGPT Live não está disponível neste servidor. Escolha Auto ou Gemini Live.');
+      } else if (wait > 0) {
+        engineWarning('O ChatGPT Live está em pausa por cerca de ' + Math.max(1, Math.ceil(wait / 60))
+          + ' min após um limite ou falha recente. Escolha Auto ou Gemini Live, ou aguarde.');
+      }
+    } catch (_) { /* the call itself will report connectivity problems */ }
+  }
+
   els.engine.addEventListener('change', () => {
+    checkEngine();
     // `auto` is a connect-time policy; only explicit engines can be switched live.
     if (connected && els.engine.value !== 'auto') {
       ws.send(JSON.stringify({ type: 'engine.switch', engine: els.engine.value }));
@@ -479,9 +522,323 @@
     sendDocument(file, sessionId);
   });
 
+
+  // ---- tabs ---------------------------------------------------------------------------------
+  let activeTab = 'voice';
+  let unreadCount = 0;
+
+  function showTab(tab) {
+    activeTab = tab;
+    const voice = tab === 'voice';
+    els['panel-voice'].hidden = !voice;
+    els['panel-messages'].hidden = voice;
+    els['tab-voice'].setAttribute('aria-selected', String(voice));
+    els['tab-messages'].setAttribute('aria-selected', String(!voice));
+    if (!voice) {
+      unreadCount = 0;
+      renderUnread();
+      pollInbox();
+      scrollMessages();
+    }
+  }
+
+  function renderUnread() {
+    els.unread.hidden = unreadCount === 0;
+    els.unread.textContent = '';
+  }
+
+  els['tab-voice'].addEventListener('click', () => showTab('voice'));
+  els['tab-messages'].addEventListener('click', () => showTab('messages'));
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', (ev) => {
+      if (ev.data && ev.data.type === 'open-messages' && me) showTab('messages');
+    });
+  }
+
+  // ---- messages and link cards ----------------------------------------------------------------
+  const CARD_SCHEMES = new Set(['https:', 'waze:', 'tel:', 'geo:']);
+  const CARD_ACTIONS = { waze: 'Abrir no Waze', maps: 'Abrir no Maps', tel: 'Ligar', link: 'Abrir link' };
+  const seenMessages = new Set();
+  let lastMessageId = null;
+  let pollTimer = null;
+  let sending = false;
+
+  // The gateway already validates cards; checking the scheme again here keeps a bad card from
+  // ever becoming a clickable `javascript:` link.
+  function safeCardUrl(raw) {
+    try {
+      const url = new URL(String(raw));
+      return CARD_SCHEMES.has(url.protocol) ? url.href : null;
+    } catch (_) { return null; }
+  }
+
+  function renderCard(card) {
+    const href = safeCardUrl(card.url);
+    if (!href) return null;
+    const a = document.createElement('a');
+    a.className = 'card';
+    a.href = href;
+    if (href.startsWith('https:')) {
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+    }
+    const title = document.createElement('span');
+    title.className = 'card-title';
+    title.textContent = card.title || CARD_ACTIONS[card.kind] || 'Abrir';
+    a.appendChild(title);
+    if (card.subtitle) {
+      const sub = document.createElement('span');
+      sub.className = 'card-sub';
+      sub.textContent = card.subtitle;
+      a.appendChild(sub);
+    }
+    const action = document.createElement('span');
+    action.className = 'card-action';
+    action.textContent = (CARD_ACTIONS[card.kind] || 'Abrir') + ' ›';
+    a.appendChild(action);
+    return a;
+  }
+
+  function renderMessage(msg, extraClass) {
+    const li = document.createElement('li');
+    li.className = 'msg ' + (msg.role === 'user' ? 'user' : 'assistant') + (extraClass ? ' ' + extraClass : '');
+    const bubble = document.createElement('div');
+    bubble.className = 'bubble';
+    bubble.textContent = msg.body;
+    li.appendChild(bubble);
+    const cards = Array.isArray(msg.cards) ? msg.cards.map(renderCard).filter(Boolean) : [];
+    if (cards.length) {
+      const wrap = document.createElement('div');
+      wrap.className = 'cards';
+      cards.forEach((c) => wrap.appendChild(c));
+      li.appendChild(wrap);
+    }
+    if (msg.created_at) {
+      const t = document.createElement('time');
+      t.dateTime = msg.created_at;
+      const d = new Date(msg.created_at);
+      t.textContent = Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+      li.appendChild(t);
+    }
+    return li;
+  }
+
+  function scrollMessages() {
+    els['msg-list'].scrollTop = els['msg-list'].scrollHeight;
+  }
+
+  function addMessages(list) {
+    let fresh = 0;
+    for (const msg of list) {
+      if (seenMessages.has(msg.id)) continue;
+      seenMessages.add(msg.id);
+      lastMessageId = msg.id;
+      els['msg-list'].appendChild(renderMessage(msg));
+      if (msg.role === 'assistant') fresh++;
+    }
+    els['msg-empty'].hidden = seenMessages.size > 0;
+    if (activeTab === 'messages') scrollMessages();
+    else if (fresh) { unreadCount += fresh; renderUnread(); }
+    return fresh;
+  }
+
+  async function pollInbox() {
+    if (!me) return;
+    const owner = me;
+    try {
+      const path = '/v1/web/messages' + (lastMessageId ? '?after=' + encodeURIComponent(lastMessageId) : '');
+      const r = await api(path);
+      if (r.status === 401 && owner === me) { stopInbox(); me = null; show('login'); return; }
+      if (r.ok && owner === me) {
+        // The first load is history, not news: it must not light the unread dot.
+        const first = lastMessageId === null && seenMessages.size === 0;
+        const before = unreadCount;
+        addMessages(r.body.messages || []);
+        if (first) { unreadCount = before; renderUnread(); }
+      }
+    } catch (_) { /* offline: try again on the next tick */ }
+  }
+
+  function startInbox() {
+    stopInbox();
+    pollInbox();
+    pollTimer = setInterval(() => { if (document.visibilityState === 'visible') pollInbox(); }, 15000);
+  }
+
+  function stopInbox() {
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = null;
+    seenMessages.clear();
+    lastMessageId = null;
+    unreadCount = 0;
+    els['msg-list'].textContent = '';
+    els['msg-empty'].hidden = false;
+    renderUnread();
+    showTab('voice');
+  }
+
+  els['msg-form'].addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const text = els['msg-input'].value.trim();
+    if (!text || sending) return;
+    sending = true;
+    els['msg-send'].disabled = true;
+    els['msg-input'].value = '';
+    els['msg-empty'].hidden = true;
+    const pending = renderMessage({ role: 'assistant', body: 'Pensando…' }, 'pending');
+    els['msg-list'].appendChild(renderMessage({ role: 'user', body: text, created_at: new Date().toISOString() }, 'local'));
+    els['msg-list'].appendChild(pending);
+    scrollMessages();
+    try {
+      const r = await api('/v1/web/messages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+      });
+      els['msg-list'].querySelectorAll('.local, .pending').forEach((n) => n.remove());
+      if (r.status === 401) { stopInbox(); me = null; show('login'); return; }
+      if (!r.ok) {
+        els['msg-list'].appendChild(renderMessage({
+          role: 'assistant',
+          body: (r.body && r.body.error && r.body.error.message) || 'Não consegui enviar a mensagem.',
+        }, 'pending'));
+        els['msg-input'].value = text;
+      } else {
+        addMessages([r.body.user, r.body.reply]);
+      }
+    } catch (_) {
+      els['msg-list'].querySelectorAll('.local, .pending').forEach((n) => n.remove());
+      els['msg-input'].value = text;
+      els['msg-list'].appendChild(renderMessage({ role: 'assistant', body: 'Sem conexão com o servidor.' }, 'pending'));
+    } finally {
+      sending = false;
+      els['msg-send'].disabled = false;
+      scrollMessages();
+    }
+  });
+
+  // ---- Web Push -----------------------------------------------------------------------------
+  const PUSH_ID_KEY = 'agenttalk.pushSubscriptionId';
+
+  // `ready` never settles when the worker failed to register, which must not hang login/logout.
+  function swReady() {
+    return Promise.race([
+      navigator.serviceWorker.ready,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('sw')), 4000)),
+    ]);
+  }
+
+  function pushSupported() {
+    return 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+  }
+
+  function setPushStatus(text, isError) {
+    els['push-status'].textContent = text || '';
+    els['push-status'].hidden = !text;
+    els['push-status'].classList.toggle('error', Boolean(isError));
+  }
+
+  function renderPush(on) {
+    els['push-toggle'].hidden = false;
+    els['push-toggle'].setAttribute('aria-pressed', String(on));
+    els['push-toggle'].textContent = on ? 'Notificações ativadas' : 'Ativar notificações';
+  }
+
+  function keyToBytes(b64) {
+    const pad = '='.repeat((4 - (b64.length % 4)) % 4);
+    const raw = atob((b64 + pad).replace(/-/g, '+').replace(/_/g, '/'));
+    return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+  }
+
+  async function registerSubscription(sub) {
+    const r = await api('/v1/web/push/subscriptions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(sub.toJSON()),
+    });
+    if (!r.ok) throw new Error('subscribe');
+    localStorage.setItem(PUSH_ID_KEY, r.body.id);
+    return r.body.id;
+  }
+
+  async function initPush() {
+    els['push-toggle'].hidden = true;
+    setPushStatus('');
+    if (!me || !me.push_enabled) return;
+    if (!pushSupported()) {
+      els['push-toggle'].hidden = false;
+      els['push-toggle'].disabled = true;
+      els['push-toggle'].textContent = 'Notificações indisponíveis';
+      setPushStatus('Neste aparelho, instale o app na tela inicial para receber notificações.');
+      return;
+    }
+    els['push-toggle'].disabled = false;
+    try {
+      const reg = await swReady();
+      const sub = await reg.pushManager.getSubscription();
+      // After a new login the server forgot this browser; registering again restores it.
+      if (sub && Notification.permission === 'granted') await registerSubscription(sub);
+      renderPush(Boolean(sub) && Notification.permission === 'granted');
+    } catch (_) { renderPush(false); }
+  }
+
+  async function enablePush() {
+    setPushStatus('');
+    const permission = await Notification.requestPermission();
+    if (permission !== 'granted') {
+      renderPush(false);
+      setPushStatus('Permita as notificações nas configurações do navegador para ativar.', true);
+      return;
+    }
+    const key = await api('/v1/web/push/vapid-public-key');
+    if (!key.ok) throw new Error('key');
+    const reg = await swReady();
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: keyToBytes(key.body.public_key),
+      });
+    }
+    await registerSubscription(sub);
+    renderPush(true);
+  }
+
+  // `quiet` is the logout path: nothing to report, and it must never block leaving.
+  async function disablePush(quiet) {
+    try {
+      if (!pushSupported()) return;
+      const reg = await swReady();
+      const sub = await reg.pushManager.getSubscription();
+      let id = localStorage.getItem(PUSH_ID_KEY);
+      if (!id && sub && !quiet) id = await registerSubscription(sub);
+      if (id) await api('/v1/web/push/subscriptions/' + encodeURIComponent(id), { method: 'DELETE' });
+      localStorage.removeItem(PUSH_ID_KEY);
+      if (sub) await sub.unsubscribe();
+      if (!quiet) renderPush(false);
+    } catch (_) {
+      if (!quiet) setPushStatus('Não foi possível desativar as notificações.', true);
+    }
+  }
+
+  els['push-toggle'].addEventListener('click', async () => {
+    els['push-toggle'].disabled = true;
+    try {
+      if (els['push-toggle'].getAttribute('aria-pressed') === 'true') await disablePush(false);
+      else await enablePush();
+    } catch (_) {
+      renderPush(false);
+      setPushStatus('Não foi possível ativar as notificações.', true);
+    } finally {
+      els['push-toggle'].disabled = false;
+    }
+  });
+
   window.addEventListener('pagehide', hangUp);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && connected && !wakeLock) requestWakeLock();
+    if (document.visibilityState !== 'visible') return;
+    if (connected) requestWakeLock();
+    if (me) pollInbox();
   });
 
   renderToggles();

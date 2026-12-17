@@ -107,3 +107,38 @@ input, select {
 /* Short screens (and the extra document row) get a smaller orb instead of a clipped layout. */
 @media (max-height: 700px) { .orb { width: min(48vw, 180px); } }
 @media (max-height: 520px) { .orb { width: 120px; } }
+
+.notice.warn { color: #f5b942; text-align: left; border: 1px solid color-mix(in srgb, #f5b942 45%, var(--line)); border-radius: 10px; padding: 8px 12px; }
+
+/* Tabs and panels */
+.tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 0 0 8px; }
+.tab { background: transparent; color: var(--muted); border: 1px solid var(--line); border-radius: 10px; min-height: 44px; font-weight: 600; position: relative; }
+.tab[aria-selected="true"] { color: var(--text); background: var(--panel); border-color: var(--accent); }
+.unread { display: inline-block; width: 9px; height: 9px; margin-left: 8px; border-radius: 50%; background: var(--accent); vertical-align: middle; }
+.panel { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+
+/* Messages */
+.push-row { display: flex; flex-direction: column; gap: 6px; padding-bottom: 8px; }
+.push-row .ghost { width: 100%; }
+.push-row .ghost[aria-pressed="true"] { color: var(--ok); border-color: var(--ok); }
+.push-status { margin: 0; text-align: left; }
+.msg-list { flex: 1; min-height: 0; overflow-y: auto; list-style: none; margin: 0; padding: 4px 0; display: flex; flex-direction: column; gap: 10px; overscroll-behavior: contain; }
+.msg { max-width: 88%; display: flex; flex-direction: column; gap: 6px; }
+.msg.user { align-self: flex-end; align-items: flex-end; }
+.msg.assistant { align-self: flex-start; }
+.bubble { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 10px 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg.user .bubble { background: color-mix(in srgb, var(--accent) 28%, var(--panel)); border-color: var(--accent); }
+.msg.pending .bubble { color: var(--muted); }
+.msg time { color: var(--muted); font-size: .75rem; }
+.cards { display: flex; flex-direction: column; gap: 6px; }
+.card {
+  display: flex; flex-direction: column; gap: 2px; text-decoration: none; color: var(--text);
+  background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 10px 14px; min-height: 48px;
+}
+.card:focus-visible, .card:hover { border-color: var(--accent); }
+.card-title { font-weight: 600; overflow-wrap: anywhere; }
+.card-sub { color: var(--muted); font-size: .85rem; overflow-wrap: anywhere; }
+.card-action { color: var(--accent); font-size: .85rem; font-weight: 600; }
+.msg-form { display: flex; gap: 8px; padding: 10px 0 20px; }
+.msg-form input { flex: 1; min-width: 0; }
+.msg-form .primary { min-height: 48px; }

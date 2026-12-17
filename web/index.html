@@ -37,6 +37,14 @@
     <button id="logout" type="button" class="ghost">Sair</button>
   </header>
 
+  <nav class="tabs" role="tablist" aria-label="Seções">
+    <button id="tab-voice" type="button" role="tab" class="tab" aria-selected="true" aria-controls="panel-voice">Voz</button>
+    <button id="tab-messages" type="button" role="tab" class="tab" aria-selected="false" aria-controls="panel-messages">
+      Mensagens<span id="unread" class="unread" hidden aria-label="Mensagens novas"></span>
+    </button>
+  </nav>
+
+  <div id="panel-voice" class="panel" role="tabpanel" aria-labelledby="tab-voice">
   <section class="stage">
     <button id="orb" type="button" class="orb" data-state="ready" aria-label="Orbe de voz">
       <span class="orb-core"></span>
@@ -69,6 +77,7 @@
         <option value="gpt-live-subscription">ChatGPT Live</option>
       </select>
     </label>
+    <p id="engine-warning" class="notice warn" role="status" aria-live="polite" hidden></p>
 
     <div class="docs">
       <button id="doc-add" type="button" class="ghost doc-add" disabled aria-describedby="doc-status">
@@ -79,6 +88,20 @@
       <p id="doc-status" class="notice doc-status" role="status" aria-live="polite" hidden></p>
     </div>
   </section>
+  </div>
+
+  <div id="panel-messages" class="panel" role="tabpanel" aria-labelledby="tab-messages" hidden>
+    <div class="push-row">
+      <button id="push-toggle" type="button" class="ghost" aria-pressed="false" hidden>Ativar notificações</button>
+      <p id="push-status" class="notice push-status" role="status" aria-live="polite" hidden></p>
+    </div>
+    <ol id="msg-list" class="msg-list" aria-live="polite" aria-label="Mensagens"></ol>
+    <p id="msg-empty" class="notice">Nenhuma mensagem ainda.</p>
+    <form id="msg-form" class="msg-form" autocomplete="off">
+      <input id="msg-input" name="message" type="text" placeholder="Escreva uma mensagem" aria-label="Mensagem para o agente" enterkeyhint="send" maxlength="8000">
+      <button id="msg-send" type="submit" class="primary">Enviar</button>
+    </form>
+  </div>
 </main>
 <script src="/app.js"></script>
 </body>

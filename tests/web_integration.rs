@@ -324,6 +324,26 @@ async fn pwa_routes_serve_expected_content_types_and_csp() {
         .await
         .unwrap();
     assert!(app_js.contains("/documents"));
+
+    // The inbox, link cards, push toggle and screen wake lock ship in the same bundle, and the
+    // page never renders a card URL outside the scheme allowlist.
+    assert!(html.contains("id=\"panel-messages\""));
+    assert!(html.contains("id=\"push-toggle\""));
+    assert!(html.contains("id=\"engine-warning\""));
+    assert!(app_js.contains("wakeLock.request('screen')"));
+    assert!(app_js.contains("noopener noreferrer"));
+    assert!(app_js.contains("CARD_SCHEMES"));
+    assert!(!app_js.contains("innerHTML"));
+    let sw = client
+        .get(format!("{base}/sw.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(sw.contains("addEventListener('push'"));
+    assert!(sw.contains("notificationclick"));
 }
 
 #[tokio::test]
