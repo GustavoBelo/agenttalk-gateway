@@ -11,6 +11,9 @@ use agenttalk_gateway::auth::hash_password;
 use agenttalk_gateway::config::load_config;
 use agenttalk_gateway::push::generate_vapid_keys_into;
 use agenttalk_gateway::server::{GatewayState, build_router};
+use agenttalk_gateway::voice::coding_dispatch::{
+    MAX_PHRASE_WORDS, normalize_phrase, phrase_sha256_hex,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -45,6 +48,9 @@ enum Commands {
     },
     /// Read a password from stdin and print an Argon2id PHC hash for [[web_users]].
     HashPassword,
+    /// Read a spoken phrase from stdin and print the SHA-256 for `magic_phrase_sha256` in
+    /// [voice.coding_dispatch]. The phrase is normalized first and never printed.
+    HashPhrase,
     /// Generate the P-256 VAPID keypair for Web Push ([web.push]).
     VapidKeys {
         /// Directory that receives `vapid.key` (mode 0600) and `vapid.pub`.
@@ -96,6 +102,29 @@ async fn main() -> ExitCode {
                     ExitCode::from(1)
                 }
             }
+        }
+        Commands::HashPhrase => {
+            let mut phrase = String::new();
+            if std::io::stdin().lock().read_line(&mut phrase).is_err() {
+                eprintln!("Failed to read the phrase from stdin.");
+                return ExitCode::from(2);
+            }
+            let words = normalize_phrase(&phrase).split_whitespace().count();
+            if words == 0 {
+                eprintln!("The phrase is empty after normalization.");
+                return ExitCode::from(2);
+            }
+            if words > MAX_PHRASE_WORDS {
+                eprintln!(
+                    "The phrase has {words} words; the matcher recognizes at most {MAX_PHRASE_WORDS}."
+                );
+                return ExitCode::from(2);
+            }
+            if words < 3 {
+                eprintln!("Warning: a phrase of fewer than 3 words is easy to say by accident.");
+            }
+            println!("{}", phrase_sha256_hex(&phrase));
+            ExitCode::SUCCESS
         }
         Commands::VapidKeys { out_dir } => match generate_vapid_keys_into(&out_dir) {
             Ok((priv_path, pub_path)) => {

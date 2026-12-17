@@ -139,7 +139,7 @@ pub async fn handle_live_ws(
     }))
 }
 
-/// Closes the session's document slot whenever the bridge ends, including when the bridge task is
+/// Closes the session's document and dispatch state whenever the bridge ends, including when the bridge task is
 /// dropped without running to completion (client disconnect, server shutdown).
 struct DocumentSlot<'a> {
     state: &'a GatewayState,
@@ -149,6 +149,7 @@ struct DocumentSlot<'a> {
 impl Drop for DocumentSlot<'_> {
     fn drop(&mut self) {
         self.state.session_documents.end(&self.session_id);
+        self.state.coding_dispatch.end(&self.session_id);
     }
 }
 
@@ -167,6 +168,8 @@ async fn run_live_bridge(
     state
         .session_documents
         .begin(&session_id, &principal.subject, &principal.channel);
+    // Only a logged-in web user on the allowlist gets coding dispatch; the slot's Drop ends it.
+    state.coding_dispatch.begin(&session_id, &principal);
     let _document_slot = DocumentSlot {
         state: &state,
         session_id: session_id.clone(),

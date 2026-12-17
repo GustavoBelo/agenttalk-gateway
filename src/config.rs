@@ -519,6 +519,50 @@ pub struct VoiceConfig {
     pub gemini: GeminiVoiceConfig,
     pub codex_live: CodexLiveConfig,
     pub documents: DocumentConfig,
+    pub coding_dispatch: CodingDispatchConfig,
+}
+
+/// HMAC key bytes that never print: `{:?}` of the config must not leak the secret into logs.
+#[derive(Clone, Default)]
+pub struct SecretBytes(pub Vec<u8>);
+
+impl std::fmt::Debug for SecretBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretBytes(<redacted>)")
+    }
+}
+
+/// Voice coding dispatch (`[voice.coding_dispatch]`): the voice model may *plan* a coding task,
+/// and only the user's own spoken magic phrase, verified by the gateway, executes it.
+#[derive(Debug, Clone)]
+pub struct CodingDispatchConfig {
+    pub enabled: bool,
+    pub webhook_url: Option<String>,
+    pub hmac_secret_file: Option<PathBuf>,
+    pub hmac_secret_env: Option<String>,
+    /// Resolved from the file or the environment variable when the config loads.
+    pub hmac_secret: SecretBytes,
+    /// Hex SHA-256 of the normalized phrase; the phrase itself is never stored.
+    pub magic_phrase_sha256: Option<String>,
+    pub allowed_projects: Vec<String>,
+    pub allowed_subjects: Vec<String>,
+    pub approval_ttl_secs: u64,
+}
+
+impl Default for CodingDispatchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            webhook_url: None,
+            hmac_secret_file: None,
+            hmac_secret_env: None,
+            hmac_secret: SecretBytes::default(),
+            magic_phrase_sha256: None,
+            allowed_projects: vec![],
+            allowed_subjects: vec![],
+            approval_ttl_secs: 300,
+        }
+    }
 }
 
 impl Default for VoiceConfig {
@@ -534,6 +578,7 @@ impl Default for VoiceConfig {
             gemini: GeminiVoiceConfig::default(),
             codex_live: CodexLiveConfig::default(),
             documents: DocumentConfig::default(),
+            coding_dispatch: CodingDispatchConfig::default(),
         }
     }
 }
@@ -782,6 +827,21 @@ struct RawVoiceConfig {
     gemini: Option<RawGeminiVoiceConfig>,
     codex_live: Option<RawCodexLiveConfig>,
     documents: Option<RawDocumentConfig>,
+    coding_dispatch: Option<RawCodingDispatchConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawCodingDispatchConfig {
+    enabled: Option<bool>,
+    webhook_url: Option<String>,
+    hmac_secret_file: Option<String>,
+    hmac_secret_env: Option<String>,
+    magic_phrase_sha256: Option<String>,
+    #[serde(default)]
+    allowed_projects: Vec<String>,
+    #[serde(default)]
+    allowed_subjects: Vec<String>,
+    approval_ttl_secs: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1397,7 +1457,142 @@ fn parse_voice_config(
     }
 
     cfg.documents = parse_document_config(raw.documents)?;
+    cfg.coding_dispatch = parse_coding_dispatch_config(raw.coding_dispatch, base_dir)?;
 
+    Ok(cfg)
+}
+
+const MIN_HMAC_SECRET_BYTES: usize = 16;
+const MAX_APPROVAL_TTL_SECS: u64 = 3600;
+
+/// Validates `[voice.coding_dispatch]` up front: when it is enabled every piece needed to plan
+/// and to verify an approval must be present, so a half-configured gateway never starts.
+fn parse_coding_dispatch_config(
+    raw_opt: Option<RawCodingDispatchConfig>,
+    base_dir: &Path,
+) -> Result<CodingDispatchConfig, ConfigError> {
+    let mut cfg = CodingDispatchConfig::default();
+    let Some(raw) = raw_opt else {
+        return Ok(cfg);
+    };
+    const F: &str = "voice.coding_dispatch";
+    let invalid = |msg: String| ConfigError::Validation(format!("{F}: {msg}"));
+    cfg.enabled = raw.enabled.unwrap_or(false);
+    if !cfg.enabled {
+        return Ok(cfg);
+    }
+
+    let url = raw
+        .webhook_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| invalid("webhook_url is required when enabled".into()))?;
+    let parsed =
+        reqwest::Url::parse(&url).map_err(|_| invalid("webhook_url is not a URL".into()))?;
+    let loopback_http = parsed.scheme() == "http"
+        && matches!(
+            parsed.host_str().map(|h| h.trim_matches(['[', ']'])),
+            Some("localhost" | "127.0.0.1" | "::1")
+        );
+    if parsed.scheme() != "https" && !loopback_http {
+        return Err(invalid(
+            "webhook_url must be https:// (http:// only to localhost)".into(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(invalid("webhook_url must not embed credentials".into()));
+    }
+    cfg.webhook_url = Some(url);
+
+    let secret_file = raw
+        .hmac_secret_file
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let secret_env = raw
+        .hmac_secret_env
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let secret = match (secret_file, secret_env) {
+        (Some(_), Some(_)) => {
+            return Err(invalid(
+                "set only one of hmac_secret_file and hmac_secret_env".into(),
+            ));
+        }
+        (None, None) => {
+            return Err(invalid(
+                "hmac_secret_file or hmac_secret_env is required when enabled".into(),
+            ));
+        }
+        (Some(file), None) => {
+            let expanded = expand_tilde(&file);
+            let path = if expanded.is_absolute() {
+                expanded
+            } else {
+                base_dir.join(expanded)
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&path)
+                    .map_err(|e| invalid(format!("hmac_secret_file: {e}")))?
+                    .permissions()
+                    .mode();
+                if mode & 0o077 != 0 {
+                    return Err(invalid(
+                        "hmac_secret_file must not be accessible by group or others (chmod 0600)"
+                            .into(),
+                    ));
+                }
+            }
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| invalid(format!("hmac_secret_file: {e}")))?;
+            cfg.hmac_secret_file = Some(path);
+            text.trim().to_string()
+        }
+        (None, Some(name)) => {
+            let value = env::var(&name).unwrap_or_default().trim().to_string();
+            cfg.hmac_secret_env = Some(name.clone());
+            if value.is_empty() {
+                return Err(invalid(format!("environment variable '{name}' is not set")));
+            }
+            value
+        }
+    };
+    if secret.len() < MIN_HMAC_SECRET_BYTES {
+        return Err(invalid(format!(
+            "the HMAC secret must be at least {MIN_HMAC_SECRET_BYTES} bytes"
+        )));
+    }
+    cfg.hmac_secret = SecretBytes(secret.into_bytes());
+
+    let hash = raw
+        .magic_phrase_sha256
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            invalid("magic_phrase_sha256 is required (create it with `hash-phrase`)".into())
+        })?;
+    if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(invalid(
+            "magic_phrase_sha256 must be 64 hex characters".into(),
+        ));
+    }
+    cfg.magic_phrase_sha256 = Some(hash);
+
+    cfg.allowed_projects = clean_list(raw.allowed_projects);
+    cfg.allowed_subjects = clean_list(raw.allowed_subjects);
+    if cfg.allowed_projects.is_empty() || cfg.allowed_subjects.is_empty() {
+        return Err(invalid(
+            "allowed_projects and allowed_subjects must not be empty when enabled".into(),
+        ));
+    }
+    let ttl = raw.approval_ttl_secs.unwrap_or(cfg.approval_ttl_secs);
+    if ttl == 0 || ttl > MAX_APPROVAL_TTL_SECS {
+        return Err(invalid(format!(
+            "approval_ttl_secs must be between 1 and {MAX_APPROVAL_TTL_SECS}"
+        )));
+    }
+    cfg.approval_ttl_secs = ttl;
     Ok(cfg)
 }
 
@@ -2238,6 +2433,93 @@ agent = "assistant"
         assert_eq!(DelegationDepth::parse(" Deep "), DelegationDepth::Deep);
         assert_eq!(DelegationDepth::parse("quick"), DelegationDepth::Quick);
         assert_eq!(DelegationDepth::parse("thorough"), DelegationDepth::Quick);
+    }
+
+    #[test]
+    fn coding_dispatch_is_off_by_default_and_fully_validated_when_enabled() {
+        let (_t, off) = write_cfg("[voice.coding_dispatch]\nenabled = false\n");
+        assert!(!load_config(&off).unwrap().voice.coding_dispatch.enabled);
+
+        let hash = "a".repeat(64);
+        let good = |extra: &str| {
+            format!(
+                "[voice.coding_dispatch]\nenabled = true\nwebhook_url = \"https://hooks.example.com/x\"\n\
+                 hmac_secret_file = \"secret\"\nmagic_phrase_sha256 = \"{hash}\"\n\
+                 allowed_projects = [\"api\"]\nallowed_subjects = [\"alice\"]\n{extra}"
+            )
+        };
+        let write_with_secret = |body: &str, mode: u32| {
+            let (tmp, path) = write_cfg(body);
+            let secret = tmp.path().join("secret");
+            std::fs::write(&secret, "0123456789abcdef0123\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(mode)).unwrap();
+            (tmp, path)
+        };
+
+        let (_a, ok) = write_with_secret(&good("approval_ttl_secs = 120\n"), 0o600);
+        let cfg = load_config(&ok).unwrap().voice.coding_dispatch;
+        assert!(cfg.enabled);
+        assert_eq!(cfg.approval_ttl_secs, 120);
+        assert_eq!(cfg.hmac_secret.0, b"0123456789abcdef0123");
+        assert!(!format!("{cfg:?}").contains("0123456789"));
+        assert_eq!(
+            load_config(&write_with_secret(&good(""), 0o600).1)
+                .unwrap()
+                .voice
+                .coding_dispatch
+                .approval_ttl_secs,
+            300
+        );
+
+        for (label, body, mode, needle) in [
+            ("world-readable secret", good(""), 0o644, "chmod 0600"),
+            (
+                "ttl too large",
+                good("approval_ttl_secs = 99999\n"),
+                0o600,
+                "approval_ttl_secs",
+            ),
+            (
+                "ttl zero",
+                good("approval_ttl_secs = 0\n"),
+                0o600,
+                "approval_ttl_secs",
+            ),
+            (
+                "plain http",
+                good("").replace("https://hooks.example.com/x", "http://hooks.example.com/x"),
+                0o600,
+                "https://",
+            ),
+            ("bad hash", good("").replace(&hash, "xyz"), 0o600, "64 hex"),
+            (
+                "no projects",
+                good("").replace("allowed_projects = [\"api\"]", "allowed_projects = []"),
+                0o600,
+                "must not be empty",
+            ),
+            (
+                "no subjects",
+                good("").replace("allowed_subjects = [\"alice\"]", "allowed_subjects = []"),
+                0o600,
+                "must not be empty",
+            ),
+        ] {
+            let (_t, path) = write_with_secret(&body, mode);
+            let err = load_config(&path).unwrap_err().to_string();
+            assert!(err.contains(needle), "{label}: {err}");
+        }
+
+        let (_t, missing) = write_cfg(
+            "[voice.coding_dispatch]\nenabled = true\nwebhook_url = \"https://h.example.com/\"\n",
+        );
+        assert!(
+            load_config(&missing)
+                .unwrap_err()
+                .to_string()
+                .contains("hmac_secret")
+        );
     }
 
     #[test]

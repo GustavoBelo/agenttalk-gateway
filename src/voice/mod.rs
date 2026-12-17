@@ -2,6 +2,7 @@
 
 pub mod bridge;
 pub mod codex_live;
+pub mod coding_dispatch;
 pub mod delegation;
 pub mod documents;
 pub mod gcp_auth;

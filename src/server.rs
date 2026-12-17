@@ -33,6 +33,7 @@ use crate::push::{VapidKeyPair, WebPushSender};
 use crate::store::{
     SessionRecord, SessionStore, TurnInsert, WebSessionInsert, WebSessionRecord, random_id,
 };
+use crate::voice::coding_dispatch::CodingDispatchRegistry;
 use crate::voice::documents::{
     DocumentKind, SessionDocuments, unsupported_type_error, upload_too_large_error,
 };
@@ -53,6 +54,7 @@ pub struct GatewayState {
     pub voice_meter: VoiceMeter,
     pub voice_orchestrator: EngineOrchestrator,
     pub session_documents: SessionDocuments,
+    pub coding_dispatch: CodingDispatchRegistry,
     pub adapters: BTreeMap<String, Arc<dyn AgentAdapter>>,
     /// `None` unless `[web.push]` is enabled and its key loads.
     pub push: Option<WebPushSender>,
@@ -85,6 +87,7 @@ impl GatewayState {
         let voice_meter = VoiceMeter::open(&config.server.state_db)?;
         let voice_orchestrator = EngineOrchestrator::new();
         let session_documents = SessionDocuments::new(config.voice.documents.clone());
+        let coding_dispatch = CodingDispatchRegistry::new(&config.voice.coding_dispatch);
         let authenticator = Authenticator::new(config.tokens.clone());
         let login_limiter = LoginRateLimiter::default();
         let adapters = config
@@ -101,6 +104,7 @@ impl GatewayState {
             voice_meter,
             voice_orchestrator,
             session_documents,
+            coding_dispatch,
             adapters,
             push,
             active_turns: Mutex::new(HashMap::new()),

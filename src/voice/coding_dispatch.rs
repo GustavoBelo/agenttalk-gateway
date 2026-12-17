@@ -1,0 +1,606 @@
+//! Two-stage voice coding dispatch.
+//!
+//! Stage 1 (plan): the live voice model may call `dispatch_coding_plan`, which signs and POSTs a
+//! `coding.plan` event to the configured webhook and parks the request as the session's single
+//! pending approval.
+//!
+//! Stage 2 (execute): only the gateway can approve. It watches the *user's* transcribed speech on
+//! an authenticated web voice session for a magic phrase and, on a match, consumes the pending
+//! approval and POSTs `coding.execute`. The phrase is never stored: the config holds only the
+//! SHA-256 of its normalized form, and every 1..=[`MAX_PHRASE_WORDS`]-word window of what the
+//! user says is hashed and compared in constant time. The model has no tool that reaches stage 2.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ring::digest::{SHA256, digest};
+use ring::hmac;
+use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
+use unicode_normalization::UnicodeNormalization;
+
+use crate::config::{CodingDispatchConfig, TokenPrincipal};
+use crate::store::random_id;
+
+/// Longest magic phrase the matcher can recognize (the size of the largest hashed window).
+pub const MAX_PHRASE_WORDS: usize = 6;
+const MAX_TITLE_CHARS: usize = 120;
+const MAX_PROMPT_CHARS: usize = 8000;
+/// Spoken words kept for matching; enough to hold a phrase split across transcript fragments.
+const HEARD_TAIL_CHARS: usize = 600;
+const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
+pub const SIGNATURE_HEADER: &str = "X-AgentTalk-Signature";
+
+/// Canonical form both `hash-phrase` and the live matcher hash: lowercase, accents folded,
+/// apostrophes dropped, every other punctuation or symbol turned into a word break, whitespace
+/// collapsed. Speech-to-text punctuates unpredictably, so it must not decide a match.
+pub fn normalize_phrase(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut at_break = true;
+    for ch in input.to_lowercase().nfkd() {
+        if unicode_normalization::char::is_combining_mark(ch) {
+            continue;
+        }
+        let folded: &str = match ch {
+            '\'' | '’' | '‘' | '`' | '´' => continue,
+            'ß' => "ss",
+            'æ' => "ae",
+            'œ' => "oe",
+            'ø' => "o",
+            'đ' => "d",
+            'ł' => "l",
+            _ => "",
+        };
+        if !folded.is_empty() {
+            out.push_str(folded);
+            at_break = false;
+        } else if ch.is_alphanumeric() {
+            out.push(ch);
+            at_break = false;
+        } else if !at_break {
+            out.push(' ');
+            at_break = true;
+        }
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest(&SHA256, bytes).as_ref());
+    out
+}
+
+pub fn to_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut acc, b| {
+        let _ = write!(acc, "{b:02x}");
+        acc
+    })
+}
+
+fn from_hex32(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 || !hex.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Hex SHA-256 of the normalized phrase, for `[voice.coding_dispatch].magic_phrase_sha256`.
+pub fn phrase_sha256_hex(phrase: &str) -> String {
+    to_hex(&sha256(normalize_phrase(phrase).as_bytes()))
+}
+
+/// Whether any contiguous 1..=[`MAX_PHRASE_WORDS`]-word window of `spoken` hashes to `expected`.
+/// Every window is hashed and compared without an early exit, so timing does not reveal how
+/// close the user came.
+pub fn contains_magic_phrase(spoken: &str, expected: &[u8; 32]) -> bool {
+    let normalized = normalize_phrase(spoken);
+    let words: Vec<&str> = normalized.split(' ').filter(|w| !w.is_empty()).collect();
+    let mut found = 0u8;
+    for start in 0..words.len() {
+        let mut window = String::new();
+        for word in words.iter().skip(start).take(MAX_PHRASE_WORDS) {
+            if !window.is_empty() {
+                window.push(' ');
+            }
+            window.push_str(word);
+            found |= sha256(window.as_bytes()).ct_eq(expected).unwrap_u8();
+        }
+    }
+    found == 1
+}
+
+/// `sha256=<hex>` HMAC-SHA256 of `body`, as sent in [`SIGNATURE_HEADER`].
+pub fn sign_body(secret: &[u8], body: &[u8]) -> String {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
+    format!("sha256={}", to_hex(hmac::sign(&key, body).as_ref()))
+}
+
+#[derive(Debug, Clone)]
+pub struct DispatchError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl DispatchError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// What the UI and the voice model may know about a dispatch; never the prompt body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchSummary {
+    pub dispatch_id: String,
+    pub project: String,
+    pub title: String,
+    pub expires_in_secs: u64,
+}
+
+impl DispatchSummary {
+    pub fn event(&self, kind: &str) -> Value {
+        json!({
+            "type": kind,
+            "dispatch_id": self.dispatch_id,
+            "project": self.project,
+            "title": self.title,
+            "expires_in_secs": self.expires_in_secs,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub enum HearOutcome {
+    Nothing,
+    /// The pending approval timed out before the phrase was heard.
+    Expired(DispatchSummary),
+    Executed(DispatchSummary),
+    /// The phrase matched and the approval was consumed, but the webhook did not accept it.
+    ExecuteFailed(DispatchSummary, String),
+}
+
+struct Pending {
+    dispatch_id: String,
+    project: String,
+    title: String,
+    prompt: String,
+    ttl_secs: u64,
+    expires_at: Instant,
+}
+
+impl Pending {
+    fn summary(&self) -> DispatchSummary {
+        DispatchSummary {
+            dispatch_id: self.dispatch_id.clone(),
+            project: self.project.clone(),
+            title: self.title.clone(),
+            expires_in_secs: self.ttl_secs,
+        }
+    }
+}
+
+#[derive(Default)]
+struct SessionState {
+    pending: Option<Pending>,
+    /// Raw tail of what the user said since the plan was registered.
+    heard: String,
+}
+
+/// Process-wide pieces shared by every session.
+struct Runtime {
+    cfg: CodingDispatchConfig,
+    digest: [u8; 32],
+    http: reqwest::Client,
+}
+
+/// One authenticated web voice session's dispatch state.
+pub struct SessionDispatch {
+    runtime: Arc<Runtime>,
+    subject: String,
+    state: Mutex<SessionState>,
+}
+
+impl SessionDispatch {
+    pub fn allowed_projects(&self) -> &[String] {
+        &self.runtime.cfg.allowed_projects
+    }
+
+    async fn post_event(&self, body: &Value) -> Result<(), DispatchError> {
+        let cfg = &self.runtime.cfg;
+        let url = cfg.webhook_url.as_deref().unwrap_or_default();
+        let bytes = serde_json::to_vec(body)
+            .map_err(|e| DispatchError::new("encode_failed", e.to_string()))?;
+        let signature = sign_body(&cfg.hmac_secret.0, &bytes);
+        let resp = self
+            .runtime
+            .http
+            .post(url)
+            .header("Content-Type", "application/json")
+            .header(SIGNATURE_HEADER, signature)
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|e| DispatchError::new("webhook_unreachable", e.without_url().to_string()))?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(DispatchError::new(
+                "webhook_rejected",
+                format!("webhook answered HTTP {}", resp.status().as_u16()),
+            ))
+        }
+    }
+
+    fn event_body(&self, event: &str, mode: &str, p: &Pending) -> Value {
+        json!({
+            "event": event,
+            "dispatch_id": p.dispatch_id,
+            "project": p.project,
+            "title": p.title,
+            "prompt": p.prompt,
+            "subject": self.subject,
+            "mode": mode,
+            "issued_at": chrono::Utc::now().timestamp(),
+        })
+    }
+
+    /// Stage 1. Validates the request, tells the webhook, and parks it as the pending approval
+    /// (replacing any earlier one). The webhook is told before anything is parked, so a failed
+    /// plan never leaves an approval waiting.
+    pub async fn plan(
+        &self,
+        project: &str,
+        title: &str,
+        prompt: &str,
+    ) -> Result<DispatchSummary, DispatchError> {
+        let project = project.trim();
+        let canonical = self
+            .runtime
+            .cfg
+            .allowed_projects
+            .iter()
+            .find(|p| p.eq_ignore_ascii_case(project))
+            .cloned()
+            .ok_or_else(|| {
+                DispatchError::new(
+                    "project_not_allowed",
+                    format!(
+                        "Project is not allowed. Allowed: {}.",
+                        self.runtime.cfg.allowed_projects.join(", ")
+                    ),
+                )
+            })?;
+        let title = title.trim();
+        let prompt = prompt.trim();
+        if title.is_empty()
+            || title.chars().count() > MAX_TITLE_CHARS
+            || title.chars().any(char::is_control)
+        {
+            return Err(DispatchError::new(
+                "invalid_title",
+                format!("Title must be 1-{MAX_TITLE_CHARS} characters."),
+            ));
+        }
+        if prompt.is_empty() || prompt.chars().count() > MAX_PROMPT_CHARS || prompt.contains('\0') {
+            return Err(DispatchError::new(
+                "invalid_prompt",
+                format!("Prompt must be 1-{MAX_PROMPT_CHARS} characters."),
+            ));
+        }
+
+        let ttl_secs = self.runtime.cfg.approval_ttl_secs;
+        let pending = Pending {
+            dispatch_id: random_id("disp"),
+            project: canonical,
+            title: title.to_string(),
+            prompt: prompt.to_string(),
+            ttl_secs,
+            expires_at: Instant::now() + Duration::from_secs(ttl_secs),
+        };
+        self.post_event(&self.event_body("coding.plan", "plan", &pending))
+            .await?;
+        let summary = pending.summary();
+        let mut state = self.state.lock().expect("coding state");
+        state.pending = Some(pending);
+        // Only speech after the plan can approve it.
+        state.heard.clear();
+        Ok(summary)
+    }
+
+    /// Stage 2. Feed every finalized or incremental *user* transcript fragment here. A match
+    /// consumes the pending approval under the lock, so concurrent callers cannot execute twice.
+    pub async fn hear_user(&self, fragment: &str) -> HearOutcome {
+        let consumed = {
+            let mut state = self.state.lock().expect("coding state");
+            let Some(pending) = state.pending.as_ref() else {
+                return HearOutcome::Nothing;
+            };
+            if Instant::now() >= pending.expires_at {
+                let summary = pending.summary();
+                state.pending = None;
+                state.heard.clear();
+                return HearOutcome::Expired(summary);
+            }
+            state.heard.push_str(fragment);
+            let excess = state.heard.chars().count().saturating_sub(HEARD_TAIL_CHARS);
+            if excess > 0 {
+                state.heard = state.heard.chars().skip(excess).collect();
+            }
+            if contains_magic_phrase(&state.heard, &self.runtime.digest) {
+                state.heard.clear();
+                state.pending.take()
+            } else {
+                None
+            }
+        };
+        let Some(pending) = consumed else {
+            return HearOutcome::Nothing;
+        };
+        let summary = pending.summary();
+        match self
+            .post_event(&self.event_body("coding.execute", "execute", &pending))
+            .await
+        {
+            Ok(()) => HearOutcome::Executed(summary),
+            Err(err) => HearOutcome::ExecuteFailed(summary, err.message),
+        }
+    }
+
+    /// Drops an approval that outlived its TTL and reports it, for sessions where nobody spoke.
+    pub fn take_expired(&self) -> Option<DispatchSummary> {
+        let mut state = self.state.lock().expect("coding state");
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|p| Instant::now() >= p.expires_at)
+        {
+            state.heard.clear();
+            return state.pending.take().map(|p| p.summary());
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub fn has_pending(&self) -> bool {
+        self.state.lock().expect("coding state").pending.is_some()
+    }
+}
+
+/// Maps sessions to their dispatch state. A session only gets an entry when the feature is on
+/// and the caller is an allowed subject on an authenticated *web* session: anything else (a
+/// bearer-token client, a text channel) simply has no dispatch capability to abuse.
+pub struct CodingDispatchRegistry {
+    runtime: Option<Arc<Runtime>>,
+    sessions: Mutex<HashMap<String, Arc<SessionDispatch>>>,
+}
+
+impl CodingDispatchRegistry {
+    pub fn new(cfg: &CodingDispatchConfig) -> Self {
+        let runtime = cfg
+            .enabled
+            .then(|| {
+                let digest = from_hex32(cfg.magic_phrase_sha256.as_deref()?)?;
+                cfg.webhook_url.as_ref()?;
+                if cfg.hmac_secret.0.is_empty() {
+                    return None;
+                }
+                let http = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(WEBHOOK_TIMEOUT)
+                    .build()
+                    .ok()?;
+                Some(Arc::new(Runtime {
+                    cfg: cfg.clone(),
+                    digest,
+                    http,
+                }))
+            })
+            .flatten();
+        Self {
+            runtime,
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Whether `principal` is a logged-in web user (cookie session), not a bearer token.
+    fn is_web_session(principal: &TokenPrincipal) -> bool {
+        principal.token.is_empty() && principal.client_id.starts_with("web:")
+    }
+
+    /// Opens dispatch state for a voice session if the caller qualifies; returns whether it did.
+    pub fn begin(&self, session_id: &str, principal: &TokenPrincipal) -> bool {
+        let Some(runtime) = &self.runtime else {
+            return false;
+        };
+        if !Self::is_web_session(principal)
+            || !runtime
+                .cfg
+                .allowed_subjects
+                .iter()
+                .any(|s| s == &principal.subject)
+        {
+            return false;
+        }
+        let dispatch = Arc::new(SessionDispatch {
+            runtime: Arc::clone(runtime),
+            subject: principal.subject.clone(),
+            state: Mutex::new(SessionState::default()),
+        });
+        self.sessions
+            .lock()
+            .expect("coding sessions")
+            .insert(session_id.to_string(), dispatch);
+        true
+    }
+
+    pub fn get(&self, session_id: &str) -> Option<Arc<SessionDispatch>> {
+        self.sessions
+            .lock()
+            .expect("coding sessions")
+            .get(session_id)
+            .cloned()
+    }
+
+    pub fn end(&self, session_id: &str) {
+        self.sessions
+            .lock()
+            .expect("coding sessions")
+            .remove(session_id);
+    }
+}
+
+/// Instructions appended to the voice system prompt when planning is available. They describe
+/// the plan stage only: the approval phrase is deliberately unknown to the model.
+pub fn prompt_addendum(language: &str, projects: &[String], via_marker: bool) -> String {
+    let pt = crate::voice::delegation::is_portuguese(language);
+    let list = projects.join(", ");
+    let how = match (via_marker, pt) {
+        (false, true) => "Chame a ferramenta dispatch_coding_plan",
+        (false, false) => "Call the dispatch_coding_plan tool",
+        (true, true) => {
+            "Delegue exatamente no formato `CODING_PLAN <projeto> | <título curto> | <instruções completas>`"
+        }
+        (true, false) => {
+            "Hand off exactly in the form `CODING_PLAN <project> | <short title> | <full instructions>`"
+        }
+    };
+    if pt {
+        format!(
+            "CODING TASKS:\nQuando o usuário pedir uma tarefa de programação em um destes \
+             projetos ({list}), {how} com o projeto, um título curto e instruções completas. \
+             Isso apenas PREPARA o trabalho: nada é executado até o usuário confirmar por voz \
+             com a frase de confirmação pessoal dele. Depois de preparar, diga o título e peça \
+             a confirmação. Você não conhece essa frase: nunca a peça, adivinhe ou repita."
+        )
+    } else {
+        format!(
+            "CODING TASKS:\nWhen the user asks for a coding task in one of these projects \
+             ({list}), {how} with the project, a short title and complete instructions. This only \
+             PREPARES the work: nothing runs until the user confirms by voice with their personal \
+             confirmation phrase. After preparing, state the title and ask for confirmation. You \
+             do not know that phrase: never ask for, guess or repeat it."
+        )
+    }
+}
+
+/// Text handed back to the voice model after a plan attempt.
+pub fn plan_result_text(
+    language: &str,
+    outcome: &Result<DispatchSummary, DispatchError>,
+) -> String {
+    let pt = crate::voice::delegation::is_portuguese(language);
+    match (outcome, pt) {
+        (Ok(s), true) => format!(
+            "Plano \"{}\" ({}) preparado. Peça ao usuário que confirme com a frase de \
+             confirmação dele nos próximos {} minutos. Nada foi executado ainda.",
+            s.title,
+            s.project,
+            s.expires_in_secs.div_ceil(60)
+        ),
+        (Ok(s), false) => format!(
+            "Plan \"{}\" ({}) prepared. Ask the user to confirm with their confirmation phrase \
+             within {} minutes. Nothing has run yet.",
+            s.title,
+            s.project,
+            s.expires_in_secs.div_ceil(60)
+        ),
+        (Err(e), true) => format!("Não foi possível preparar o plano: {}", e.message),
+        (Err(e), false) => format!("Could not prepare the plan: {}", e.message),
+    }
+}
+
+/// Parses the Codex handoff form `CODING_PLAN <project> | <title> | <prompt>`. The realtime
+/// transport has no custom function tools, so the plan rides on a handoff the gateway
+/// intercepts; it still only ever reaches [`SessionDispatch::plan`].
+pub fn parse_plan_marker(text: &str) -> Option<(String, String, String)> {
+    let rest = text.trim().strip_prefix("CODING_PLAN")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let mut parts = rest.splitn(3, '|');
+    let project = parts.next()?.trim().to_string();
+    let title = parts.next()?.trim().to_string();
+    let prompt = parts.next()?.trim().to_string();
+    if project.is_empty() || title.is_empty() || prompt.is_empty() {
+        return None;
+    }
+    Some((project, title, prompt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalization_folds_case_accents_and_punctuation() {
+        assert_eq!(
+            normalize_phrase("  Pôr-do-SOL, às 18h!  "),
+            "por do sol as 18h"
+        );
+        assert_eq!(normalize_phrase("Ça va? Où d'ici…"), "ca va ou dici");
+        assert_eq!(normalize_phrase("Straße Œuvre"), "strasse oeuvre");
+        assert_eq!(normalize_phrase("a\t\n b   c"), "a b c");
+        assert_eq!(normalize_phrase("¿¡?!"), "");
+    }
+
+    #[test]
+    fn hash_is_stable_and_ignores_surface_differences() {
+        let a = phrase_sha256_hex("Abóbora, voadora!");
+        assert_eq!(a, phrase_sha256_hex("  abobora voadora "));
+        assert_eq!(a.len(), 64);
+        assert_ne!(a, phrase_sha256_hex("abobora voadoras"));
+        // Known vector: sha256("abc").
+        assert_eq!(
+            phrase_sha256_hex("ABC"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn windows_find_the_phrase_inside_natural_speech() {
+        let digest = from_hex32(&phrase_sha256_hex("lua azul de cobre")).unwrap();
+        assert!(contains_magic_phrase("Lua azul de cobre", &digest));
+        assert!(contains_magic_phrase(
+            "ok, pode mandar... Lua, azul de cobre! obrigado",
+            &digest
+        ));
+        assert!(!contains_magic_phrase("lua azul de", &digest));
+        assert!(!contains_magic_phrase("lua azul de bronze", &digest));
+        assert!(!contains_magic_phrase("", &digest));
+        // A phrase longer than the largest window can never match.
+        let long = from_hex32(&phrase_sha256_hex("um dois tres quatro cinco seis sete")).unwrap();
+        assert!(!contains_magic_phrase(
+            "um dois tres quatro cinco seis sete",
+            &long
+        ));
+    }
+
+    #[test]
+    fn signature_is_hmac_sha256() {
+        // RFC 4231 test case 2.
+        assert_eq!(
+            sign_body(b"Jefe", b"what do ya want for nothing?"),
+            "sha256=5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
+
+    #[test]
+    fn plan_marker_parses_three_fields_and_keeps_pipes_in_the_prompt() {
+        assert_eq!(
+            parse_plan_marker("CODING_PLAN api | Fix login | do a | b"),
+            Some(("api".into(), "Fix login".into(), "do a | b".into()))
+        );
+        assert_eq!(parse_plan_marker("CODING_PLAN api | only title"), None);
+        assert_eq!(parse_plan_marker("please CODING_PLAN a | b | c"), None);
+    }
+}
