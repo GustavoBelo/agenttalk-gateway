@@ -3,13 +3,17 @@
 //! and base64,
 //! which the gateway already depends on.
 
+use std::error::Error as StdError;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use chrono::Utc;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::agreement::{ECDH_P256, EphemeralPrivateKey, UnparsedPublicKey, agree_ephemeral};
 use ring::hkdf::{HKDF_SHA256, KeyType, Salt};
@@ -313,8 +317,25 @@ pub async fn send_web_push(
                 PushSendOutcome::PermanentFailure(format!("push service returned HTTP {code}"))
             }
         }
-        Err(err) => PushSendOutcome::RetryableFailure(err.without_url().to_string()),
+        Err(err) => {
+            if let Some(reason) = find_push_error(&err) {
+                PushSendOutcome::PermanentFailure(reason)
+            } else {
+                PushSendOutcome::RetryableFailure(err.without_url().to_string())
+            }
+        }
     }
+}
+
+fn find_push_error(err: &(dyn StdError + 'static)) -> Option<String> {
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(pe) = e.downcast_ref::<PushError>() {
+            return Some(pe.to_string());
+        }
+        cur = e.source();
+    }
+    None
 }
 
 fn decode_b64_flexible(raw: &str) -> PushResult<Vec<u8>> {
@@ -365,17 +386,27 @@ pub fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_broadcast()
+                || v4.is_multicast()
                 || o[0] == 0
                 // carrier-grade NAT range (also used by Tailscale)
                 || (o[0] == 100 && (o[1] & 0xc0) == 0x40)
+                // RFC 2544 benchmarking range (198.18.0.0/15)
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                // RFC 1112 reserved range (240.0.0.0/4)
+                || o[0] >= 240
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_blocked_ip(IpAddr::V4(v4));
             }
+            // Reject deprecated IPv4-compatible IPv6 addresses (::/96, e.g. ::127.0.0.1).
+            if v6.to_ipv4().is_some() {
+                return true;
+            }
             let seg = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
+                || v6.is_multicast()
                 // fc00::/7 unique local, fe80::/10 link-local
                 || (seg[0] & 0xfe00) == 0xfc00
                 || (seg[0] & 0xffc0) == 0xfe80
@@ -401,9 +432,9 @@ pub fn validate_push_endpoint(endpoint: &str, allow_private: bool) -> PushResult
             "push subscription endpoint must not contain credentials".into(),
         ));
     }
-    if url.query().is_some() || url.fragment().is_some() {
+    if url.fragment().is_some() {
         return Err(PushError(
-            "push subscription endpoint must not contain a query or fragment".into(),
+            "push subscription endpoint must not contain a fragment".into(),
         ));
     }
     if allow_private {
@@ -412,8 +443,7 @@ pub fn validate_push_endpoint(endpoint: &str, allow_private: bool) -> PushResult
     let host = url
         .host_str()
         .ok_or_else(|| PushError("push subscription endpoint has no host".into()))?
-        .trim_start_matches('[')
-        .trim_end_matches(']')
+        .trim_matches(['[', ']'])
         .to_ascii_lowercase();
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         if is_blocked_ip(ip) {
@@ -434,9 +464,30 @@ pub fn validate_push_endpoint(endpoint: &str, allow_private: bool) -> PushResult
     Ok(url)
 }
 
+async fn resolve_and_validate_host(
+    host: &str,
+    port: u16,
+    allow_private: bool,
+) -> PushResult<Vec<SocketAddr>> {
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| PushError("push subscription endpoint host could not be resolved".into()))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(PushError(
+            "push subscription endpoint host could not be resolved".into(),
+        ));
+    }
+    if !allow_private && addrs.iter().any(|addr| is_blocked_ip(addr.ip())) {
+        return Err(PushError(
+            "push subscription endpoint resolves to a private address".into(),
+        ));
+    }
+    Ok(addrs)
+}
+
 /// Like [`validate_push_endpoint`], but also resolves public hostnames so a DNS name pointing
-/// at a private address is rejected too. Called again at delivery time to narrow the window
-/// of a DNS rebinding between subscription and send.
+/// at a private address is rejected immediately at subscription time.
 pub async fn validate_push_endpoint_resolved(
     endpoint: &str,
     allow_private: bool,
@@ -445,26 +496,34 @@ pub async fn validate_push_endpoint_resolved(
     if allow_private {
         return Ok(url);
     }
-    let host = url.host_str().unwrap_or_default().to_string();
-    if host
-        .trim_start_matches('[')
-        .parse::<std::net::IpAddr>()
-        .is_ok()
-    {
+    let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
+    if host.parse::<std::net::IpAddr>().is_ok() {
         return Ok(url);
     }
     let port = url.port_or_known_default().unwrap_or(443);
-    let addrs = tokio::net::lookup_host((host.as_str(), port))
-        .await
-        .map_err(|_| PushError("push subscription endpoint host could not be resolved".into()))?;
-    for addr in addrs {
-        if is_blocked_ip(addr.ip()) {
-            return Err(PushError(
-                "push subscription endpoint resolves to a private address".into(),
-            ));
-        }
-    }
+    resolve_and_validate_host(host, port, false).await?;
     Ok(url)
+}
+
+/// Custom DNS resolver pinned onto [`WebPushSender`]'s `reqwest::Client`. It resolves once per
+/// connection, rejects the host if any returned IP is blocked, and hands those exact validated
+/// addresses directly to reqwest so a DNS rebind cannot slip in between validation and connect.
+struct SafePushResolver {
+    allow_private: bool,
+}
+
+impl Resolve for SafePushResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let allow_private = self.allow_private;
+        let host = name.as_str().trim_matches(['[', ']']).to_string();
+        Box::pin(async move {
+            let addrs = resolve_and_validate_host(&host, 0, allow_private)
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn StdError + Send + Sync>)?;
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
 }
 
 /// Sends pushes on behalf of the gateway. One instance lives in `GatewayState`.
@@ -477,10 +536,11 @@ pub struct WebPushSender {
 
 impl WebPushSender {
     pub fn new(vapid: VapidKeyPair, subject: String, allow_private: bool) -> PushResult<Self> {
-        // Redirects are not followed: a push service bouncing the request elsewhere would
-        // sidestep the endpoint guard above.
+        // Redirects are not followed and DNS goes through `SafePushResolver`: a push service
+        // bouncing the request or rebinding DNS cannot sidestep the endpoint guard.
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(SafePushResolver { allow_private }))
             .build()
             .map_err(|e| PushError(format!("failed to build Web Push HTTP client: {e}")))?;
         Ok(Self {
@@ -495,7 +555,8 @@ impl WebPushSender {
         self.vapid.public_key_b64()
     }
 
-    /// Delivers one encrypted payload to a stored subscription, re-checking the endpoint first.
+    /// Delivers one encrypted payload to a stored subscription. Syntactic/IP-literal rules run
+    /// upfront; hostname DNS validation runs atomically inside `SafePushResolver` on connect.
     pub async fn send(
         &self,
         endpoint: &str,
@@ -503,7 +564,7 @@ impl WebPushSender {
         auth: &str,
         payload: &[u8],
     ) -> PushSendOutcome {
-        if let Err(err) = validate_push_endpoint_resolved(endpoint, self.allow_private).await {
+        if let Err(err) = validate_push_endpoint(endpoint, self.allow_private) {
             return PushSendOutcome::PermanentFailure(err.to_string());
         }
         send_web_push(
@@ -736,9 +797,15 @@ mod tests {
             "https://[fd12:3456::1]/x",
             "https://[fe80::1]/x",
             "https://[::ffff:127.0.0.1]/x",
+            "https://[::127.0.0.1]/x",
+            "https://[::8.8.8.8]/x",
+            "https://[ff02::1]/x",
+            "https://224.0.0.1/x",
+            "https://198.18.0.1/x",
+            "https://198.19.255.254/x",
+            "https://240.0.0.1/x",
             "https://[64:ff9b::7f00:1]/x",
             "https://user:pw@push.example.com/x",
-            "https://push.example.com/x?token=1",
             "https://push.example.com/x#frag",
             "https://intranet/x",
             "https://printer.local/x",
@@ -747,9 +814,49 @@ mod tests {
             assert!(validate_push_endpoint(ep, false).is_err(), "{ep}");
         }
         assert!(validate_push_endpoint("https://fcm.googleapis.com/fcm/send/abc", false).is_ok());
+        // Edge/WNS push endpoints carry a query token and must be allowed.
+        assert!(
+            validate_push_endpoint(
+                "https://wns2-bl2p.notify.windows.com/?token=AwYAAABtest",
+                false
+            )
+            .is_ok()
+        );
         assert!(validate_push_endpoint("https://8.8.8.8/x", false).is_ok());
         assert!(validate_push_endpoint("https://[2606:4700::1]/x", false).is_ok());
         assert!(validate_push_endpoint("http://127.0.0.1:8787/x", true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn resolved_validation_handles_ipv6_literals_and_blocks_private_dns() {
+        // Public IPv6 literal must pass without invoking DNS (requires stripping both `[` and `]`).
+        assert!(
+            validate_push_endpoint_resolved("https://[2606:4700::1]/push?token=1", false)
+                .await
+                .is_ok()
+        );
+        // Deprecated IPv4-compatible IPv6 and multicast are rejected.
+        assert!(
+            validate_push_endpoint_resolved("https://[::127.0.0.1]/push", false)
+                .await
+                .is_err()
+        );
+        assert!(
+            validate_push_endpoint_resolved("https://[ff02::1]/push", false)
+                .await
+                .is_err()
+        );
+        // SafePushResolver rejects private DNS resolution when allow_private is false.
+        assert!(
+            resolve_and_validate_host("localhost", 443, false)
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_and_validate_host("localhost", 443, true)
+                .await
+                .is_ok()
+        );
     }
 
     #[test]

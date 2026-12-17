@@ -19,7 +19,7 @@ use crate::auth::{
 use crate::cards::{LinkCard, validate_cards};
 use crate::config::DelegationDepth;
 use crate::policy::{authorize_turn_intent, build_adapter_prompt};
-use crate::push::{PushSendOutcome, validate_push_endpoint, validate_subscription_keys};
+use crate::push::{PushSendOutcome, validate_push_endpoint_resolved, validate_subscription_keys};
 use crate::server::{GatewayState, execute_json_turn};
 use crate::store::{PushSubscriptionInsert, WebMessageRecord, random_id};
 
@@ -87,8 +87,10 @@ pub async fn handle_push_subscribe(
     if endpoint.len() > MAX_ENDPOINT_LEN {
         return Err(bad("push subscription endpoint is too long".into()));
     }
-    // Public HTTPS push services only, so a subscription cannot aim the gateway at internal hosts.
-    validate_push_endpoint(endpoint, state.config.web.push.allow_private_endpoints)
+    // Public HTTPS push services only, with DNS resolved up front so internal targets cannot be
+    // stored or probed.
+    validate_push_endpoint_resolved(endpoint, state.config.web.push.allow_private_endpoints)
+        .await
         .map_err(|e| bad(e.to_string()))?;
     validate_subscription_keys(&body.keys.p256dh, &body.keys.auth)
         .map_err(|e| bad(e.to_string()))?;

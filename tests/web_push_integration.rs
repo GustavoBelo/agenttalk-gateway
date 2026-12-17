@@ -118,7 +118,7 @@ async fn subscription_endpoints_reject_ssrf_targets_and_bad_keys() {
         .post(format!("{}/v1/web/push/subscriptions", fx.base))
         .header("Cookie", &ck)
         .json(&json!({
-            "endpoint": "https://push.example.com/a",
+            "endpoint": "https://[2606:4700::1]/a",
             "keys": { "p256dh": "AAAA", "auth": "AAAA" }
         }))
         .send()
@@ -153,12 +153,12 @@ async fn subscriptions_are_owned_idempotent_and_removed_on_logout() {
     let bob = cookie(&fx.base, "bob", "bob-pass").await;
     let client = reqwest::Client::new();
 
-    let first: Value = subscribe(&fx.base, &alice, "https://push.example.com/a")
+    let first: Value = subscribe(&fx.base, &alice, "https://[2606:4700::1]/a?token=edge")
         .await
         .json()
         .await
         .unwrap();
-    let again = subscribe(&fx.base, &alice, "https://push.example.com/a").await;
+    let again = subscribe(&fx.base, &alice, "https://[2606:4700::1]/a?token=edge").await;
     assert_eq!(again.status(), StatusCode::CREATED);
     assert_eq!(
         fx.state
@@ -206,8 +206,8 @@ async fn subscriptions_are_owned_idempotent_and_removed_on_logout() {
     );
 
     // Logging out unsubscribes the browser that registered through that session.
-    subscribe(&fx.base, &alice, "https://push.example.com/b").await;
-    subscribe(&fx.base, &bob, "https://push.example.com/c").await;
+    subscribe(&fx.base, &alice, "https://8.8.8.8/b").await;
+    subscribe(&fx.base, &bob, "https://8.8.4.4/c").await;
     client
         .post(format!("{}/v1/web/logout", fx.base))
         .header("Cookie", &alice)
