@@ -124,63 +124,64 @@ pub fn estimate_gemini_cost_usd(
     raw * mult
 }
 
+/// Adds one modality-detail array (`[{modality, tokenCount}]`) to the input or output counters.
+/// Only an explicit `TEXT` modality is priced as text; a missing or unknown modality (AUDIO, IMAGE,
+/// VIDEO, ...) is priced as audio (the 4x tier) so local metering never underestimates cost.
+/// Returns whether at least one non-zero entry was seen.
+fn add_modality_details(details: &Value, text: &mut u64, audio: &mut u64) -> bool {
+    let Some(arr) = details.as_array() else {
+        return false;
+    };
+    let mut saw = false;
+    for item in arr {
+        let count = item.get("tokenCount").and_then(Value::as_u64).unwrap_or(0);
+        if count == 0 {
+            continue;
+        }
+        saw = true;
+        let is_text = item
+            .get("modality")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.eq_ignore_ascii_case("TEXT"));
+        if is_text {
+            *text += count;
+        } else {
+            *audio += count;
+        }
+    }
+    saw
+}
+
 /// Parses Gemini `usageMetadata` JSON into modality-separated token counts.
-/// Falls back conservatively to audio pricing when the server omits modality details
-/// so local metering never underestimates cost.
+/// Falls back conservatively to audio pricing when the server omits modality details, accounts for
+/// `toolUsePromptTokenCount`, and finally reconciles against `totalTokenCount` so any tokens the
+/// frame reports but does not itemise are still billed (at the audio-output tier, the highest).
 pub fn parse_usage_metadata(meta: &Value) -> Option<GeminiUsageTokens> {
     let obj = meta.as_object()?;
     let mut out = GeminiUsageTokens::default();
 
-    let mut saw_prompt_details = false;
-    if let Some(arr) = obj.get("promptTokensDetails").and_then(Value::as_array) {
-        for item in arr {
-            let count = item.get("tokenCount").and_then(Value::as_u64).unwrap_or(0);
-            if count == 0 {
-                continue;
-            }
-            saw_prompt_details = true;
-            let modality = item
-                .get("modality")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_ascii_uppercase();
-            if modality == "AUDIO" {
-                out.audio_in += count;
-            } else {
-                out.text_in += count;
-            }
-        }
-    }
+    let saw_prompt_details = obj
+        .get("promptTokensDetails")
+        .is_some_and(|d| add_modality_details(d, &mut out.text_in, &mut out.audio_in));
     if !saw_prompt_details
         && let Some(prompt_total) = obj.get("promptTokenCount").and_then(Value::as_u64)
     {
         out.audio_in += prompt_total;
     }
 
-    let mut saw_resp_details = false;
-    if let Some(arr) = obj
+    let saw_tool_details = obj
+        .get("toolUsePromptTokensDetails")
+        .is_some_and(|d| add_modality_details(d, &mut out.text_in, &mut out.audio_in));
+    if !saw_tool_details
+        && let Some(tool_total) = obj.get("toolUsePromptTokenCount").and_then(Value::as_u64)
+    {
+        out.audio_in += tool_total;
+    }
+
+    let saw_resp_details = obj
         .get("responseTokensDetails")
         .or_else(|| obj.get("candidatesTokensDetails"))
-        .and_then(Value::as_array)
-    {
-        for item in arr {
-            let count = item.get("tokenCount").and_then(Value::as_u64).unwrap_or(0);
-            if count == 0 {
-                continue;
-            }
-            saw_resp_details = true;
-            let modality = item
-                .get("modality")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_ascii_uppercase();
-            if modality == "AUDIO" {
-                out.audio_out += count;
-            } else {
-                out.text_out += count;
-            }
-        }
-    }
+        .is_some_and(|d| add_modality_details(d, &mut out.text_out, &mut out.audio_out));
     if !saw_resp_details
         && let Some(resp_total) = obj
             .get("responseTokenCount")
@@ -192,6 +193,13 @@ pub fn parse_usage_metadata(meta: &Value) -> Option<GeminiUsageTokens> {
 
     if let Some(thoughts) = obj.get("thoughtsTokenCount").and_then(Value::as_u64) {
         out.thought += thoughts;
+    }
+
+    if let Some(total) = obj.get("totalTokenCount").and_then(Value::as_u64) {
+        let accounted = out.total();
+        if total > accounted {
+            out.audio_out += total - accounted;
+        }
     }
 
     if out.total() == 0 { None } else { Some(out) }

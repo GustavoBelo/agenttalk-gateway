@@ -63,6 +63,76 @@ fn gemini_cost_estimation_and_conservative_fallback() {
 }
 
 #[test]
+fn usage_metadata_prices_missing_or_unknown_modality_as_audio() {
+    // Only an explicit TEXT modality is priced as text; missing/unknown modalities are audio (4x).
+    let meta = json!({
+        "promptTokensDetails": [
+            { "modality": "TEXT", "tokenCount": 10 },
+            { "tokenCount": 20 },
+            { "modality": "IMAGE", "tokenCount": 30 },
+            { "modality": "audio", "tokenCount": 40 }
+        ],
+        "responseTokensDetails": [
+            { "modality": "TEXT", "tokenCount": 1 },
+            { "modality": "SOMETHING_NEW", "tokenCount": 2 },
+            { "tokenCount": 3 }
+        ]
+    });
+    let t = parse_usage_metadata(&meta).expect("parsed");
+    assert_eq!(t.text_in, 10);
+    assert_eq!(t.audio_in, 90);
+    assert_eq!(t.text_out, 1);
+    assert_eq!(t.audio_out, 5);
+}
+
+#[test]
+fn usage_metadata_accounts_for_tool_use_prompt_tokens() {
+    // Scalar fallback: tool-use prompt tokens are billed conservatively as audio input.
+    let scalar = json!({ "promptTokenCount": 100, "toolUsePromptTokenCount": 40 });
+    let t = parse_usage_metadata(&scalar).expect("parsed");
+    assert_eq!(t.audio_in, 140);
+
+    // Itemised tool-use details keep their TEXT modality.
+    let detailed = json!({
+        "promptTokensDetails": [{ "modality": "AUDIO", "tokenCount": 100 }],
+        "toolUsePromptTokensDetails": [{ "modality": "TEXT", "tokenCount": 40 }],
+        "toolUsePromptTokenCount": 40
+    });
+    let t = parse_usage_metadata(&detailed).expect("parsed");
+    assert_eq!(t.audio_in, 100);
+    assert_eq!(t.text_in, 40);
+}
+
+#[test]
+fn usage_metadata_falls_back_to_total_token_count() {
+    // No itemisation at all: the whole total is billed at the (highest) audio-output tier.
+    let only_total = json!({ "totalTokenCount": 500 });
+    let t = parse_usage_metadata(&only_total).expect("parsed");
+    assert_eq!(t.total(), 500);
+    assert_eq!(t.audio_out, 500);
+
+    // Partially itemised: the unaccounted remainder is still billed.
+    let partial = json!({
+        "promptTokensDetails": [{ "modality": "AUDIO", "tokenCount": 100 }],
+        "totalTokenCount": 130
+    });
+    let t = parse_usage_metadata(&partial).expect("parsed");
+    assert_eq!(t.audio_in, 100);
+    assert_eq!(t.audio_out, 30);
+
+    // A consistent total never double counts.
+    let consistent = json!({
+        "promptTokenCount": 100,
+        "candidatesTokenCount": 20,
+        "thoughtsTokenCount": 5,
+        "totalTokenCount": 125
+    });
+    assert_eq!(parse_usage_metadata(&consistent).unwrap().total(), 125);
+
+    assert!(parse_usage_metadata(&json!({})).is_none());
+}
+
+#[test]
 fn ai_studio_monthly_thresholds_and_month_rollover() {
     let tmp = TempDir::new().expect("tempdir");
     let meter = VoiceMeter::open(&tmp.path().join("meter.sqlite3")).expect("open meter");
