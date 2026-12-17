@@ -19,7 +19,8 @@ use agenttalk_gateway::auth::{
     validate_shared_context_channels,
 };
 use agenttalk_gateway::config::{
-    AdapterKind, AgentConfig, GatewayConfig, HermesTransport, ServerConfig, TokenPrincipal,
+    AdapterKind, AgentConfig, AgentVoiceConfig, GatewayConfig, HermesTransport, ServerConfig,
+    TokenPrincipal, VoiceConfig,
 };
 use agenttalk_gateway::policy::{
     Sensitivity, authorize_turn_intent, build_adapter_prompt, is_personal_query,
@@ -49,6 +50,7 @@ fn mock_agent(name: &str, supports_interrupt: bool, mock_delay_ms: u64) -> Agent
         api_key: String::new(),
         supports_interrupt,
         mock_delay_ms,
+        voice: AgentVoiceConfig::default(),
     }
 }
 
@@ -66,6 +68,7 @@ async fn spawn_test_server() -> (String, TempDir, tokio::task::JoinHandle<()>) {
             state_db: tmp.path().join("gateway.sqlite3"),
             turn_timeout_seconds: 10.0,
         },
+        voice: VoiceConfig::default(),
         agents,
         tokens: vec![
             TokenPrincipal {
@@ -519,6 +522,7 @@ async fn hermes_cli_command_stream_json_and_interruption() {
         api_key: String::new(),
         supports_interrupt: true,
         mock_delay_ms: 0,
+        voice: AgentVoiceConfig::default(),
     };
     let ssh_adapter = HermesAdapter::new(ssh_cfg);
 
@@ -592,6 +596,7 @@ printf '{"type":"result","session_id":"hs_abc","exit_code":0,"text":"Olá mundo"
         api_key: String::new(),
         supports_interrupt: true,
         mock_delay_ms: 0,
+        voice: AgentVoiceConfig::default(),
     };
     let local_adapter = HermesAdapter::new(local_cfg);
 

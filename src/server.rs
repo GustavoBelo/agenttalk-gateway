@@ -23,9 +23,10 @@ use crate::auth::{
     ApiError, Authenticator, require_channel_access, require_scope, require_session_ownership,
     validate_shared_context_channels,
 };
-use crate::config::{GatewayConfig, TokenPrincipal};
+use crate::config::{GatewayConfig, GeminiBackendKind, TokenPrincipal};
 use crate::policy::{authorize_turn_intent, build_adapter_prompt};
 use crate::store::{SessionRecord, SessionStore, TurnInsert, random_id};
+use crate::voice::meter::VoiceMeter;
 
 #[derive(Clone)]
 struct ActiveTurn {
@@ -37,6 +38,7 @@ pub struct GatewayState {
     pub config: GatewayConfig,
     pub authenticator: Authenticator,
     pub store: SessionStore,
+    pub voice_meter: VoiceMeter,
     pub adapters: BTreeMap<String, Arc<dyn AgentAdapter>>,
     active_turns: Mutex<HashMap<String, ActiveTurn>>,
 }
@@ -44,6 +46,7 @@ pub struct GatewayState {
 impl GatewayState {
     pub fn new(config: GatewayConfig) -> rusqlite::Result<Arc<Self>> {
         let store = SessionStore::open(&config.server.state_db)?;
+        let voice_meter = VoiceMeter::open(&config.server.state_db)?;
         let authenticator = Authenticator::new(config.tokens.clone());
         let adapters = config
             .agents
@@ -54,6 +57,7 @@ impl GatewayState {
             config,
             authenticator,
             store,
+            voice_meter,
             adapters,
             active_turns: Mutex::new(HashMap::new()),
         }))
@@ -142,6 +146,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
     Router::new()
         .route("/healthz", get(handle_healthz))
         .route("/v1/capabilities", get(handle_capabilities))
+        .route("/v1/voice/status", get(handle_voice_status))
         .route("/v1/sessions", post(handle_create_or_resume_session))
         .route(
             "/v1/sessions/{session_id}",
@@ -217,11 +222,125 @@ async fn handle_capabilities(
         "scopes": scopes,
         "features": {
             "streaming_sse": true,
+            "live_ws": true,
             "interrupt": adapter.supports_interrupt(),
             "resume": true,
             "personal_read": principal.has_scope("personal:read"),
             "shared_context": principal.has_scope("context:share") && !principal.allowed_context_sources.is_empty(),
         },
+    })))
+}
+
+async fn handle_voice_status(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let principal = state.authenticator.authenticate(auth_header(&headers))?;
+    require_scope(&principal, "session:chat", None)?;
+
+    let agent_cfg = &state.config.agents[&principal.agent];
+    let voice_cfg = &state.config.voice;
+    let effective_order: Vec<&str> = agent_cfg
+        .voice
+        .engine_order
+        .as_ref()
+        .unwrap_or(&voice_cfg.engine_order)
+        .iter()
+        .map(|e| e.as_str())
+        .collect();
+
+    let now = chrono::Utc::now();
+    let vertex_spend = state
+        .voice_meter
+        .gemini_backend_spend_at(
+            GeminiBackendKind::Vertex,
+            &voice_cfg.gemini.vertex.budget,
+            now,
+        )
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                e.to_string(),
+            )
+        })?;
+    let ai_studio_spend = state
+        .voice_meter
+        .gemini_backend_spend_at(
+            GeminiBackendKind::AiStudio,
+            &voice_cfg.gemini.ai_studio.budget,
+            now,
+        )
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                e.to_string(),
+            )
+        })?;
+    let selected_gemini = state
+        .voice_meter
+        .select_gemini_backend_at(&voice_cfg.gemini, now)
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                e.to_string(),
+            )
+        })?;
+
+    let codex_usage = state.voice_meter.codex_voice_usage_at(now).map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "store_error",
+            e.to_string(),
+        )
+    })?;
+    let codex_rate_limits = state.voice_meter.cached_codex_rate_limits();
+    let codex_configured =
+        voice_cfg.codex_live.enabled && !voice_cfg.codex_live.codex_bin.is_empty();
+
+    Ok(Json(json!({
+        "agent": principal.agent,
+        "default_language": voice_cfg.default_language,
+        "engine_order": effective_order,
+        "allow_cloud_personal": agent_cfg.voice.allow_cloud_personal,
+        "engines": {
+            "gemini-live": {
+                "enabled": voice_cfg.gemini.enabled,
+                "backend_order": voice_cfg.gemini.backend_order.iter().map(|b| b.as_str()).collect::<Vec<_>>(),
+                "selected_backend": selected_gemini.as_ref().map(|(b, _)| b.as_str()),
+                "backends": {
+                    "vertex": {
+                        "enabled": voice_cfg.gemini.vertex.enabled,
+                        "configured": voice_cfg.gemini.vertex.is_configured(),
+                        "location": voice_cfg.gemini.vertex.location,
+                        "model": voice_cfg.gemini.vertex.model,
+                        "spend": vertex_spend,
+                    },
+                    "ai-studio": {
+                        "enabled": voice_cfg.gemini.ai_studio.enabled,
+                        "configured": voice_cfg.gemini.ai_studio.is_configured(),
+                        "model": voice_cfg.gemini.ai_studio.model,
+                        "spend": ai_studio_spend,
+                    }
+                }
+            },
+            "gpt-live-subscription": {
+                "enabled": voice_cfg.codex_live.enabled,
+                "configured": codex_configured,
+                "transport": voice_cfg.codex_live.transport.as_str(),
+                "codex_home_isolated": voice_cfg.codex_live.codex_home.is_some(),
+                "max_weekly_quota_pct": voice_cfg.codex_live.max_weekly_quota_pct,
+                "max_5h_voice_minutes": voice_cfg.codex_live.max_5h_voice_minutes,
+                "usage": codex_usage,
+                "rate_limits": codex_rate_limits,
+            },
+            "local-cascade": {
+                "enabled": true,
+                "available": true,
+            }
+        }
     })))
 }
 

@@ -5,7 +5,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const VALID_SCOPES: &[&str] = &[
@@ -56,6 +57,398 @@ pub enum HermesTransport {
     Http,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VoiceEngineId {
+    #[serde(rename = "gemini-live")]
+    GeminiLive,
+    #[serde(rename = "gpt-live-subscription")]
+    GptLiveSubscription,
+    #[serde(rename = "local-cascade")]
+    LocalCascade,
+}
+
+impl VoiceEngineId {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::GeminiLive => "gemini-live",
+            Self::GptLiveSubscription => "gpt-live-subscription",
+            Self::LocalCascade => "local-cascade",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "gemini-live" => Some(Self::GeminiLive),
+            "gpt-live-subscription" => Some(Self::GptLiveSubscription),
+            "local-cascade" => Some(Self::LocalCascade),
+            _ => None,
+        }
+    }
+
+    pub fn is_cloud(&self) -> bool {
+        matches!(self, Self::GeminiLive | Self::GptLiveSubscription)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GeminiBackendKind {
+    #[serde(rename = "vertex")]
+    Vertex,
+    #[serde(rename = "ai-studio")]
+    AiStudio,
+}
+
+impl GeminiBackendKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Vertex => "vertex",
+            Self::AiStudio => "ai-studio",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "vertex" | "vertex-ai" => Some(Self::Vertex),
+            "ai-studio" | "aistudio" | "ai_studio" => Some(Self::AiStudio),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpendPeriod {
+    Total,
+    MonthlyUtc,
+}
+
+impl SpendPeriod {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Total => "total",
+            Self::MonthlyUtc => "monthly_utc",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SpendBudgetConfig {
+    pub period: SpendPeriod,
+    pub credit_usd: f64,
+    pub warn_usd: f64,
+    pub soft_stop_usd: f64,
+    pub hard_stop_usd: f64,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+impl SpendBudgetConfig {
+    pub fn default_vertex_trial() -> Self {
+        Self {
+            period: SpendPeriod::Total,
+            credit_usd: 250.0,
+            warn_usd: 200.0,
+            soft_stop_usd: 230.0,
+            hard_stop_usd: 245.0,
+            expires_at: None,
+        }
+    }
+
+    pub fn default_ai_studio_monthly() -> Self {
+        Self {
+            period: SpendPeriod::MonthlyUtc,
+            credit_usd: 10.0,
+            warn_usd: 7.50,
+            soft_stop_usd: 8.50,
+            hard_stop_usd: 9.00,
+            expires_at: None,
+        }
+    }
+
+    fn validate(&self, label: &str) -> Result<(), ConfigError> {
+        let vals = [
+            ("credit_usd", self.credit_usd),
+            ("warn_usd", self.warn_usd),
+            ("soft_stop_usd", self.soft_stop_usd),
+            ("hard_stop_usd", self.hard_stop_usd),
+        ];
+        for (name, v) in vals {
+            if !v.is_finite() || v < 0.0 {
+                return Err(ConfigError::Validation(format!(
+                    "{label}.{name} must be a non-negative finite number"
+                )));
+            }
+        }
+        if self.warn_usd > self.soft_stop_usd {
+            return Err(ConfigError::Validation(format!(
+                "{label}.warn_usd must be <= soft_stop_usd"
+            )));
+        }
+        if self.soft_stop_usd > self.hard_stop_usd {
+            return Err(ConfigError::Validation(format!(
+                "{label}.soft_stop_usd must be <= hard_stop_usd"
+            )));
+        }
+        if self.credit_usd > 0.0 && self.hard_stop_usd > self.credit_usd {
+            return Err(ConfigError::Validation(format!(
+                "{label}.hard_stop_usd must be <= credit_usd"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GeminiPricingConfig {
+    pub audio_input_per_1m_usd: f64,
+    pub audio_output_per_1m_usd: f64,
+    pub text_input_per_1m_usd: f64,
+    pub text_output_per_1m_usd: f64,
+}
+
+impl Default for GeminiPricingConfig {
+    fn default() -> Self {
+        Self {
+            audio_input_per_1m_usd: 3.00,
+            audio_output_per_1m_usd: 12.00,
+            text_input_per_1m_usd: 0.75,
+            text_output_per_1m_usd: 4.50,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VertexBackendConfig {
+    pub enabled: bool,
+    pub project_id: String,
+    pub location: String,
+    pub endpoint: String,
+    pub model: String,
+    pub credentials_path: Option<PathBuf>,
+    pub access_token_env: String,
+    pub token_uri_override: Option<String>,
+    pub budget: SpendBudgetConfig,
+}
+
+impl Default for VertexBackendConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            project_id: String::new(),
+            location: "us-central1".into(),
+            endpoint: String::new(),
+            model: "gemini-live-2.5-flash-native-audio".into(),
+            credentials_path: None,
+            access_token_env: String::new(),
+            token_uri_override: None,
+            budget: SpendBudgetConfig::default_vertex_trial(),
+        }
+    }
+}
+
+impl VertexBackendConfig {
+    pub fn resolved_endpoint(&self) -> String {
+        if !self.endpoint.trim().is_empty() {
+            return self.endpoint.trim().to_string();
+        }
+        let loc = if self.location.trim().is_empty() {
+            "us-central1"
+        } else {
+            self.location.trim()
+        };
+        format!(
+            "wss://{loc}-aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent"
+        )
+    }
+
+    pub fn resolved_model_resource(&self) -> String {
+        let model = self.model.trim();
+        if model.starts_with("projects/") {
+            return model.to_string();
+        }
+        let clean_model = model.strip_prefix("models/").unwrap_or(model);
+        let loc = if self.location.trim().is_empty() {
+            "us-central1"
+        } else {
+            self.location.trim()
+        };
+        format!(
+            "projects/{}/locations/{loc}/publishers/google/models/{clean_model}",
+            self.project_id.trim()
+        )
+    }
+
+    /// Checks whether credentials and project configuration appear available without reading secrets.
+    pub fn is_configured(&self) -> bool {
+        if !self.enabled || self.project_id.trim().is_empty() {
+            return false;
+        }
+        if !self.access_token_env.is_empty()
+            && env::var(&self.access_token_env)
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+        {
+            return true;
+        }
+        if let Some(ref p) = self.credentials_path {
+            return p.is_file();
+        }
+        if let Ok(env_path) = env::var("GOOGLE_APPLICATION_CREDENTIALS")
+            && !env_path.trim().is_empty()
+            && Path::new(env_path.trim()).is_file()
+        {
+            return true;
+        }
+        default_adc_path().is_some_and(|p| p.is_file())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AiStudioBackendConfig {
+    pub enabled: bool,
+    pub api_key_env: String,
+    pub api_key: String,
+    pub endpoint: String,
+    pub model: String,
+    pub budget: SpendBudgetConfig,
+}
+
+impl Default for AiStudioBackendConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            api_key_env: "AGENTTALK_GEMINI_API_KEY".into(),
+            api_key: String::new(),
+            endpoint: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent".into(),
+            model: "models/gemini-2.5-flash-native-audio-preview-12-2025".into(),
+            budget: SpendBudgetConfig::default_ai_studio_monthly(),
+        }
+    }
+}
+
+impl AiStudioBackendConfig {
+    pub fn is_configured(&self) -> bool {
+        self.enabled && !self.api_key.trim().is_empty()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GeminiVoiceConfig {
+    pub enabled: bool,
+    pub backend_order: Vec<GeminiBackendKind>,
+    pub voice: String,
+    pub context_compression_trigger_tokens: u32,
+    pub context_compression_target_tokens: u32,
+    pub safety_margin_multiplier: f64,
+    pub pricing: GeminiPricingConfig,
+    pub vertex: VertexBackendConfig,
+    pub ai_studio: AiStudioBackendConfig,
+}
+
+impl Default for GeminiVoiceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            backend_order: vec![GeminiBackendKind::Vertex, GeminiBackendKind::AiStudio],
+            voice: "Charon".into(),
+            context_compression_trigger_tokens: 10_000,
+            context_compression_target_tokens: 4_000,
+            safety_margin_multiplier: 1.15,
+            pricing: GeminiPricingConfig::default(),
+            vertex: VertexBackendConfig::default(),
+            ai_studio: AiStudioBackendConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodexTransport {
+    WebRtc,
+    WebSocket,
+}
+
+impl CodexTransport {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::WebRtc => "webrtc",
+            Self::WebSocket => "websocket",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CodexLiveConfig {
+    pub enabled: bool,
+    pub codex_bin: String,
+    pub codex_home: Option<PathBuf>,
+    pub transport: CodexTransport,
+    pub webrtc_helper: Option<PathBuf>,
+    pub webrtc_python_bin: Option<String>,
+    pub protocol_version: String,
+    pub voice: String,
+    pub agent_model: Option<String>,
+    pub delegation_ack_filler: bool,
+    pub max_weekly_quota_pct: u32,
+    pub max_5h_voice_minutes: f64,
+    pub rate_limit_poll_seconds: u64,
+}
+
+impl Default for CodexLiveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            codex_bin: "codex".into(),
+            codex_home: None,
+            // Default to WebRTC because codex-cli 0.177.4 rejects websocket transport on ChatGPT subscription auth.
+            transport: CodexTransport::WebRtc,
+            webrtc_helper: None,
+            webrtc_python_bin: None,
+            protocol_version: "v3".into(),
+            voice: "cove".into(),
+            agent_model: None,
+            delegation_ack_filler: true,
+            max_weekly_quota_pct: 85,
+            max_5h_voice_minutes: 12.0,
+            rate_limit_poll_seconds: 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VoiceConfig {
+    pub engine_order: Vec<VoiceEngineId>,
+    pub default_language: String,
+    pub max_delegation_reply_chars: usize,
+    pub gemini: GeminiVoiceConfig,
+    pub codex_live: CodexLiveConfig,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            engine_order: vec![
+                VoiceEngineId::GeminiLive,
+                VoiceEngineId::GptLiveSubscription,
+                VoiceEngineId::LocalCascade,
+            ],
+            default_language: "pt-BR".into(),
+            max_delegation_reply_chars: 3500,
+            gemini: GeminiVoiceConfig::default(),
+            codex_live: CodexLiveConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AgentVoiceConfig {
+    pub display_name: Option<String>,
+    pub engine_order: Option<Vec<VoiceEngineId>>,
+    pub gemini_voice: Option<String>,
+    pub codex_voice: Option<String>,
+    pub allow_cloud_personal: bool,
+    pub system_persona: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     pub name: String,
@@ -75,6 +468,7 @@ pub struct AgentConfig {
     pub api_key: String,
     pub supports_interrupt: bool,
     pub mock_delay_ms: u64,
+    pub voice: AgentVoiceConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +494,7 @@ impl TokenPrincipal {
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
     pub server: ServerConfig,
+    pub voice: VoiceConfig,
     pub agents: BTreeMap<String, AgentConfig>,
     pub tokens: Vec<TokenPrincipal>,
 }
@@ -108,6 +503,8 @@ pub struct GatewayConfig {
 struct RawConfig {
     #[serde(default)]
     server: RawServerConfig,
+    #[serde(default)]
+    voice: Option<RawVoiceConfig>,
     #[serde(default)]
     agents: BTreeMap<String, RawAgentConfig>,
     #[serde(default)]
@@ -120,6 +517,103 @@ struct RawServerConfig {
     port: Option<u16>,
     state_db: Option<String>,
     turn_timeout_seconds: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawVoiceConfig {
+    engine_order: Option<Vec<String>>,
+    default_language: Option<String>,
+    max_delegation_reply_chars: Option<usize>,
+    gemini: Option<RawGeminiVoiceConfig>,
+    codex_live: Option<RawCodexLiveConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawGeminiPricingConfig {
+    audio_input_per_1m_usd: Option<f64>,
+    audio_output_per_1m_usd: Option<f64>,
+    text_input_per_1m_usd: Option<f64>,
+    text_output_per_1m_usd: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawVertexBackendConfig {
+    enabled: Option<bool>,
+    project_id: Option<String>,
+    project_id_env: Option<String>,
+    location: Option<String>,
+    endpoint: Option<String>,
+    model: Option<String>,
+    credentials_path: Option<String>,
+    access_token_env: Option<String>,
+    token_uri_override: Option<String>,
+    trial_credit_usd: Option<f64>,
+    credit_usd: Option<f64>,
+    warn_usd: Option<f64>,
+    soft_stop_usd: Option<f64>,
+    hard_stop_usd: Option<f64>,
+    expires_at: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawAiStudioBackendConfig {
+    enabled: Option<bool>,
+    api_key_env: Option<String>,
+    endpoint: Option<String>,
+    model: Option<String>,
+    monthly_credit_usd: Option<f64>,
+    credit_usd: Option<f64>,
+    warn_usd: Option<f64>,
+    soft_stop_usd: Option<f64>,
+    hard_stop_usd: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawGeminiVoiceConfig {
+    enabled: Option<bool>,
+    backend_order: Option<Vec<String>>,
+    voice: Option<String>,
+    context_compression_trigger_tokens: Option<u32>,
+    context_compression_target_tokens: Option<u32>,
+    safety_margin_multiplier: Option<f64>,
+    pricing: Option<RawGeminiPricingConfig>,
+    vertex: Option<RawVertexBackendConfig>,
+    ai_studio: Option<RawAiStudioBackendConfig>,
+    // Flat shorthand fields mapped to ai_studio when [voice.gemini.ai_studio] is omitted.
+    api_key_env: Option<String>,
+    endpoint: Option<String>,
+    model: Option<String>,
+    monthly_credit_usd: Option<f64>,
+    warn_usd: Option<f64>,
+    soft_stop_usd: Option<f64>,
+    hard_stop_usd: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawCodexLiveConfig {
+    enabled: Option<bool>,
+    codex_bin: Option<String>,
+    codex_home: Option<String>,
+    transport: Option<String>,
+    webrtc_helper: Option<String>,
+    webrtc_python_bin: Option<String>,
+    protocol_version: Option<String>,
+    voice: Option<String>,
+    agent_model: Option<String>,
+    delegation_ack_filler: Option<bool>,
+    max_weekly_quota_pct: Option<u32>,
+    max_5h_voice_minutes: Option<f64>,
+    rate_limit_poll_seconds: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawAgentVoiceConfig {
+    display_name: Option<String>,
+    engine_order: Option<Vec<String>>,
+    gemini_voice: Option<String>,
+    codex_voice: Option<String>,
+    allow_cloud_personal: Option<bool>,
+    system_persona: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -140,6 +634,7 @@ struct RawAgentConfig {
     api_key: Option<String>,
     supports_interrupt: Option<bool>,
     mock_delay_ms: Option<u64>,
+    voice: Option<RawAgentVoiceConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -164,12 +659,411 @@ fn clean_list(items: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Ok(home) = env::var("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    if trimmed == "~"
+        && let Ok(home) = env::var("HOME")
+    {
+        return PathBuf::from(home);
+    }
+    PathBuf::from(trimmed)
+}
+
+pub fn default_adc_path() -> Option<PathBuf> {
+    let home = env::var("HOME").ok()?;
+    Some(
+        PathBuf::from(home)
+            .join(".config")
+            .join("gcloud")
+            .join("application_default_credentials.json"),
+    )
+}
+
+fn parse_engine_order(raw: Vec<String>, field: &str) -> Result<Vec<VoiceEngineId>, ConfigError> {
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let id = VoiceEngineId::parse(&entry).ok_or_else(|| {
+            ConfigError::Validation(format!("Unknown voice engine '{entry}' in {field}"))
+        })?;
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    if out.is_empty() {
+        return Err(ConfigError::Validation(format!(
+            "{field} must list at least one voice engine"
+        )));
+    }
+    Ok(out)
+}
+
+fn parse_expiry(raw: Option<String>, label: &str) -> Result<Option<DateTime<Utc>>, ConfigError> {
+    let Some(s) = raw.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    if let Ok(dt) = DateTime::parse_from_rfc3339(&s) {
+        return Ok(Some(dt.with_timezone(&Utc)));
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(&s, "%Y-%m-%d")
+        && let Some(ndt) = date.and_hms_opt(23, 59, 59)
+    {
+        return Ok(Some(DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc)));
+    }
+    Err(ConfigError::Validation(format!(
+        "Invalid expiry date '{s}' in {label}.expires_at (expected RFC3339 or YYYY-MM-DD)"
+    )))
+}
+
+fn parse_voice_config(
+    raw_opt: Option<RawVoiceConfig>,
+    base_dir: &Path,
+) -> Result<VoiceConfig, ConfigError> {
+    let mut cfg = VoiceConfig::default();
+    let Some(raw) = raw_opt else {
+        return Ok(cfg);
+    };
+
+    if let Some(order) = raw.engine_order {
+        cfg.engine_order = parse_engine_order(order, "voice.engine_order")?;
+    }
+    if let Some(lang) = raw
+        .default_language
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        cfg.default_language = lang;
+    }
+    if let Some(max_chars) = raw.max_delegation_reply_chars {
+        if max_chars == 0 {
+            return Err(ConfigError::Validation(
+                "voice.max_delegation_reply_chars must be > 0".into(),
+            ));
+        }
+        cfg.max_delegation_reply_chars = max_chars;
+    }
+
+    if let Some(rg) = raw.gemini {
+        let mut g = GeminiVoiceConfig {
+            enabled: rg.enabled.unwrap_or(true),
+            ..GeminiVoiceConfig::default()
+        };
+        if let Some(order) = rg.backend_order {
+            let mut parsed = Vec::new();
+            for item in order {
+                let b = GeminiBackendKind::parse(&item).ok_or_else(|| {
+                    ConfigError::Validation(format!(
+                        "Unknown Gemini backend '{item}' in voice.gemini.backend_order"
+                    ))
+                })?;
+                if !parsed.contains(&b) {
+                    parsed.push(b);
+                }
+            }
+            if parsed.is_empty() {
+                return Err(ConfigError::Validation(
+                    "voice.gemini.backend_order must not be empty".into(),
+                ));
+            }
+            g.backend_order = parsed;
+        }
+        if let Some(voice) = rg
+            .voice
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            g.voice = voice;
+        }
+        if let Some(v) = rg.context_compression_trigger_tokens {
+            g.context_compression_trigger_tokens = v;
+        }
+        if let Some(v) = rg.context_compression_target_tokens {
+            g.context_compression_target_tokens = v;
+        }
+        if let Some(mult) = rg.safety_margin_multiplier {
+            if !mult.is_finite() || mult < 1.0 {
+                return Err(ConfigError::Validation(
+                    "voice.gemini.safety_margin_multiplier must be >= 1.0".into(),
+                ));
+            }
+            g.safety_margin_multiplier = mult;
+        }
+        if let Some(rp) = rg.pricing {
+            let mut p = GeminiPricingConfig::default();
+            if let Some(v) = rp.audio_input_per_1m_usd {
+                p.audio_input_per_1m_usd = v;
+            }
+            if let Some(v) = rp.audio_output_per_1m_usd {
+                p.audio_output_per_1m_usd = v;
+            }
+            if let Some(v) = rp.text_input_per_1m_usd {
+                p.text_input_per_1m_usd = v;
+            }
+            if let Some(v) = rp.text_output_per_1m_usd {
+                p.text_output_per_1m_usd = v;
+            }
+            g.pricing = p;
+        }
+
+        if let Some(rv) = rg.vertex {
+            let mut v = VertexBackendConfig {
+                enabled: rv.enabled.unwrap_or(true),
+                ..VertexBackendConfig::default()
+            };
+            let env_proj = rv
+                .project_id_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|k| env::var(k).ok())
+                .unwrap_or_default();
+            v.project_id = if !env_proj.trim().is_empty() {
+                env_proj.trim().to_string()
+            } else {
+                rv.project_id.unwrap_or_default().trim().to_string()
+            };
+            if let Some(loc) = rv
+                .location
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                v.location = loc;
+            }
+            if let Some(ep) = rv
+                .endpoint
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                v.endpoint = ep;
+            }
+            if let Some(m) = rv
+                .model
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                v.model = m;
+            }
+            if let Some(cp) = rv
+                .credentials_path
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                let expanded = expand_tilde(&cp);
+                v.credentials_path = Some(if expanded.is_absolute() {
+                    expanded
+                } else {
+                    base_dir.join(expanded)
+                });
+            }
+            if let Some(tok_env) = rv
+                .access_token_env
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                v.access_token_env = tok_env;
+            }
+            v.token_uri_override = rv
+                .token_uri_override
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            if let Some(c) = rv.trial_credit_usd.or(rv.credit_usd) {
+                v.budget.credit_usd = c;
+            }
+            if let Some(w) = rv.warn_usd {
+                v.budget.warn_usd = w;
+            }
+            if let Some(ss) = rv.soft_stop_usd {
+                v.budget.soft_stop_usd = ss;
+            }
+            if let Some(hs) = rv.hard_stop_usd {
+                v.budget.hard_stop_usd = hs;
+            }
+            v.budget.expires_at = parse_expiry(rv.expires_at, "voice.gemini.vertex")?;
+            v.budget.validate("voice.gemini.vertex")?;
+            g.vertex = v;
+        }
+
+        let has_flat_ai_studio = rg.api_key_env.is_some()
+            || rg.endpoint.is_some()
+            || rg.model.is_some()
+            || rg.monthly_credit_usd.is_some()
+            || rg.warn_usd.is_some()
+            || rg.soft_stop_usd.is_some()
+            || rg.hard_stop_usd.is_some();
+
+        if rg.ai_studio.is_some() || has_flat_ai_studio {
+            let ra = rg.ai_studio.unwrap_or_default();
+            let mut a = AiStudioBackendConfig {
+                enabled: ra.enabled.unwrap_or(true),
+                ..AiStudioBackendConfig::default()
+            };
+            if let Some(env_name) = ra
+                .api_key_env
+                .or(rg.api_key_env)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                a.api_key_env = env_name;
+            }
+            if !a.api_key_env.is_empty() {
+                a.api_key = env::var(&a.api_key_env)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+            }
+            if let Some(ep) = ra
+                .endpoint
+                .or(rg.endpoint)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                a.endpoint = ep;
+            }
+            if let Some(m) = ra
+                .model
+                .or(rg.model)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                a.model = m;
+            }
+            if let Some(c) = ra
+                .monthly_credit_usd
+                .or(ra.credit_usd)
+                .or(rg.monthly_credit_usd)
+            {
+                a.budget.credit_usd = c;
+            }
+            if let Some(w) = ra.warn_usd.or(rg.warn_usd) {
+                a.budget.warn_usd = w;
+            }
+            if let Some(ss) = ra.soft_stop_usd.or(rg.soft_stop_usd) {
+                a.budget.soft_stop_usd = ss;
+            }
+            if let Some(hs) = ra.hard_stop_usd.or(rg.hard_stop_usd) {
+                a.budget.hard_stop_usd = hs;
+            }
+            a.budget.validate("voice.gemini.ai_studio")?;
+            g.ai_studio = a;
+        }
+
+        cfg.gemini = g;
+    }
+
+    if let Some(rc) = raw.codex_live {
+        let mut c = CodexLiveConfig {
+            enabled: rc.enabled.unwrap_or(true),
+            ..CodexLiveConfig::default()
+        };
+        if let Some(bin) = rc
+            .codex_bin
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            c.codex_bin = expand_tilde(&bin).to_string_lossy().to_string();
+        }
+        if let Some(home) = rc
+            .codex_home
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            let expanded = expand_tilde(&home);
+            c.codex_home = Some(if expanded.is_absolute() {
+                expanded
+            } else {
+                base_dir.join(expanded)
+            });
+        }
+        if let Some(t) = rc.transport {
+            c.transport = match t.trim().to_ascii_lowercase().as_str() {
+                "webrtc" => CodexTransport::WebRtc,
+                "websocket" | "ws" => CodexTransport::WebSocket,
+                other => {
+                    return Err(ConfigError::Validation(format!(
+                        "Unsupported voice.codex_live.transport: '{other}'"
+                    )));
+                }
+            };
+        }
+        if let Some(helper) = rc
+            .webrtc_helper
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            let expanded = expand_tilde(&helper);
+            c.webrtc_helper = Some(if expanded.is_absolute() {
+                expanded
+            } else {
+                base_dir.join(expanded)
+            });
+        }
+        c.webrtc_python_bin = rc
+            .webrtc_python_bin
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ver) = rc
+            .protocol_version
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            c.protocol_version = ver;
+        }
+        if let Some(v) = rc
+            .voice
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            c.voice = v;
+        }
+        c.agent_model = rc
+            .agent_model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(filler) = rc.delegation_ack_filler {
+            c.delegation_ack_filler = filler;
+        }
+        if let Some(pct) = rc.max_weekly_quota_pct {
+            if pct == 0 || pct > 100 {
+                return Err(ConfigError::Validation(
+                    "voice.codex_live.max_weekly_quota_pct must be between 1 and 100".into(),
+                ));
+            }
+            c.max_weekly_quota_pct = pct;
+        }
+        if let Some(mins) = rc.max_5h_voice_minutes {
+            if !mins.is_finite() || mins <= 0.0 {
+                return Err(ConfigError::Validation(
+                    "voice.codex_live.max_5h_voice_minutes must be > 0".into(),
+                ));
+            }
+            c.max_5h_voice_minutes = mins;
+        }
+        if let Some(poll) = rc.rate_limit_poll_seconds {
+            if poll == 0 {
+                return Err(ConfigError::Validation(
+                    "voice.codex_live.rate_limit_poll_seconds must be > 0".into(),
+                ));
+            }
+            c.rate_limit_poll_seconds = poll;
+        }
+        cfg.codex_live = c;
+    }
+
+    Ok(cfg)
+}
+
 pub fn load_config(path: impl AsRef<Path>) -> Result<GatewayConfig, ConfigError> {
     let config_path = path.as_ref();
     if !config_path.is_file() {
         return Err(ConfigError::NotFound(config_path.to_path_buf()));
     }
     let abs_path = fs::canonicalize(config_path)?;
+    let base_dir = abs_path.parent().unwrap_or_else(|| Path::new("."));
     let content = fs::read_to_string(&abs_path)?;
     let raw: RawConfig = toml::from_str(&content)?;
 
@@ -188,10 +1082,7 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<GatewayConfig, ConfigError>
     let state_db = if state_db_raw.is_absolute() {
         state_db_raw
     } else {
-        abs_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(state_db_raw)
+        base_dir.join(state_db_raw)
     };
 
     let server = ServerConfig {
@@ -200,6 +1091,8 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<GatewayConfig, ConfigError>
         state_db,
         turn_timeout_seconds: timeout,
     };
+
+    let voice = parse_voice_config(raw.voice, base_dir)?;
 
     if raw.agents.is_empty() {
         return Err(ConfigError::Validation(
@@ -260,6 +1153,38 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<GatewayConfig, ConfigError>
             .trim()
             .to_string();
 
+        let agent_voice = if let Some(rv) = entry.voice {
+            let engine_order = match rv.engine_order {
+                Some(order) => Some(parse_engine_order(
+                    order,
+                    &format!("agents.{name}.voice.engine_order"),
+                )?),
+                None => None,
+            };
+            AgentVoiceConfig {
+                display_name: rv
+                    .display_name
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                engine_order,
+                gemini_voice: rv
+                    .gemini_voice
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                codex_voice: rv
+                    .codex_voice
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                allow_cloud_personal: rv.allow_cloud_personal.unwrap_or(false),
+                system_persona: rv
+                    .system_persona
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+            }
+        } else {
+            AgentVoiceConfig::default()
+        };
+
         agents.insert(
             name.clone(),
             AgentConfig {
@@ -299,6 +1224,7 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<GatewayConfig, ConfigError>
                 api_key,
                 supports_interrupt: entry.supports_interrupt.unwrap_or(true),
                 mock_delay_ms: entry.mock_delay_ms.unwrap_or(0),
+                voice: agent_voice,
             },
         );
     }
@@ -379,6 +1305,7 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<GatewayConfig, ConfigError>
 
     Ok(GatewayConfig {
         server,
+        voice,
         agents,
         tokens,
     })
