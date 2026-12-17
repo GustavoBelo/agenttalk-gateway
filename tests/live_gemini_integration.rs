@@ -318,18 +318,20 @@ async fn gemini_live_ai_studio_tool_call_goaway_resumption_and_audio_roundtrip()
     });
 
     let tmp = TempDir::new().unwrap();
-    let mut voice = VoiceConfig::default();
-    voice.gemini = GeminiVoiceConfig {
-        enabled: true,
-        backend_order: vec![GeminiBackendKind::AiStudio],
-        ai_studio: AiStudioBackendConfig {
+    let voice = VoiceConfig {
+        gemini: GeminiVoiceConfig {
             enabled: true,
-            api_key: "test-ai-studio-secret".into(),
-            endpoint: format!("ws://{mock_addr}"),
-            model: "models/gemini-test".into(),
-            ..AiStudioBackendConfig::default()
+            backend_order: vec![GeminiBackendKind::AiStudio],
+            ai_studio: AiStudioBackendConfig {
+                enabled: true,
+                api_key: "test-ai-studio-secret".into(),
+                endpoint: format!("ws://{mock_addr}"),
+                model: "models/gemini-test".into(),
+                ..AiStudioBackendConfig::default()
+            },
+            ..GeminiVoiceConfig::default()
         },
-        ..GeminiVoiceConfig::default()
+        ..VoiceConfig::default()
     };
 
     let state = build_test_gateway(&tmp, voice, 0);
@@ -527,40 +529,42 @@ async fn gemini_live_vertex_hard_stop_fails_over_to_ai_studio_then_local_cascade
     )
     .unwrap();
 
-    let mut voice = VoiceConfig::default();
-    voice.gemini = GeminiVoiceConfig {
-        enabled: true,
-        backend_order: vec![GeminiBackendKind::Vertex, GeminiBackendKind::AiStudio],
-        safety_margin_multiplier: 1.0,
-        pricing: GeminiPricingConfig {
-            audio_input_per_1m_usd: 1_000_000.0, // $1 per token for deterministic cap test
-            audio_output_per_1m_usd: 0.0,
-            text_input_per_1m_usd: 0.0,
-            text_output_per_1m_usd: 0.0,
-        },
-        vertex: VertexBackendConfig {
+    let voice = VoiceConfig {
+        gemini: GeminiVoiceConfig {
             enabled: true,
-            project_id: "demo-trial-proj".into(),
-            endpoint: format!("ws://{vertex_addr}"),
-            credentials_path: Some(adc_path),
-            token_uri_override: Some(format!("http://{tok_addr}/token")),
-            budget: SpendBudgetConfig {
-                period: SpendPeriod::Total,
-                credit_usd: 15.0,
-                warn_usd: 5.0,
-                soft_stop_usd: 8.0,
-                hard_stop_usd: 10.0,
-                expires_at: Some(chrono::Utc::now() + chrono::Duration::days(30)),
+            backend_order: vec![GeminiBackendKind::Vertex, GeminiBackendKind::AiStudio],
+            safety_margin_multiplier: 1.0,
+            pricing: GeminiPricingConfig {
+                audio_input_per_1m_usd: 1_000_000.0, // $1 per token for deterministic cap test
+                audio_output_per_1m_usd: 0.0,
+                text_input_per_1m_usd: 0.0,
+                text_output_per_1m_usd: 0.0,
             },
-            ..VertexBackendConfig::default()
+            vertex: VertexBackendConfig {
+                enabled: true,
+                project_id: "demo-trial-proj".into(),
+                endpoint: format!("ws://{vertex_addr}"),
+                credentials_path: Some(adc_path),
+                token_uri_override: Some(format!("http://{tok_addr}/token")),
+                budget: SpendBudgetConfig {
+                    period: SpendPeriod::Total,
+                    credit_usd: 15.0,
+                    warn_usd: 5.0,
+                    soft_stop_usd: 8.0,
+                    hard_stop_usd: 10.0,
+                    expires_at: Some(chrono::Utc::now() + chrono::Duration::days(30)),
+                },
+                ..VertexBackendConfig::default()
+            },
+            ai_studio: AiStudioBackendConfig {
+                enabled: true,
+                api_key: "mock-studio-key".into(),
+                endpoint: format!("ws://{studio_addr}"),
+                ..AiStudioBackendConfig::default()
+            },
+            ..GeminiVoiceConfig::default()
         },
-        ai_studio: AiStudioBackendConfig {
-            enabled: true,
-            api_key: "mock-studio-key".into(),
-            endpoint: format!("ws://{studio_addr}"),
-            ..AiStudioBackendConfig::default()
-        },
-        ..GeminiVoiceConfig::default()
+        ..VoiceConfig::default()
     };
 
     let state = build_test_gateway(&tmp, voice, 0);
@@ -700,17 +704,19 @@ async fn gemini_live_tool_call_cancellation_kills_slow_adapter_without_stale_res
     });
 
     let tmp = TempDir::new().unwrap();
-    let mut voice = VoiceConfig::default();
-    voice.gemini = GeminiVoiceConfig {
-        enabled: true,
-        backend_order: vec![GeminiBackendKind::AiStudio],
-        ai_studio: AiStudioBackendConfig {
+    let voice = VoiceConfig {
+        gemini: GeminiVoiceConfig {
             enabled: true,
-            api_key: "mock-key".into(),
-            endpoint: format!("ws://{mock_addr}"),
-            ..AiStudioBackendConfig::default()
+            backend_order: vec![GeminiBackendKind::AiStudio],
+            ai_studio: AiStudioBackendConfig {
+                enabled: true,
+                api_key: "mock-key".into(),
+                endpoint: format!("ws://{mock_addr}"),
+                ..AiStudioBackendConfig::default()
+            },
+            ..GeminiVoiceConfig::default()
         },
-        ..GeminiVoiceConfig::default()
+        ..VoiceConfig::default()
     };
     let state = build_test_gateway(&tmp, voice, 1200);
     let sess = state

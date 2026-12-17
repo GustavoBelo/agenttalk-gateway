@@ -82,8 +82,10 @@ fn build_gateway_for_codex(
         allowed_context_sources: vec![],
     };
 
-    let mut voice = VoiceConfig::default();
-    voice.codex_live = codex_cfg;
+    let voice = VoiceConfig {
+        codex_live: codex_cfg,
+        ..VoiceConfig::default()
+    };
 
     let cfg = GatewayConfig {
         server: ServerConfig {

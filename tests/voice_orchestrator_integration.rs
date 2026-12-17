@@ -257,40 +257,42 @@ for line in sys.stdin:
     )
     .unwrap();
 
-    let mut voice = VoiceConfig::default();
-    voice.gemini = GeminiVoiceConfig {
-        enabled: true,
-        backend_order: vec![GeminiBackendKind::Vertex, GeminiBackendKind::AiStudio],
-        safety_margin_multiplier: 1.0,
-        pricing: GeminiPricingConfig {
-            audio_input_per_1m_usd: 1_000_000.0,
-            audio_output_per_1m_usd: 0.0,
-            text_input_per_1m_usd: 0.0,
-            text_output_per_1m_usd: 0.0,
-        },
-        vertex: VertexBackendConfig {
+    let mut voice = VoiceConfig {
+        gemini: GeminiVoiceConfig {
             enabled: true,
-            project_id: "demo-trial".into(),
-            endpoint: format!("ws://{v_addr}"),
-            credentials_path: Some(adc_path),
-            token_uri_override: Some(format!("http://{tok_addr}/token")),
-            budget: SpendBudgetConfig {
-                period: SpendPeriod::Total,
-                credit_usd: 250.0,
-                warn_usd: 200.0,
-                soft_stop_usd: 230.0,
-                hard_stop_usd: 250.0,
-                expires_at: Some(Utc.with_ymd_and_hms(2027, 3, 15, 0, 0, 0).unwrap()),
+            backend_order: vec![GeminiBackendKind::Vertex, GeminiBackendKind::AiStudio],
+            safety_margin_multiplier: 1.0,
+            pricing: GeminiPricingConfig {
+                audio_input_per_1m_usd: 1_000_000.0,
+                audio_output_per_1m_usd: 0.0,
+                text_input_per_1m_usd: 0.0,
+                text_output_per_1m_usd: 0.0,
             },
-            ..VertexBackendConfig::default()
+            vertex: VertexBackendConfig {
+                enabled: true,
+                project_id: "demo-trial".into(),
+                endpoint: format!("ws://{v_addr}"),
+                credentials_path: Some(adc_path),
+                token_uri_override: Some(format!("http://{tok_addr}/token")),
+                budget: SpendBudgetConfig {
+                    period: SpendPeriod::Total,
+                    credit_usd: 250.0,
+                    warn_usd: 200.0,
+                    soft_stop_usd: 230.0,
+                    hard_stop_usd: 250.0,
+                    expires_at: Some(Utc.with_ymd_and_hms(2027, 3, 15, 0, 0, 0).unwrap()),
+                },
+                ..VertexBackendConfig::default()
+            },
+            ai_studio: AiStudioBackendConfig {
+                enabled: true,
+                api_key: "mock-ai-key".into(),
+                endpoint: format!("ws://{s_addr}"),
+                ..AiStudioBackendConfig::default()
+            },
+            ..GeminiVoiceConfig::default()
         },
-        ai_studio: AiStudioBackendConfig {
-            enabled: true,
-            api_key: "mock-ai-key".into(),
-            endpoint: format!("ws://{s_addr}"),
-            ..AiStudioBackendConfig::default()
-        },
-        ..GeminiVoiceConfig::default()
+        ..VoiceConfig::default()
     };
     voice.codex_live = CodexLiveConfig {
         enabled: true,
@@ -439,32 +441,34 @@ for line in sys.stdin:
     let dummy_adc = tmp.path().join("adc.json");
     fs::write(&dummy_adc, "{}").unwrap();
 
-    let mut voice = VoiceConfig::default();
-    voice.gemini = GeminiVoiceConfig {
-        enabled: true,
-        backend_order: vec![GeminiBackendKind::Vertex, GeminiBackendKind::AiStudio],
-        vertex: VertexBackendConfig {
+    let mut voice = VoiceConfig {
+        gemini: GeminiVoiceConfig {
             enabled: true,
-            project_id: "expired-proj".into(),
-            credentials_path: Some(dummy_adc),
-            // Expired cutoff date -> must fail closed and never touch Vertex!
-            budget: SpendBudgetConfig {
-                period: SpendPeriod::Total,
-                credit_usd: 250.0,
-                warn_usd: 200.0,
-                soft_stop_usd: 230.0,
-                hard_stop_usd: 250.0,
-                expires_at: Some(Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap()),
+            backend_order: vec![GeminiBackendKind::Vertex, GeminiBackendKind::AiStudio],
+            vertex: VertexBackendConfig {
+                enabled: true,
+                project_id: "expired-proj".into(),
+                credentials_path: Some(dummy_adc),
+                // Expired cutoff date -> must fail closed and never touch Vertex!
+                budget: SpendBudgetConfig {
+                    period: SpendPeriod::Total,
+                    credit_usd: 250.0,
+                    warn_usd: 200.0,
+                    soft_stop_usd: 230.0,
+                    hard_stop_usd: 250.0,
+                    expires_at: Some(Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap()),
+                },
+                ..VertexBackendConfig::default()
             },
-            ..VertexBackendConfig::default()
+            ai_studio: AiStudioBackendConfig {
+                enabled: true,
+                api_key: "studio-ok".into(),
+                endpoint: format!("ws://{s_addr}"),
+                ..AiStudioBackendConfig::default()
+            },
+            ..GeminiVoiceConfig::default()
         },
-        ai_studio: AiStudioBackendConfig {
-            enabled: true,
-            api_key: "studio-ok".into(),
-            endpoint: format!("ws://{s_addr}"),
-            ..AiStudioBackendConfig::default()
-        },
-        ..GeminiVoiceConfig::default()
+        ..VoiceConfig::default()
     };
     voice.codex_live = CodexLiveConfig {
         enabled: true,
