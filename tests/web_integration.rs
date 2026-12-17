@@ -310,6 +310,19 @@ async fn pwa_routes_serve_expected_content_types_and_csp() {
         .await
         .unwrap();
     assert!(html.contains("apple-mobile-web-app-capable"));
+
+    // The document picker ships inside the binary and only offers what the gateway can extract.
+    assert!(html.contains("id=\"doc-add\""));
+    assert!(html.contains("accept=\".txt,.md,.markdown,.pdf\""));
+    let app_js = client
+        .get(format!("{base}/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(app_js.contains("/documents"));
 }
 
 #[tokio::test]

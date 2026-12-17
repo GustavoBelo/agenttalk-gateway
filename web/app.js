@@ -23,7 +23,7 @@
   for (const id of ['login', 'login-form', 'login-title', 'username', 'password', 'login-submit',
     'login-error', 'voice', 'speaker', 'engine-badge', 'logout', 'orb', 'status', 'notice', 'mic',
     'mic-label', 'icon-mic', 'icon-mic-off', 'sound', 'sound-label', 'icon-sound', 'icon-sound-off',
-    'connect', 'engine']) {
+    'connect', 'engine', 'doc-add', 'doc-label', 'doc-input', 'doc-status']) {
     els[id] = $(id);
   }
 
@@ -42,6 +42,11 @@
   let sources = new Set();
   let connected = false;
   let busy = false;
+  // Documents are attached to the session of the call in progress, so they follow its lifetime.
+  let sessionId = null;
+  let docLimits = null;
+  let documents = [];
+  let docBusy = false;
 
   function setState(state) {
     els.orb.dataset.state = state;
@@ -68,6 +73,7 @@
 
   function enterVoice(user) {
     me = user;
+    docLimits = user.documents || null;
     document.title = user.app_title || document.title;
     els.speaker.textContent = 'Falando como ' + user.display_name;
     show('voice');
@@ -236,6 +242,7 @@
         playRate = msg.output_sample_rate || 24000;
         setEngineBadge(msg.engine);
         setState(ctx && ctx.state !== 'running' ? 'sound-blocked' : 'listening');
+        renderDocs();
         break;
       case 'state':
         if (SERVER_STATE[msg.state]) setState(SERVER_STATE[msg.state]);
@@ -288,6 +295,7 @@
       });
       if (created.status === 401) { cleanup(); show('login'); return; }
       if (!created.ok) throw new Error('session');
+      sessionId = created.body.session_id;
 
       const params = new URLSearchParams({
         engine: els.engine.value, output_rate: '24000', language: 'pt-BR',
@@ -343,6 +351,10 @@
     els.connect.textContent = 'Conectar';
     els.connect.classList.remove('live');
     els['engine-badge'].hidden = true;
+    sessionId = null;
+    documents = [];
+    setDocStatus('');
+    renderDocs();
   }
 
   function hangUp() {
@@ -370,11 +382,109 @@
     }
   });
 
+  // ---- documents ----------------------------------------------------------------------------
+  const DOC_ERRORS = {
+    document_too_large: 'Arquivo grande demais.',
+    unsupported_document_type: 'Tipo não suportado. Envie TXT, MD ou PDF com texto (DOCX: exporte como PDF).',
+    document_not_text: 'O arquivo de texto precisa estar em UTF-8.',
+    document_empty: 'O arquivo está vazio.',
+    document_no_text: 'Esse PDF não tem texto selecionável (imagem digitalizada).',
+    document_extract_timeout: 'A leitura do PDF demorou demais.',
+    document_unreadable: 'Não consegui ler esse arquivo.',
+    document_limit_reached: 'Limite de documentos nesta chamada.',
+    document_busy: 'O servidor está ocupado; tente novamente.',
+    pdf_tool_unavailable: 'Leitura de PDF não está disponível no servidor.',
+    no_active_voice_session: 'Conecte a chamada antes de anexar documentos.',
+  };
+
+  function setDocStatus(text, isError) {
+    els['doc-status'].textContent = text || '';
+    els['doc-status'].title = text || '';
+    els['doc-status'].hidden = !text;
+    els['doc-status'].classList.toggle('error', Boolean(isError));
+  }
+
+  function renderDocs() {
+    const ready = Boolean(sessionId && connected);
+    els['doc-add'].disabled = !ready || docBusy;
+    els['doc-add'].setAttribute('aria-label', ready
+      ? (docBusy ? 'Enviando documento' : documents.length ? 'Adicionar outro documento' : 'Anexar documento')
+      : 'Anexar documento: disponível durante a chamada');
+    els['doc-label'].textContent = docBusy
+      ? 'Enviando…'
+      : documents.length ? 'Adicionar documento' : 'Anexar documento';
+  }
+
+  function docError(r) {
+    const code = r.body && r.body.error && r.body.error.code;
+    if (code === 'document_too_large' && docLimits) {
+      return 'Arquivo grande demais (máximo ' + Math.round(docLimits.max_upload_bytes / 1048576) + ' MB).';
+    }
+    return DOC_ERRORS[code]
+      || (r.body && r.body.error && r.body.error.message)
+      || 'Falha ao enviar o documento.';
+  }
+
+  function docSummary(body) {
+    const list = documents.join(', ');
+    const count = ' (' + documents.length + '/' + body.max_files + ')';
+    return documents.length >= body.max_files
+      ? 'Anexados' + count + ': ' + list + '. Limite atingido.'
+      : (documents.length > 1 ? 'Anexados' : 'Anexado') + count + ': ' + list;
+  }
+
+  async function sendDocument(file, targetSession) {
+    setDocStatus('Enviando ' + file.name + '…');
+    docBusy = true;
+    renderDocs();
+    try {
+      const r = await api('/v1/sessions/' + encodeURIComponent(targetSession) + '/documents', {
+        method: 'POST',
+        headers: {
+          'Content-Type': file.type || 'application/octet-stream',
+          'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(file.name),
+        },
+        body: file,
+      });
+      // The call may have ended while the file was uploading; cleanup() already reset the UI.
+      if (targetSession !== sessionId) return;
+      if (!r.ok) { setDocStatus(docError(r), true); return; }
+      documents.push(r.body.name);
+      setDocStatus(docSummary(r.body));
+    } catch (_) {
+      if (targetSession === sessionId) setDocStatus('Sem conexão com o servidor.', true);
+    } finally {
+      docBusy = false;
+      renderDocs();
+    }
+  }
+
+  els['doc-add'].addEventListener('click', () => {
+    if (!docBusy && sessionId && connected) els['doc-input'].click();
+  });
+
+  els['doc-input'].addEventListener('change', () => {
+    const file = els['doc-input'].files && els['doc-input'].files[0];
+    // Clearing the input allows picking the same file again later.
+    els['doc-input'].value = '';
+    if (!file || docBusy || !sessionId || !connected) return;
+    if (docLimits && file.size > docLimits.max_upload_bytes) {
+      setDocStatus('Arquivo grande demais (máximo ' + Math.round(docLimits.max_upload_bytes / 1048576) + ' MB).', true);
+      return;
+    }
+    if (docLimits && documents.length >= docLimits.max_files_per_session) {
+      setDocStatus(DOC_ERRORS.document_limit_reached, true);
+      return;
+    }
+    sendDocument(file, sessionId);
+  });
+
   window.addEventListener('pagehide', hangUp);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && connected && !wakeLock) requestWakeLock();
   });
 
   renderToggles();
+  renderDocs();
   boot();
 })();

@@ -69,6 +69,15 @@
         <option value="gpt-live-subscription">ChatGPT Live</option>
       </select>
     </label>
+
+    <div class="docs">
+      <button id="doc-add" type="button" class="ghost doc-add" disabled aria-describedby="doc-status">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16.5 6v11.5a4.5 4.5 0 0 1-9 0V5a3 3 0 0 1 6 0v10.5a1.5 1.5 0 0 1-3 0V6H10v9.5a3 3 0 0 0 6 0V5a4.5 4.5 0 0 0-9 0v12.5a6 6 0 0 0 12 0V6h-2z"/></svg>
+        <span id="doc-label">Anexar documento</span>
+      </button>
+      <input id="doc-input" type="file" accept=".txt,.md,.markdown,.pdf" hidden>
+      <p id="doc-status" class="notice doc-status" role="status" aria-live="polite" hidden></p>
+    </div>
   </section>
 </main>
 <script src="/app.js"></script>

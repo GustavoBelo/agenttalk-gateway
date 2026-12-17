@@ -110,6 +110,23 @@ unchanged for CLI and desktop clients; the cookie is an additional way in.
 Endpoints: `POST /v1/web/login` (rate limited per username), `GET /v1/web/me`,
 `POST /v1/web/logout`.
 
+While a call is connected, the document button attaches a TXT, MD or text PDF to
+it. The gateway extracts a bounded amount of text, keeps it in memory for the
+call only, and hands it to the backend agent as clearly labelled untrusted data
+with the next request about it; the speech model never sees the document. PDFs
+need poppler's `pdftotext`.
+
+```toml
+[voice.documents]
+max_upload_bytes = 8388608      # per file (hard ceiling 32 MiB)
+max_files_per_session = 4       # per call (hard ceiling 8)
+max_extract_chars = 12000       # kept per document
+max_total_chars = 30000         # carried by one delegated turn
+max_pdf_pages = 40              # pages read from a PDF
+extract_timeout_seconds = 10    # wall-clock cap on one extraction
+pdftotext_bin = "pdftotext"     # use an absolute path under launchd, which has no PATH
+```
+
 ## Wire Contract
 
 See [docs/gateway-contract.md](docs/gateway-contract.md) for the full HTTP/SSE
