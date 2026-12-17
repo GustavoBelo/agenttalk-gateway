@@ -209,6 +209,27 @@ pub struct GeminiPricingConfig {
     pub text_output_per_1m_usd: f64,
 }
 
+impl GeminiPricingConfig {
+    /// Rejects NaN/inf/zero/negative rates: a zero or non-finite rate would silently disable the
+    /// spend cap by pricing real usage at $0.
+    pub fn validate(&self, label: &str) -> Result<(), ConfigError> {
+        let vals = [
+            ("audio_input_per_1m_usd", self.audio_input_per_1m_usd),
+            ("audio_output_per_1m_usd", self.audio_output_per_1m_usd),
+            ("text_input_per_1m_usd", self.text_input_per_1m_usd),
+            ("text_output_per_1m_usd", self.text_output_per_1m_usd),
+        ];
+        for (name, v) in vals {
+            if !v.is_finite() || v <= 0.0 {
+                return Err(ConfigError::Validation(format!(
+                    "{label}.{name} must be a finite number > 0"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Default for GeminiPricingConfig {
     fn default() -> Self {
         Self {
@@ -306,7 +327,7 @@ impl VertexBackendConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AiStudioBackendConfig {
     pub enabled: bool,
     pub api_key_env: String,
@@ -315,6 +336,28 @@ pub struct AiStudioBackendConfig {
     pub endpoint: String,
     pub model: String,
     pub budget: SpendBudgetConfig,
+}
+
+// Manual Debug so `{:?}` of the config (logs, panics, test failures) can never print the API key.
+impl std::fmt::Debug for AiStudioBackendConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiStudioBackendConfig")
+            .field("enabled", &self.enabled)
+            .field("api_key_env", &self.api_key_env)
+            .field("api_key_file", &self.api_key_file)
+            .field(
+                "api_key",
+                &if self.api_key.is_empty() {
+                    "<unset>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("budget", &self.budget)
+            .finish()
+    }
 }
 
 impl Default for AiStudioBackendConfig {
@@ -716,8 +759,10 @@ fn parse_expiry(raw: Option<String>, label: &str) -> Result<Option<DateTime<Utc>
     if let Ok(dt) = DateTime::parse_from_rfc3339(&s) {
         return Ok(Some(dt.with_timezone(&Utc)));
     }
+    // Fail-closed: a date-only cutoff means the START of that UTC day, so the stated day itself is
+    // already past the cutoff and billing can never spill into the last hours before credit expiry.
     if let Ok(date) = NaiveDate::parse_from_str(&s, "%Y-%m-%d")
-        && let Some(ndt) = date.and_hms_opt(23, 59, 59)
+        && let Some(ndt) = date.and_hms_opt(0, 0, 0)
     {
         return Ok(Some(DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc)));
     }
@@ -756,7 +801,7 @@ fn parse_voice_config(
 
     if let Some(rg) = raw.gemini {
         let mut g = GeminiVoiceConfig {
-            enabled: rg.enabled.unwrap_or(true),
+            enabled: rg.enabled.unwrap_or(false),
             ..GeminiVoiceConfig::default()
         };
         if let Some(order) = rg.backend_order {
@@ -813,12 +858,13 @@ fn parse_voice_config(
             if let Some(v) = rp.text_output_per_1m_usd {
                 p.text_output_per_1m_usd = v;
             }
+            p.validate("voice.gemini.pricing")?;
             g.pricing = p;
         }
 
         if let Some(rv) = rg.vertex {
             let mut v = VertexBackendConfig {
-                enabled: rv.enabled.unwrap_or(true),
+                enabled: rv.enabled.unwrap_or(false),
                 ..VertexBackendConfig::default()
             };
             let env_proj = rv
@@ -906,9 +952,14 @@ fn parse_voice_config(
             || rg.hard_stop_usd.is_some();
 
         if rg.ai_studio.is_some() || has_flat_ai_studio {
+            // An explicit (even empty) `[voice.gemini.ai_studio]` table never enables the backend by
+            // itself; only the legacy flat shorthand inherits the parent `enabled` flag.
+            let explicit_table = rg.ai_studio.is_some();
             let ra = rg.ai_studio.unwrap_or_default();
             let mut a = AiStudioBackendConfig {
-                enabled: ra.enabled.unwrap_or(true),
+                enabled: ra
+                    .enabled
+                    .unwrap_or(if explicit_table { false } else { g.enabled }),
                 ..AiStudioBackendConfig::default()
             };
             if let Some(env_name) = ra
@@ -984,7 +1035,7 @@ fn parse_voice_config(
 
     if let Some(rc) = raw.codex_live {
         let mut c = CodexLiveConfig {
-            enabled: rc.enabled.unwrap_or(true),
+            enabled: rc.enabled.unwrap_or(false),
             ..CodexLiveConfig::default()
         };
         if let Some(bin) = rc
@@ -1077,6 +1128,14 @@ fn parse_voice_config(
                 ));
             }
             c.rate_limit_poll_seconds = poll;
+        }
+        // A shared/default CODEX_HOME would reuse another tool's ChatGPT login (and quota), so an
+        // isolated home must be named explicitly before the engine can be enabled.
+        if c.enabled && c.codex_home.is_none() {
+            return Err(ConfigError::Validation(
+                "voice.codex_live.codex_home is required when voice.codex_live.enabled = true"
+                    .into(),
+            ));
         }
         cfg.codex_live = c;
     }
@@ -1336,4 +1395,124 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<GatewayConfig, ConfigError>
         agents,
         tokens,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    fn write_cfg(extra: &str) -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("gw.toml");
+        let body = format!(
+            r#"
+[server]
+state_db = "./gw.sqlite3"
+
+{extra}
+
+[agents.assistant]
+adapter = "mock"
+
+[[tokens]]
+client_id = "c1"
+subject = "owner"
+token = "tok1"
+channel = "voice"
+agent = "assistant"
+scopes = ["session:chat"]
+"#
+        );
+        fs::write(&path, body).unwrap();
+        (tmp, path)
+    }
+
+    #[test]
+    fn date_only_expiry_is_start_of_utc_day_while_rfc3339_is_exact() {
+        let date_only = parse_expiry(Some("2027-03-15".into()), "t")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            date_only,
+            Utc.with_ymd_and_hms(2027, 3, 15, 0, 0, 0).unwrap(),
+            "date-only cutoff must fail closed at 00:00:00Z of that day"
+        );
+
+        let rfc = parse_expiry(Some("2027-03-15T12:30:00+02:00".into()), "t")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rfc, Utc.with_ymd_and_hms(2027, 3, 15, 10, 30, 0).unwrap());
+
+        assert!(parse_expiry(None, "t").unwrap().is_none());
+        assert!(parse_expiry(Some("  ".into()), "t").unwrap().is_none());
+        assert!(parse_expiry(Some("15/03/2027".into()), "t").is_err());
+    }
+
+    #[test]
+    fn ai_studio_debug_output_redacts_api_key() {
+        let cfg = AiStudioBackendConfig {
+            api_key: "super-secret-key-123".into(),
+            ..AiStudioBackendConfig::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret-key-123"), "{dbg}");
+        assert!(dbg.contains("<redacted>"));
+
+        // Nested in the whole voice config as well.
+        let mut voice = VoiceConfig::default();
+        voice.gemini.ai_studio = cfg;
+        assert!(!format!("{voice:?}").contains("super-secret-key-123"));
+    }
+
+    #[test]
+    fn empty_voice_tables_default_to_disabled() {
+        let (_tmp, path) = write_cfg(
+            r#"
+[voice.gemini]
+[voice.gemini.vertex]
+[voice.gemini.ai_studio]
+[voice.codex_live]
+"#,
+        );
+        let cfg = load_config(&path).unwrap();
+        assert!(!cfg.voice.gemini.enabled);
+        assert!(!cfg.voice.gemini.vertex.enabled);
+        assert!(!cfg.voice.gemini.ai_studio.enabled);
+        assert!(!cfg.voice.codex_live.enabled);
+    }
+
+    #[test]
+    fn codex_live_enabled_requires_explicit_codex_home() {
+        let (_tmp, path) = write_cfg("[voice.codex_live]\nenabled = true\n");
+        let err = load_config(&path).unwrap_err().to_string();
+        assert!(err.contains("codex_home"), "{err}");
+
+        let (_tmp2, path2) =
+            write_cfg("[voice.codex_live]\nenabled = true\ncodex_home = \"./codex-home\"\n");
+        let cfg = load_config(&path2).unwrap();
+        assert!(cfg.voice.codex_live.enabled);
+        assert!(cfg.voice.codex_live.codex_home.unwrap().is_absolute());
+
+        // Disabled engines do not need a home.
+        let (_tmp3, path3) = write_cfg("[voice.codex_live]\nenabled = false\n");
+        assert!(load_config(&path3).is_ok());
+    }
+
+    #[test]
+    fn pricing_values_must_be_finite_and_positive() {
+        for bad in ["0.0", "-1.0", "nan", "inf"] {
+            let (_tmp, path) = write_cfg(&format!(
+                "[voice.gemini]\nenabled = true\n[voice.gemini.pricing]\naudio_output_per_1m_usd = {bad}\n"
+            ));
+            let err = load_config(&path).unwrap_err().to_string();
+            assert!(err.contains("audio_output_per_1m_usd"), "{bad}: {err}");
+        }
+        let (_tmp, ok) = write_cfg(
+            "[voice.gemini]\nenabled = true\n[voice.gemini.pricing]\naudio_output_per_1m_usd = 12.5\n",
+        );
+        let cfg = load_config(&ok).unwrap();
+        assert_eq!(cfg.voice.gemini.pricing.audio_output_per_1m_usd, 12.5);
+    }
 }
