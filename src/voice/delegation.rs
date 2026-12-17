@@ -1,0 +1,582 @@
+//! Voice-to-agent delegation bridge, speech-friendly text sanitization,
+//! junk-delegation filtering, and transcript continuity buffer.
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+use axum::http::StatusCode;
+use regex::Regex;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use unicode_normalization::UnicodeNormalization;
+
+use crate::adapters::{TurnEvent, TurnRequest};
+use crate::auth::{require_session_ownership, validate_shared_context_channels};
+use crate::config::TokenPrincipal;
+use crate::policy::{Sensitivity, authorize_turn_intent, build_adapter_prompt};
+use crate::server::GatewayState;
+use crate::store::{TurnInsert, random_id};
+
+pub const VOICE_LIVE_TURN_NOTE_PT: &str = "\
+[Nota de voz ao vivo: Mensagem delegada de conversa por voz em tempo real. Pode conter pequenos \
+erros de transcrição; use a intenção mais recente. Responda de forma curta e natural em português \
+(2-4 frases, salvo se pedido detalhe), sem markdown, listas longas, blocos de código ou URLs \
+soletradas. Só afirme que uma ação foi feita depois de concluí-la.]";
+
+pub const VOICE_LIVE_TURN_NOTE_EN: &str = "\
+[Live voice note: Delegated from a real-time voice call. The transcript may contain minor speech \
+recognition errors; follow the latest intent. Reply briefly and naturally for speech playback \
+(2-4 sentences unless detail was requested), without markdown, long lists, code blocks, or raw \
+URLs. Only claim an action is complete after executing it.]";
+
+pub fn is_portuguese(language: &str) -> bool {
+    language.trim().to_ascii_lowercase().starts_with("pt")
+}
+
+pub fn voice_live_turn_note(language: &str) -> &'static str {
+    if is_portuguese(language) {
+        VOICE_LIVE_TURN_NOTE_PT
+    } else {
+        VOICE_LIVE_TURN_NOTE_EN
+    }
+}
+
+/// Builds the concise system prompt for the thin real-time voice front-end model.
+/// Keeps it compact (~1.2-2.2k chars) so the voice model delegates real work to the backend agent.
+pub fn build_voice_system_prompt(
+    display_name: &str,
+    language: &str,
+    persona: Option<&str>,
+) -> String {
+    let name = if display_name.trim().is_empty() {
+        "Assistant"
+    } else {
+        display_name.trim()
+    };
+
+    let mut sections = Vec::new();
+    sections.push(format!(
+        "You are {name}, speaking live with the user in a full-duplex voice call. \
+         You are the real-time voice front-end; the backend agent {name} handles real work, \
+         memory, files, tools, and reasoning."
+    ));
+
+    if let Some(p) = persona.map(str::trim).filter(|s| !s.is_empty()) {
+        let clipped: String = p.chars().take(800).collect();
+        sections.push(format!("TONE & PERSONA:\n{clipped}"));
+    }
+
+    let lang_directive = if is_portuguese(language) {
+        "LANGUAGE: Speak in the user's language (default Brazilian Portuguese / pt-BR). \
+         Never mix languages. Sound concise and natural for spoken audio."
+    } else {
+        "LANGUAGE: Speak in the user's language without mixing languages. \
+         Sound concise and natural for spoken audio."
+    };
+    sections.push(lang_directive.to_string());
+
+    let ack_example = if is_portuguese(language) {
+        "Deixa eu checar isso agora..."
+    } else {
+        "Sure, let me check that..."
+    };
+
+    sections.push(format!(
+        "VOICE DELEGATION POLICY (live call):\n\
+         - Delegate to {name} ONLY when the user asks for real work, actions, checks, lookups in \
+         memory/files/calendar/tasks/repositories, or facts requiring backend reasoning or tools.\n\
+         - Do NOT delegate greetings, small talk, short acknowledgements, filler, or repeats of \
+         something already answered (e.g. 'ok', 'beleza', 'valeu', 'alô', 'tá me ouvindo?'). \
+         Answer those briefly yourself.\n\
+         - If a request is ambiguous, ask ONE short clarifying question before delegating.\n\
+         - While a delegated request is running: say ONE brief phrase ('{ack_example}') and wait \
+         silently without inventing results or re-delegating.\n\
+         - When the backend result arrives, read or summarize the key facts naturally in 1-3 short \
+         spoken sentences without markdown, bullet lists, or raw URLs."
+    ));
+
+    sections.join("\n\n")
+}
+
+/// Strips markdown, code blocks, and raw URLs so delegated replies read naturally aloud.
+pub fn plain_for_voice(text: &str, max_chars: usize, language: &str) -> String {
+    static RE_FENCED: OnceLock<Regex> = OnceLock::new();
+    static RE_INLINE_CODE: OnceLock<Regex> = OnceLock::new();
+    static RE_BOLD_STAR: OnceLock<Regex> = OnceLock::new();
+    static RE_BOLD_UNDER: OnceLock<Regex> = OnceLock::new();
+    static RE_HEADING: OnceLock<Regex> = OnceLock::new();
+    static RE_MD_LINK: OnceLock<Regex> = OnceLock::new();
+    static RE_RAW_URL: OnceLock<Regex> = OnceLock::new();
+    static RE_MULTI_NL: OnceLock<Regex> = OnceLock::new();
+
+    let re_fenced =
+        RE_FENCED.get_or_init(|| Regex::new(r"(?s)```[^\n]*\n?.*?```").expect("valid regex"));
+    let re_inline = RE_INLINE_CODE.get_or_init(|| Regex::new(r"`([^`]*)`").expect("valid regex"));
+    let re_bold_star =
+        RE_BOLD_STAR.get_or_init(|| Regex::new(r"\*\*([^*]+)\*\*").expect("valid regex"));
+    let re_bold_under =
+        RE_BOLD_UNDER.get_or_init(|| Regex::new(r"__([^_]+)__").expect("valid regex"));
+    let re_heading = RE_HEADING.get_or_init(|| Regex::new(r"(?m)^#{1,6}\s+").expect("valid regex"));
+    let re_md_link =
+        RE_MD_LINK.get_or_init(|| Regex::new(r"\[([^\]]+)\]\([^)]+\)").expect("valid regex"));
+    let re_raw_url =
+        RE_RAW_URL.get_or_init(|| Regex::new(r"https?://[^\s)\]>]+").expect("valid regex"));
+    let re_multi_nl = RE_MULTI_NL.get_or_init(|| Regex::new(r"\n{3,}").expect("valid regex"));
+
+    let code_placeholder = if is_portuguese(language) {
+        " (bloco de código omitido) "
+    } else {
+        " (code block omitted) "
+    };
+
+    let s = re_fenced.replace_all(text, code_placeholder);
+    let s = re_inline.replace_all(&s, "$1");
+    let s = re_bold_star.replace_all(&s, "$1");
+    let s = re_bold_under.replace_all(&s, "$1");
+    let s = re_heading.replace_all(&s, "");
+    let s = re_md_link.replace_all(&s, "$1");
+    let s = re_raw_url.replace_all(&s, "");
+    let s = re_multi_nl.replace_all(&s, "\n\n");
+    let cleaned = s.trim();
+
+    if max_chars == 0 || cleaned.chars().count() <= max_chars {
+        cleaned.to_string()
+    } else {
+        cleaned.chars().take(max_chars).collect()
+    }
+}
+
+fn normalize_tokens(text: &str) -> Vec<String> {
+    let folded: String = text
+        .to_lowercase()
+        .nfkd()
+        .filter(|ch| !unicode_normalization::char::is_combining_mark(*ch))
+        .map(|ch| {
+            if ch.is_alphanumeric() || ch.is_whitespace() {
+                ch
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    folded.split_whitespace().map(str::to_string).collect()
+}
+
+/// Filters out greetings, acknowledgements, and filler utterances so they never trigger full agent turns.
+pub fn is_junk_delegation(text: &str) -> bool {
+    static FILLER_WORDS: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let filler = FILLER_WORDS.get_or_init(|| {
+        [
+            // PT-BR
+            "oi",
+            "ola",
+            "alo",
+            "beleza",
+            "blz",
+            "ta",
+            "tudo",
+            "bem",
+            "bom",
+            "otimo",
+            "perfeito",
+            "legal",
+            "show",
+            "valeu",
+            "obrigado",
+            "obrigada",
+            "entendi",
+            "certo",
+            "sim",
+            "nao",
+            "hum",
+            "hmm",
+            "mmm",
+            "eh",
+            "ah",
+            "aha",
+            "e",
+            "ai",
+            "fala",
+            "ei",
+            "me",
+            "ouve",
+            "ouvindo",
+            "escuta",
+            "escutando",
+            "voce",
+            "esta",
+            "que",
+            "foi",
+            "isso",
+            "mesmo",
+            "tranquilo",
+            // EN
+            "hi",
+            "hello",
+            "hey",
+            "ok",
+            "okay",
+            "yes",
+            "no",
+            "yeah",
+            "yep",
+            "nope",
+            "sure",
+            "thanks",
+            "thank",
+            "you",
+            "cool",
+            "great",
+            "nice",
+            "right",
+            "got",
+            "it",
+            "hear",
+            "there",
+            // ES
+            "hola",
+            "dale",
+            "ya",
+            "bueno",
+            "listo",
+            "gracias",
+            "si",
+            "pues",
+            "oye",
+            "estas",
+            "ahi",
+            "escuchas",
+            "aja",
+            "emm",
+        ]
+        .into_iter()
+        .collect()
+    });
+
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.chars().count() > 90 {
+        return false;
+    }
+    let tokens = normalize_tokens(trimmed);
+    if tokens.is_empty() {
+        return true;
+    }
+    let hits = tokens
+        .iter()
+        .filter(|tok| filler.contains(tok.as_str()))
+        .count();
+    (hits as f64) / (tokens.len() as f64) >= 0.8
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptEntry {
+    pub role: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TranscriptRingBuffer {
+    max_entries: usize,
+    entries: VecDeque<TranscriptEntry>,
+}
+
+impl TranscriptRingBuffer {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            entries: VecDeque::with_capacity(max_entries.max(1)),
+        }
+    }
+
+    pub fn push(&mut self, role: &str, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let normalized_role = match role.trim().to_ascii_lowercase().as_str() {
+            "assistant" | "bot" | "model" => "assistant",
+            _ => "user",
+        };
+        if self.entries.len() >= self.max_entries {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(TranscriptEntry {
+            role: normalized_role.to_string(),
+            text: trimmed.to_string(),
+        });
+    }
+
+    pub fn entries(&self) -> Vec<TranscriptEntry> {
+        self.entries.iter().cloned().collect()
+    }
+
+    pub fn last_user_text(&self) -> Option<String> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|e| e.role == "user")
+            .map(|e| e.text.clone())
+    }
+
+    pub fn recent_context_block(&self, max_items: usize, language: &str) -> Option<String> {
+        if self.entries.is_empty() || max_items == 0 {
+            return None;
+        }
+        let slice_start = self.entries.len().saturating_sub(max_items);
+        let header = if is_portuguese(language) {
+            "[Conversa falada recente]"
+        } else {
+            "[Recent spoken conversation]"
+        };
+        let mut lines = vec![header.to_string()];
+        for entry in self.entries.iter().skip(slice_start) {
+            let clipped: String = entry.text.chars().take(220).collect();
+            lines.push(format!("- {}: {clipped}", entry.role));
+        }
+        Some(lines.join("\n"))
+    }
+
+    /// Formats buffered utterances for Codex realtime v3 `initialItems` during mid-session fallback.
+    pub fn to_codex_initial_items(&self) -> Vec<Value> {
+        self.entries
+            .iter()
+            .take(128)
+            .map(|e| {
+                json!({
+                    "role": e.role,
+                    "text": e.text,
+                })
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DelegationOutcome {
+    Completed {
+        turn_id: String,
+        text: String,
+        sensitivity: Sensitivity,
+        duration_ms: u64,
+    },
+    Interrupted {
+        turn_id: String,
+    },
+    Denied {
+        message: String,
+    },
+    Busy {
+        message: String,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+impl DelegationOutcome {
+    pub fn to_voice_response_text(&self, language: &str) -> String {
+        match self {
+            Self::Completed { text, .. } => text.clone(),
+            Self::Interrupted { .. } => {
+                if is_portuguese(language) {
+                    "Pedido cancelado porque você interrompeu.".into()
+                } else {
+                    "Request cancelled because you interrupted.".into()
+                }
+            }
+            Self::Denied { message } | Self::Busy { message } | Self::Failed { message } => {
+                message.clone()
+            }
+        }
+    }
+}
+
+/// Executes an authorized delegated turn against the session's configured AgentAdapter.
+/// Enforces session ownership, `personal:read` scope, single-flight turn locking,
+/// and immediate cancellation via `cancel`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_delegation(
+    state: Arc<GatewayState>,
+    principal: &TokenPrincipal,
+    session_id: &str,
+    request_text: &str,
+    requested_intent: &str,
+    recent_context: Option<&str>,
+    language: &str,
+    cancel: CancellationToken,
+    events_tx: Option<mpsc::Sender<TurnEvent>>,
+) -> DelegationOutcome {
+    let trimmed = request_text.trim();
+    if trimmed.is_empty() {
+        return DelegationOutcome::Failed {
+            message: if is_portuguese(language) {
+                "O pedido veio vazio.".into()
+            } else {
+                "Empty delegation request.".into()
+            },
+        };
+    }
+
+    let record = match state.store.get_session(session_id) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return DelegationOutcome::Failed {
+                message: "Session not found.".into(),
+            };
+        }
+        Err(e) => {
+            return DelegationOutcome::Failed {
+                message: format!("Session store error: {e}"),
+            };
+        }
+    };
+
+    if let Err(err) = require_session_ownership(principal, &record.subject, &record.channel) {
+        return DelegationOutcome::Denied {
+            message: err.message,
+        };
+    }
+    if record.status != "active" {
+        return DelegationOutcome::Failed {
+            message: if is_portuguese(language) {
+                "Esta sessão já está encerrada.".into()
+            } else {
+                "This session is closed.".into()
+            },
+        };
+    }
+
+    let sensitivity = match authorize_turn_intent(principal, trimmed, requested_intent) {
+        Ok(s) => s,
+        Err(_) => {
+            return DelegationOutcome::Denied {
+                message: if is_portuguese(language) {
+                    "Acesso a dados pessoais não está autorizado nesta sessão.".into()
+                } else {
+                    "Access to personal data is not authorized in this session.".into()
+                },
+            };
+        }
+    };
+
+    let shared_excerpts = if record.shared_context_channels.is_empty() {
+        Vec::new()
+    } else {
+        match validate_shared_context_channels(principal, &record.shared_context_channels) {
+            Ok(allowed) => state
+                .store
+                .get_authorized_context_excerpts(
+                    &principal.subject,
+                    &allowed,
+                    principal.has_scope("personal:read"),
+                    3,
+                )
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    };
+
+    let agent_cfg = &state.config.agents[&record.agent];
+    let mut user_payload_parts = vec![voice_live_turn_note(language).to_string()];
+    if let Some(ctx) = recent_context.map(str::trim).filter(|s| !s.is_empty()) {
+        user_payload_parts.push(ctx.to_string());
+    }
+    user_payload_parts.push(trimmed.to_string());
+    let composed_input = user_payload_parts.join("\n\n");
+
+    let prompt = build_adapter_prompt(
+        &composed_input,
+        sensitivity,
+        agent_cfg.read_only_guardrail,
+        &shared_excerpts,
+    );
+
+    let turn_id = random_id("turn");
+    let turn_cancel =
+        match state.acquire_turn_with_token(&record.session_id, turn_id.clone(), cancel) {
+            Ok(tok) => tok,
+            Err(err) if err.status == StatusCode::CONFLICT => {
+                return DelegationOutcome::Busy {
+                    message: if is_portuguese(language) {
+                        "Já existe um pedido em andamento; aguarde terminar.".into()
+                    } else {
+                        "Another request is already in progress; please wait.".into()
+                    },
+                };
+            }
+            Err(err) => {
+                return DelegationOutcome::Failed {
+                    message: err.message,
+                };
+            }
+        };
+
+    let adapter = Arc::clone(&state.adapters[&record.agent]);
+    let turn_req = TurnRequest {
+        turn_id: turn_id.clone(),
+        session_id: record.session_id.clone(),
+        channel: record.channel.clone(),
+        prompt,
+        raw_user_text: trimmed.to_string(),
+        sensitivity,
+        backend_session_id: record.backend_session_id.clone(),
+        timeout_seconds: state.config.server.turn_timeout_seconds,
+    };
+
+    let started = Instant::now();
+    let result = adapter
+        .run_turn(turn_req.clone(), turn_cancel, events_tx)
+        .await;
+    state.release_turn(&record.session_id, &turn_id);
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    match result {
+        Ok(res) => {
+            if let Some(ref bsid) = res.backend_session_id {
+                let _ = state
+                    .store
+                    .update_backend_session_id(&record.session_id, bsid);
+            }
+            let _ = state.store.record_turn(TurnInsert {
+                turn_id: &turn_id,
+                session_id: &record.session_id,
+                subject: &principal.subject,
+                channel: &record.channel,
+                user_text: trimmed,
+                reply_text: &res.text,
+                sensitivity: sensitivity.as_str(),
+                status: res.status,
+                interrupted: res.interrupted,
+                duration_ms,
+            });
+
+            if res.interrupted {
+                DelegationOutcome::Interrupted { turn_id }
+            } else {
+                let clean = plain_for_voice(
+                    &res.text,
+                    state.config.voice.max_delegation_reply_chars,
+                    language,
+                );
+                DelegationOutcome::Completed {
+                    turn_id,
+                    text: clean,
+                    sensitivity,
+                    duration_ms,
+                }
+            }
+        }
+        Err(err) => DelegationOutcome::Failed {
+            message: if is_portuguese(language) {
+                format!("O agente falhou ao processar o pedido: {}", err.0)
+            } else {
+                format!("The agent failed to process the request: {}", err.0)
+            },
+        },
+    }
+}

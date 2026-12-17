@@ -78,10 +78,11 @@ impl GatewayState {
         guard.get(session_id).cloned()
     }
 
-    fn acquire_turn(
+    pub(crate) fn acquire_turn_with_token(
         &self,
         session_id: &str,
         turn_id: String,
+        cancel: CancellationToken,
     ) -> Result<CancellationToken, ApiError> {
         let mut guard = self.active_turns.lock().expect("active turns lock");
         if guard.contains_key(session_id) {
@@ -91,7 +92,6 @@ impl GatewayState {
                 "Another turn is already active on this session.",
             ));
         }
-        let cancel = CancellationToken::new();
         guard.insert(
             session_id.to_string(),
             ActiveTurn {
@@ -102,7 +102,15 @@ impl GatewayState {
         Ok(cancel)
     }
 
-    fn release_turn(&self, session_id: &str, turn_id: &str) {
+    fn acquire_turn(
+        &self,
+        session_id: &str,
+        turn_id: String,
+    ) -> Result<CancellationToken, ApiError> {
+        self.acquire_turn_with_token(session_id, turn_id, CancellationToken::new())
+    }
+
+    pub(crate) fn release_turn(&self, session_id: &str, turn_id: &str) {
         let mut guard = self.active_turns.lock().expect("active turns lock");
         if guard
             .get(session_id)
