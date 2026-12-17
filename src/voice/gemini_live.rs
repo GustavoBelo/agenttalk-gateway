@@ -4,12 +4,14 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use tokio::time::{Instant, MissedTickBehavior};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -22,7 +24,9 @@ use crate::voice::delegation::{
     TranscriptRingBuffer, build_voice_system_prompt, execute_delegation,
 };
 use crate::voice::gcp_auth::GcpTokenProvider;
-use crate::voice::meter::parse_usage_metadata;
+use crate::voice::meter::{
+    BackendSpendSnapshot, GeminiUsageTokens, SpendStatus, parse_usage_metadata,
+};
 use crate::voice::{EngineExitReason, LiveClientEvent, LiveServerEvent, resample_pcm16_24k_to_16k};
 
 #[derive(Debug, Clone)]
@@ -138,6 +142,18 @@ async fn build_ws_request(
             if api_key.is_empty() {
                 return Err(("gemini_missing_credentials".into(), 900));
             }
+            // Same fail-closed pre-flight as Vertex: every connect and every GoAway reconnect must
+            // re-check the monthly cap and the optional cutoff date.
+            let snap = state
+                .voice_meter
+                .gemini_backend_spend(GeminiBackendKind::AiStudio, &gemini_cfg.ai_studio.budget)
+                .map_err(|_| ("gemini_meter_error".into(), 900))?;
+            if snap.status == SpendStatus::Expired {
+                return Err(("ai_studio_budget_expired".into(), 900));
+            }
+            if snap.must_stop_active_session() {
+                return Err(("ai_studio_credit_cap_reached".into(), 900));
+            }
             let mut req = gemini_cfg
                 .ai_studio
                 .endpoint
@@ -155,7 +171,7 @@ async fn build_ws_request(
                 .voice_meter
                 .gemini_backend_spend(GeminiBackendKind::Vertex, &gemini_cfg.vertex.budget)
                 .map_err(|_| ("vertex_meter_error".into(), 600))?;
-            if snap.status == crate::voice::meter::SpendStatus::Expired {
+            if snap.status == SpendStatus::Expired {
                 return Err(("vertex_trial_expired".into(), 900));
             }
             if snap.must_stop_active_session() {
@@ -206,8 +222,177 @@ fn classify_upstream_error(msg: &str) -> (String, u64) {
     }
 }
 
+/// Timing knobs for the metering/hard-stop guards. Production uses [`Default`]; tests shorten them.
+#[derive(Debug, Clone, Copy)]
+pub struct GeminiLiveTiming {
+    /// How often spend status (cutoff date + cap) is re-evaluated even without `usageMetadata`.
+    pub meter_tick: Duration,
+    /// Maximum time a deferred hard stop may wait for `turnComplete` before cutting the session.
+    pub hard_stop_deadline: Duration,
+}
+
+impl Default for GeminiLiveTiming {
+    fn default() -> Self {
+        Self {
+            meter_tick: Duration::from_secs(10),
+            hard_stop_deadline: Duration::from_secs(8),
+        }
+    }
+}
+
+/// Conservative audio tokenisation rate (Gemini bills ~25-32 audio tokens per second); both
+/// directions are assumed busy for the whole wall-clock interval so the floor never undercounts.
+const FLOOR_AUDIO_TOKENS_PER_SEC: f64 = 32.0;
+/// A connection that dies sooner than this counts towards the reconnect-flapping guard.
+const MIN_STABLE_CONNECTION: Duration = Duration::from_secs(5);
+const MAX_RAPID_RECONNECTS: u32 = 5;
+
+/// Wall-clock spend floor used while the server sends no `usageMetadata` at all.
+pub fn wallclock_floor_tokens(elapsed: Duration) -> GeminiUsageTokens {
+    let tokens = (elapsed.as_secs_f64() * FLOOR_AUDIO_TOKENS_PER_SEC).ceil() as u64;
+    GeminiUsageTokens {
+        audio_in: tokens,
+        audio_out: tokens,
+        ..GeminiUsageTokens::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpendAction {
+    Continue,
+    /// Cut the session now and fail over.
+    Stop(&'static str),
+    /// Let the bot finish its current turn, but only until the hard-stop deadline.
+    Defer(&'static str),
+}
+
+/// Maps a spend status to a session action. `Expired` is a billing-safety cutoff and is never
+/// deferred; a cap hit may wait (bounded) for the bot to finish the sentence it is speaking.
+fn spend_action(status: SpendStatus, bot_speaking: bool) -> SpendAction {
+    match status {
+        SpendStatus::Expired => SpendAction::Stop("gemini_budget_expired"),
+        SpendStatus::HardStop if bot_speaking => SpendAction::Defer("gemini_credit_cap_reached"),
+        SpendStatus::HardStop => SpendAction::Stop("gemini_credit_cap_reached"),
+        _ => SpendAction::Continue,
+    }
+}
+
+fn apply_spend_action(
+    action: SpendAction,
+    pending_stop: &mut Option<(Instant, &'static str)>,
+    deadline: Duration,
+) -> Option<(String, u64)> {
+    match action {
+        SpendAction::Continue => None,
+        SpendAction::Stop(reason) => Some((reason.into(), 900)),
+        SpendAction::Defer(reason) => {
+            pending_stop.get_or_insert((Instant::now() + deadline, reason));
+            None
+        }
+    }
+}
+
+async fn sleep_until_opt(deadline: Option<Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn model_label(state: &GatewayState, backend: GeminiBackendKind) -> &str {
+    match backend {
+        GeminiBackendKind::Vertex => state.config.voice.gemini.vertex.model.as_str(),
+        GeminiBackendKind::AiStudio => state.config.voice.gemini.ai_studio.model.as_str(),
+    }
+}
+
+fn record_usage(
+    state: &GatewayState,
+    params: &GeminiLiveParams,
+    label_suffix: &str,
+    tokens: GeminiUsageTokens,
+) -> rusqlite::Result<BackendSpendSnapshot> {
+    let gemini_cfg = &state.config.voice.gemini;
+    let label = format!("{}{label_suffix}", model_label(state, params.backend));
+    state.voice_meter.record_gemini_usage(
+        params.backend,
+        &params.session_id,
+        &label,
+        tokens,
+        &gemini_cfg.pricing,
+        gemini_cfg.safety_margin_multiplier,
+        backend_budget(state, params.backend),
+    )
+}
+
+/// Transcript fragments of the turn in flight. They are only committed to the continuity ring
+/// buffer (and thus to Codex `initialItems` on failover) as one finalized entry per turn.
+#[derive(Default)]
+struct TurnTranscript {
+    user: String,
+    assistant: String,
+}
+
+async fn flush_role(
+    role: &'static str,
+    acc: &mut String,
+    transcript_buf: &Arc<Mutex<TranscriptRingBuffer>>,
+    server_tx: &mpsc::Sender<LiveServerEvent>,
+) {
+    let text = acc.trim().to_string();
+    acc.clear();
+    if text.is_empty() {
+        return;
+    }
+    transcript_buf
+        .lock()
+        .expect("transcript buf")
+        .push(role, &text);
+    let _ = server_tx
+        .send(LiveServerEvent::Transcript {
+            role: role.into(),
+            text,
+            is_final: true,
+        })
+        .await;
+}
+
+impl TurnTranscript {
+    async fn flush_user(
+        &mut self,
+        buf: &Arc<Mutex<TranscriptRingBuffer>>,
+        tx: &mpsc::Sender<LiveServerEvent>,
+    ) {
+        flush_role("user", &mut self.user, buf, tx).await;
+    }
+
+    /// Flushes the user side first so the buffer keeps chronological order.
+    async fn flush_all(
+        &mut self,
+        buf: &Arc<Mutex<TranscriptRingBuffer>>,
+        tx: &mpsc::Sender<LiveServerEvent>,
+    ) {
+        flush_role("user", &mut self.user, buf, tx).await;
+        flush_role("assistant", &mut self.assistant, buf, tx).await;
+    }
+}
+
+async fn emit_partial(role: &'static str, acc: &str, tx: &mpsc::Sender<LiveServerEvent>) {
+    let text = acc.trim();
+    if text.is_empty() {
+        return;
+    }
+    let _ = tx
+        .send(LiveServerEvent::Transcript {
+            role: role.into(),
+            text: text.to_string(),
+            is_final: false,
+        })
+        .await;
+}
+
 /// Runs a Gemini Live session against the selected backend (`vertex` or `ai-studio`).
-/// Transparently handles `GoAway` via 1× `sessionResumption`, meters every `usageMetadata`
+/// Transparently handles `GoAway` via `sessionResumption`, meters every `usageMetadata`
 /// frame in real time, and returns an `EngineExitReason` when finished or failing over.
 pub async fn run_gemini_live_session(
     state: Arc<GatewayState>,
@@ -217,17 +402,50 @@ pub async fn run_gemini_live_session(
     server_tx: &mpsc::Sender<LiveServerEvent>,
     transcript_buf: Arc<Mutex<TranscriptRingBuffer>>,
 ) -> EngineExitReason {
+    run_gemini_live_session_with_timing(
+        state,
+        principal,
+        params,
+        client_rx,
+        server_tx,
+        transcript_buf,
+        GeminiLiveTiming::default(),
+    )
+    .await
+}
+
+/// Same as [`run_gemini_live_session`] with explicit guard timings (used by tests).
+pub async fn run_gemini_live_session_with_timing(
+    state: Arc<GatewayState>,
+    principal: TokenPrincipal,
+    params: GeminiLiveParams,
+    client_rx: &mut mpsc::Receiver<LiveClientEvent>,
+    server_tx: &mpsc::Sender<LiveServerEvent>,
+    transcript_buf: Arc<Mutex<TranscriptRingBuffer>>,
+    timing: GeminiLiveTiming,
+) -> EngineExitReason {
     let mut resumption_handle: Option<String> = None;
     let mut reconnected_once = false;
+    let mut rapid_reconnects: u32 = 0;
     let mut ready_emitted = false;
     let mut active_calls: HashMap<String, CancellationToken> = HashMap::new();
     let (tool_done_tx, mut tool_done_rx) = mpsc::channel::<CompletedToolCall>(16);
+    let mut transcripts = TurnTranscript::default();
+
+    // Spend guard state spans reconnects: the periodic evaluation must keep its cadence and the
+    // wall-clock floor must keep its anchor across GoAway cycles.
+    let mut usage_frames_seen = false;
+    let mut floor_anchor = Instant::now();
+    let mut meter_tick =
+        tokio::time::interval_at(Instant::now() + timing.meter_tick, timing.meter_tick);
+    meter_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     loop {
         let ws_req = match build_ws_request(&state, params.backend).await {
             Ok(r) => r,
             Err((reason, cooldown)) => {
                 cancel_active_calls(&mut active_calls);
+                transcripts.flush_all(&transcript_buf, server_tx).await;
                 return EngineExitReason::Fallback {
                     reason,
                     cooldown_secs: cooldown,
@@ -240,6 +458,7 @@ pub async fn run_gemini_live_session(
             Err(err) => {
                 let (reason, cooldown) = classify_upstream_error(&err.to_string());
                 cancel_active_calls(&mut active_calls);
+                transcripts.flush_all(&transcript_buf, server_tx).await;
                 return EngineExitReason::Fallback {
                     reason,
                     cooldown_secs: cooldown,
@@ -255,14 +474,16 @@ pub async fn run_gemini_live_session(
             .is_err()
         {
             cancel_active_calls(&mut active_calls);
+            transcripts.flush_all(&transcript_buf, server_tx).await;
             return EngineExitReason::Fallback {
                 reason: "gemini_setup_send_failed".into(),
                 cooldown_secs: 60,
             };
         }
 
+        let conn_started = Instant::now();
         let mut bot_speaking = false;
-        let mut pending_hard_stop = false;
+        let mut pending_stop: Option<(Instant, &'static str)> = None;
         let mut trigger_reconnect = false;
         let mut fallback_exit: Option<(String, u64)> = None;
 
@@ -280,14 +501,20 @@ pub async fn run_gemini_live_session(
                         }
                         Some(LiveClientEvent::SwitchEngine { engine }) => {
                             cancel_active_calls(&mut active_calls);
+                            transcripts.flush_all(&transcript_buf, server_tx).await;
                             let _ = ws_write.send(WsMessage::Close(None)).await;
                             return EngineExitReason::SwitchRequested { target: engine };
                         }
                         Some(LiveClientEvent::BargeIn) => {
                             cancel_active_calls(&mut active_calls);
                             bot_speaking = false;
+                            transcripts.flush_all(&transcript_buf, server_tx).await;
                             let _ = server_tx.send(LiveServerEvent::PlaybackFlush).await;
                             let _ = server_tx.send(LiveServerEvent::State { state: "listening" }).await;
+                            if let Some((_, reason)) = pending_stop {
+                                fallback_exit = Some((reason.into(), 900));
+                                break;
+                            }
                         }
                         Some(LiveClientEvent::AudioChunk(pcm16)) => {
                             if pcm16.is_empty() {
@@ -330,6 +557,61 @@ pub async fn run_gemini_live_session(
                             }
                         }
                     }
+                }
+
+                // Periodic spend guard: enforces the cutoff date and the cap even if the server
+                // never sends `usageMetadata`, and bills a wall-clock floor while it is silent.
+                _ = meter_tick.tick() => {
+                    let snap_res = if usage_frames_seen {
+                        state.voice_meter.gemini_backend_spend(
+                            params.backend,
+                            backend_budget(&state, params.backend),
+                        )
+                    } else {
+                        let now = Instant::now();
+                        let elapsed = now.saturating_duration_since(floor_anchor);
+                        floor_anchor = now;
+                        record_usage(&state, &params, "#wallclock-floor", wallclock_floor_tokens(elapsed))
+                    };
+                    let snap = match snap_res {
+                        Ok(s) => s,
+                        Err(err) => {
+                            eprintln!(
+                                "voice: gemini spend evaluation failed on {} backend, failing closed: {err}",
+                                params.backend.as_str()
+                            );
+                            fallback_exit = Some(("gemini_meter_error".into(), 900));
+                            break;
+                        }
+                    };
+                    if !usage_frames_seen {
+                        let _ = server_tx
+                            .send(LiveServerEvent::UsageUpdate {
+                                backend: params.backend,
+                                spent_usd: snap.spent_usd,
+                                remaining_usd: snap.remaining_usd,
+                                cap_usd: snap.hard_stop_usd,
+                                status: snap.status,
+                            })
+                            .await;
+                    }
+                    if let Some(exit) = apply_spend_action(
+                        spend_action(snap.status, bot_speaking),
+                        &mut pending_stop,
+                        timing.hard_stop_deadline,
+                    ) {
+                        fallback_exit = Some(exit);
+                        break;
+                    }
+                }
+
+                // A deferred hard stop never waits forever for `turnComplete`.
+                _ = sleep_until_opt(pending_stop.map(|(deadline, _)| deadline)) => {
+                    let reason = pending_stop
+                        .take()
+                        .map_or("gemini_credit_cap_reached", |(_, r)| r);
+                    fallback_exit = Some((reason.into(), 900));
+                    break;
                 }
 
                 maybe_ws = ws_read.next() => {
@@ -385,27 +667,32 @@ pub async fn run_gemini_live_session(
                         continue;
                     };
 
-                    // 1. Setup ack
-                    if val.get("setupComplete").is_some() && !ready_emitted {
-                        ready_emitted = true;
-                        let budget = backend_budget(&state, params.backend);
-                        let snap = state
-                            .voice_meter
-                            .gemini_backend_spend(params.backend, budget)
-                            .ok();
-                        let _ = server_tx
-                            .send(LiveServerEvent::Ready {
-                                engine: VoiceEngineId::GeminiLive,
-                                backend: Some(params.backend),
-                                output_sample_rate: params.output_sample_rate,
-                                gemini_credit_remaining_usd: snap.as_ref().map(|s| s.remaining_usd),
-                                gemini_credit_cap_usd: snap.as_ref().map(|s| s.hard_stop_usd),
-                                gemini_credit_status: snap.as_ref().map(|s| s.status),
-                            })
-                            .await;
-                        let _ = server_tx
-                            .send(LiveServerEvent::State { state: "listening" })
-                            .await;
+                    // 1. Setup ack. A completed setup proves the (resumed) session is healthy, so
+                    // the next GoAway/drop may reconnect again: sessions longer than one
+                    // resumption window survive any number of cycles.
+                    if val.get("setupComplete").is_some() {
+                        reconnected_once = false;
+                        if !ready_emitted {
+                            ready_emitted = true;
+                            let budget = backend_budget(&state, params.backend);
+                            let snap = state
+                                .voice_meter
+                                .gemini_backend_spend(params.backend, budget)
+                                .ok();
+                            let _ = server_tx
+                                .send(LiveServerEvent::Ready {
+                                    engine: VoiceEngineId::GeminiLive,
+                                    backend: Some(params.backend),
+                                    output_sample_rate: params.output_sample_rate,
+                                    gemini_credit_remaining_usd: snap.as_ref().map(|s| s.remaining_usd),
+                                    gemini_credit_cap_usd: snap.as_ref().map(|s| s.hard_stop_usd),
+                                    gemini_credit_status: snap.as_ref().map(|s| s.status),
+                                })
+                                .await;
+                            let _ = server_tx
+                                .send(LiveServerEvent::State { state: "listening" })
+                                .await;
+                        }
                     }
 
                     // 2. Session resumption handle update
@@ -422,48 +709,46 @@ pub async fn run_gemini_live_session(
                         }
                     }
 
-                    // 3. GoAway -> seamless 1x reconnect using stored resumption handle
+                    // 3. GoAway -> seamless reconnect using stored resumption handle
                     if val.get("goAway").is_some() {
                         trigger_reconnect = true;
                         let _ = ws_write.send(WsMessage::Close(None)).await;
                         break;
                     }
 
-                    // 4. Usage metadata -> real-time SQLite metering & hard stop
+                    // 4. Usage metadata -> real-time SQLite metering & hard stop. A metering error
+                    // must never be swallowed: without a ledger the cap cannot be enforced.
                     if let Some(usage_meta) = val.get("usageMetadata")
                         && let Some(tokens) = parse_usage_metadata(usage_meta)
                     {
-                        let gemini_cfg = &state.config.voice.gemini;
-                        let budget = backend_budget(&state, params.backend);
-                        let model_label = match params.backend {
-                            GeminiBackendKind::Vertex => gemini_cfg.vertex.model.as_str(),
-                            GeminiBackendKind::AiStudio => gemini_cfg.ai_studio.model.as_str(),
-                        };
-                        if let Ok(snap) = state.voice_meter.record_gemini_usage(
-                            params.backend,
-                            &params.session_id,
-                            model_label,
-                            tokens,
-                            &gemini_cfg.pricing,
-                            gemini_cfg.safety_margin_multiplier,
-                            budget,
-                        ) {
-                            let _ = server_tx
-                                .send(LiveServerEvent::UsageUpdate {
-                                    backend: params.backend,
-                                    spent_usd: snap.spent_usd,
-                                    remaining_usd: snap.remaining_usd,
-                                    cap_usd: snap.hard_stop_usd,
-                                    status: snap.status,
-                                })
-                                .await;
-                            if snap.must_stop_active_session() {
-                                if bot_speaking {
-                                    pending_hard_stop = true;
-                                } else {
-                                    fallback_exit = Some(("gemini_credit_cap_reached".into(), 900));
+                        usage_frames_seen = true;
+                        match record_usage(&state, &params, "", tokens) {
+                            Ok(snap) => {
+                                let _ = server_tx
+                                    .send(LiveServerEvent::UsageUpdate {
+                                        backend: params.backend,
+                                        spent_usd: snap.spent_usd,
+                                        remaining_usd: snap.remaining_usd,
+                                        cap_usd: snap.hard_stop_usd,
+                                        status: snap.status,
+                                    })
+                                    .await;
+                                if let Some(exit) = apply_spend_action(
+                                    spend_action(snap.status, bot_speaking),
+                                    &mut pending_stop,
+                                    timing.hard_stop_deadline,
+                                ) {
+                                    fallback_exit = Some(exit);
                                     break;
                                 }
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "voice: gemini usage metering failed on {} backend, failing closed: {err}",
+                                    params.backend.as_str()
+                                );
+                                fallback_exit = Some(("gemini_meter_error".into(), 900));
+                                break;
                             }
                         }
                     }
@@ -473,50 +758,39 @@ pub async fn run_gemini_live_session(
                         if sc.get("interrupted").and_then(Value::as_bool).unwrap_or(false) {
                             bot_speaking = false;
                             cancel_active_calls(&mut active_calls);
+                            transcripts.flush_all(&transcript_buf, server_tx).await;
                             let _ = server_tx.send(LiveServerEvent::PlaybackFlush).await;
                             let _ = server_tx
                                 .send(LiveServerEvent::State { state: "listening" })
                                 .await;
+                            if let Some((_, reason)) = pending_stop {
+                                fallback_exit = Some((reason.into(), 900));
+                                break;
+                            }
                         }
 
-                        if let Some(txt) = sc
+                        // Fragments are raw (their leading spaces are part of the text) and are
+                        // only trimmed once the turn is finalized.
+                        if let Some(frag) = sc
                             .get("inputTranscription")
                             .and_then(|v| v.get("text"))
                             .and_then(Value::as_str)
-                            .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
-                            {
-                                let mut buf = transcript_buf.lock().expect("transcript buf");
-                                buf.push("user", txt);
-                            }
-                            let _ = server_tx
-                                .send(LiveServerEvent::Transcript {
-                                    role: "user".into(),
-                                    text: txt.to_string(),
-                                    is_final: true,
-                                })
-                                .await;
+                            transcripts.user.push_str(frag);
+                            emit_partial("user", &transcripts.user, server_tx).await;
                         }
 
-                        if let Some(txt) = sc
+                        if let Some(frag) = sc
                             .get("outputTranscription")
                             .and_then(|v| v.get("text"))
                             .and_then(Value::as_str)
-                            .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
-                            {
-                                let mut buf = transcript_buf.lock().expect("transcript buf");
-                                buf.push("assistant", txt);
-                            }
-                            let _ = server_tx
-                                .send(LiveServerEvent::Transcript {
-                                    role: "assistant".into(),
-                                    text: txt.to_string(),
-                                    is_final: true,
-                                })
-                                .await;
+                            // The user finished speaking once the bot starts answering.
+                            transcripts.flush_user(&transcript_buf, server_tx).await;
+                            transcripts.assistant.push_str(frag);
+                            emit_partial("assistant", &transcripts.assistant, server_tx).await;
                         }
 
                         if let Some(parts) = sc
@@ -544,6 +818,7 @@ pub async fn run_gemini_live_session(
                                 };
                                 if !bot_speaking {
                                     bot_speaking = true;
+                                    transcripts.flush_user(&transcript_buf, server_tx).await;
                                     let _ = server_tx
                                         .send(LiveServerEvent::State { state: "speaking" })
                                         .await;
@@ -559,11 +834,12 @@ pub async fn run_gemini_live_session(
 
                         if sc.get("turnComplete").and_then(Value::as_bool).unwrap_or(false) {
                             bot_speaking = false;
+                            transcripts.flush_all(&transcript_buf, server_tx).await;
                             let _ = server_tx
                                 .send(LiveServerEvent::State { state: "listening" })
                                 .await;
-                            if pending_hard_stop {
-                                fallback_exit = Some(("gemini_credit_cap_reached".into(), 900));
+                            if let Some((_, reason)) = pending_stop {
+                                fallback_exit = Some((reason.into(), 900));
                                 break;
                             }
                         }
@@ -575,6 +851,8 @@ pub async fn run_gemini_live_session(
                         .and_then(|tc| tc.get("functionCalls"))
                         .and_then(Value::as_array)
                     {
+                        // The user turn that triggered the call is complete.
+                        transcripts.flush_user(&transcript_buf, server_tx).await;
                         for call in fcalls {
                             let call_id = call
                                 .get("id")
@@ -669,6 +947,10 @@ pub async fn run_gemini_live_session(
             }
         }
 
+        // Whatever ended this connection, commit the turn in flight so failover/resumption keeps
+        // the continuity context.
+        transcripts.flush_all(&transcript_buf, server_tx).await;
+
         if let Some((reason, cooldown_secs)) = fallback_exit {
             cancel_active_calls(&mut active_calls);
             let _ = ws_write.send(WsMessage::Close(None)).await;
@@ -679,6 +961,18 @@ pub async fn run_gemini_live_session(
         }
 
         if trigger_reconnect && resumption_handle.is_some() && !reconnected_once {
+            if conn_started.elapsed() < MIN_STABLE_CONNECTION {
+                rapid_reconnects += 1;
+            } else {
+                rapid_reconnects = 0;
+            }
+            if rapid_reconnects > MAX_RAPID_RECONNECTS {
+                cancel_active_calls(&mut active_calls);
+                return EngineExitReason::Fallback {
+                    reason: "gemini_reconnect_flapping".into(),
+                    cooldown_secs: 60,
+                };
+            }
             reconnected_once = true;
             continue;
         }
@@ -704,5 +998,63 @@ fn backend_budget(
 fn cancel_active_calls(active_calls: &mut HashMap<String, CancellationToken>) {
     for (_, tok) in active_calls.drain() {
         tok.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_is_never_deferred_but_hard_stop_waits_for_the_speaking_bot() {
+        assert_eq!(
+            spend_action(SpendStatus::Expired, true),
+            SpendAction::Stop("gemini_budget_expired")
+        );
+        assert_eq!(
+            spend_action(SpendStatus::Expired, false),
+            SpendAction::Stop("gemini_budget_expired")
+        );
+        assert_eq!(
+            spend_action(SpendStatus::HardStop, true),
+            SpendAction::Defer("gemini_credit_cap_reached")
+        );
+        assert_eq!(
+            spend_action(SpendStatus::HardStop, false),
+            SpendAction::Stop("gemini_credit_cap_reached")
+        );
+        for status in [SpendStatus::Ok, SpendStatus::Warn, SpendStatus::SoftStop] {
+            assert_eq!(spend_action(status, true), SpendAction::Continue);
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_stop_keeps_its_first_deadline() {
+        let mut pending = None;
+        let deadline = Duration::from_secs(8);
+        assert!(apply_spend_action(SpendAction::Defer("a"), &mut pending, deadline).is_none());
+        let (first_deadline, reason) = pending.expect("deferred");
+        assert_eq!(reason, "a");
+        let remaining = first_deadline.saturating_duration_since(Instant::now());
+        assert!(remaining <= deadline && remaining > Duration::from_secs(7));
+
+        // A later Defer must not push the deadline out (otherwise it could be deferred forever).
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        apply_spend_action(SpendAction::Defer("b"), &mut pending, deadline);
+        assert_eq!(pending.unwrap().0, first_deadline);
+
+        assert_eq!(
+            apply_spend_action(SpendAction::Stop("x"), &mut pending, deadline),
+            Some(("x".to_string(), 900))
+        );
+    }
+
+    #[test]
+    fn wallclock_floor_bills_both_directions_and_rounds_up() {
+        let t = wallclock_floor_tokens(Duration::from_secs(10));
+        assert_eq!(t.audio_in, 320);
+        assert_eq!(t.audio_out, 320);
+        assert_eq!(wallclock_floor_tokens(Duration::from_millis(1)).audio_in, 1);
+        assert_eq!(wallclock_floor_tokens(Duration::ZERO).total(), 0);
     }
 }
