@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{DelegationDepth, GeminiBackendKind, TokenPrincipal, VoiceEngineId};
 use crate::server::GatewayState;
-use crate::voice::coding_dispatch::{self, CODING_PLAN_TOOL};
+use crate::voice::coding_dispatch::{self, CODING_PLAN_TOOL, SessionDispatch};
 use crate::voice::delegation::{
     TranscriptRingBuffer, build_voice_system_prompt, execute_delegation,
 };
@@ -386,6 +386,7 @@ fn record_usage(
 #[derive(Default)]
 struct TurnTranscript {
     user: String,
+    user_approved_coding: bool,
     assistant: String,
 }
 
@@ -394,16 +395,19 @@ async fn flush_role(
     acc: &mut String,
     transcript_buf: &Arc<Mutex<TranscriptRingBuffer>>,
     server_tx: &mpsc::Sender<LiveServerEvent>,
+    skip_transcript_buf: bool,
 ) {
     let text = acc.trim().to_string();
     acc.clear();
     if text.is_empty() {
         return;
     }
-    transcript_buf
-        .lock()
-        .expect("transcript buf")
-        .push(role, &text);
+    if !skip_transcript_buf {
+        transcript_buf
+            .lock()
+            .expect("transcript buf")
+            .push(role, &text);
+    }
     let _ = server_tx
         .send(LiveServerEvent::Transcript {
             role: role.into(),
@@ -418,8 +422,13 @@ impl TurnTranscript {
         &mut self,
         buf: &Arc<Mutex<TranscriptRingBuffer>>,
         tx: &mpsc::Sender<LiveServerEvent>,
+        dispatch: Option<&SessionDispatch>,
     ) {
-        flush_role("user", &mut self.user, buf, tx).await;
+        let skip_buf = std::mem::take(&mut self.user_approved_coding);
+        flush_role("user", &mut self.user, buf, tx, skip_buf).await;
+        if let Some(d) = dispatch {
+            d.end_user_turn();
+        }
     }
 
     /// Flushes the user side first so the buffer keeps chronological order.
@@ -427,9 +436,10 @@ impl TurnTranscript {
         &mut self,
         buf: &Arc<Mutex<TranscriptRingBuffer>>,
         tx: &mpsc::Sender<LiveServerEvent>,
+        dispatch: Option<&SessionDispatch>,
     ) {
-        flush_role("user", &mut self.user, buf, tx).await;
-        flush_role("assistant", &mut self.assistant, buf, tx).await;
+        self.flush_user(buf, tx, dispatch).await;
+        flush_role("assistant", &mut self.assistant, buf, tx, false).await;
     }
 }
 
@@ -501,7 +511,13 @@ pub async fn run_gemini_live_session_with_timing(
             Ok(r) => r,
             Err((reason, cooldown)) => {
                 cancel_active_calls(&mut active_calls);
-                transcripts.flush_all(&transcript_buf, server_tx).await;
+                transcripts
+                    .flush_all(
+                        &transcript_buf,
+                        server_tx,
+                        state.coding_dispatch.get(&params.session_id).as_deref(),
+                    )
+                    .await;
                 return EngineExitReason::Fallback {
                     reason,
                     cooldown_secs: cooldown,
@@ -514,7 +530,13 @@ pub async fn run_gemini_live_session_with_timing(
             Err(err) => {
                 let (reason, cooldown) = classify_upstream_error(&err.to_string());
                 cancel_active_calls(&mut active_calls);
-                transcripts.flush_all(&transcript_buf, server_tx).await;
+                transcripts
+                    .flush_all(
+                        &transcript_buf,
+                        server_tx,
+                        state.coding_dispatch.get(&params.session_id).as_deref(),
+                    )
+                    .await;
                 return EngineExitReason::Fallback {
                     reason,
                     cooldown_secs: cooldown,
@@ -536,7 +558,13 @@ pub async fn run_gemini_live_session_with_timing(
             .is_err()
         {
             cancel_active_calls(&mut active_calls);
-            transcripts.flush_all(&transcript_buf, server_tx).await;
+            transcripts
+                .flush_all(
+                    &transcript_buf,
+                    server_tx,
+                    state.coding_dispatch.get(&params.session_id).as_deref(),
+                )
+                .await;
             return EngineExitReason::Fallback {
                 reason: "gemini_setup_send_failed".into(),
                 cooldown_secs: 60,
@@ -563,14 +591,22 @@ pub async fn run_gemini_live_session_with_timing(
                         }
                         Some(LiveClientEvent::SwitchEngine { engine }) => {
                             cancel_active_calls(&mut active_calls);
-                            transcripts.flush_all(&transcript_buf, server_tx).await;
+                            transcripts.flush_all(
+                &transcript_buf,
+                server_tx,
+                state.coding_dispatch.get(&params.session_id).as_deref(),
+            ).await;
                             let _ = ws_write.send(WsMessage::Close(None)).await;
                             return EngineExitReason::SwitchRequested { target: engine };
                         }
                         Some(LiveClientEvent::BargeIn) => {
                             cancel_active_calls(&mut active_calls);
                             bot_speaking = false;
-                            transcripts.flush_all(&transcript_buf, server_tx).await;
+                            transcripts.flush_all(
+                &transcript_buf,
+                server_tx,
+                state.coding_dispatch.get(&params.session_id).as_deref(),
+            ).await;
                             let _ = server_tx.send(LiveServerEvent::PlaybackFlush).await;
                             let _ = server_tx.send(LiveServerEvent::State { state: "listening" }).await;
                             if let Some((_, reason)) = pending_stop {
@@ -624,6 +660,9 @@ pub async fn run_gemini_live_session_with_timing(
                 // Periodic spend guard: enforces the cutoff date and the cap even if the server
                 // never sends `usageMetadata`, and bills a wall-clock floor while it is silent.
                 _ = meter_tick.tick() => {
+                    if let Some(dispatch) = state.coding_dispatch.get(&params.session_id) {
+                        coding_dispatch::check_expired(&dispatch, server_tx).await;
+                    }
                     let snap_res = if usage_frames_seen {
                         state.voice_meter.gemini_backend_spend(
                             params.backend,
@@ -820,7 +859,11 @@ pub async fn run_gemini_live_session_with_timing(
                         if sc.get("interrupted").and_then(Value::as_bool).unwrap_or(false) {
                             bot_speaking = false;
                             cancel_active_calls(&mut active_calls);
-                            transcripts.flush_all(&transcript_buf, server_tx).await;
+                            transcripts.flush_all(
+                &transcript_buf,
+                server_tx,
+                state.coding_dispatch.get(&params.session_id).as_deref(),
+            ).await;
                             let _ = server_tx.send(LiveServerEvent::PlaybackFlush).await;
                             let _ = server_tx
                                 .send(LiveServerEvent::State { state: "listening" })
@@ -842,8 +885,10 @@ pub async fn run_gemini_live_session_with_timing(
                             transcripts.user.push_str(frag);
                             emit_partial("user", &transcripts.user, server_tx).await;
                             // Approval is the user's own voice only: assistant text never gets here.
-                            if let Some(dispatch) = state.coding_dispatch.get(&params.session_id) {
-                                coding_dispatch::dispatch_user_speech(&dispatch, frag, server_tx);
+                            if let Some(dispatch) = state.coding_dispatch.get(&params.session_id)
+                                && coding_dispatch::dispatch_user_speech(&dispatch, frag, server_tx)
+                            {
+                                transcripts.user_approved_coding = true;
                             }
                         }
 
@@ -854,7 +899,11 @@ pub async fn run_gemini_live_session_with_timing(
                             .filter(|s| !s.is_empty())
                         {
                             // The user finished speaking once the bot starts answering.
-                            transcripts.flush_user(&transcript_buf, server_tx).await;
+                            transcripts.flush_user(
+                                &transcript_buf,
+                                server_tx,
+                                state.coding_dispatch.get(&params.session_id).as_deref(),
+                            ).await;
                             transcripts.assistant.push_str(frag);
                             emit_partial("assistant", &transcripts.assistant, server_tx).await;
                         }
@@ -884,7 +933,11 @@ pub async fn run_gemini_live_session_with_timing(
                                 };
                                 if !bot_speaking {
                                     bot_speaking = true;
-                                    transcripts.flush_user(&transcript_buf, server_tx).await;
+                                    transcripts.flush_user(
+                                &transcript_buf,
+                                server_tx,
+                                state.coding_dispatch.get(&params.session_id).as_deref(),
+                            ).await;
                                     let _ = server_tx
                                         .send(LiveServerEvent::State { state: "speaking" })
                                         .await;
@@ -900,7 +953,11 @@ pub async fn run_gemini_live_session_with_timing(
 
                         if sc.get("turnComplete").and_then(Value::as_bool).unwrap_or(false) {
                             bot_speaking = false;
-                            transcripts.flush_all(&transcript_buf, server_tx).await;
+                            transcripts.flush_all(
+                &transcript_buf,
+                server_tx,
+                state.coding_dispatch.get(&params.session_id).as_deref(),
+            ).await;
                             let _ = server_tx
                                 .send(LiveServerEvent::State { state: "listening" })
                                 .await;
@@ -918,7 +975,11 @@ pub async fn run_gemini_live_session_with_timing(
                         .and_then(Value::as_array)
                     {
                         // The user turn that triggered the call is complete.
-                        transcripts.flush_user(&transcript_buf, server_tx).await;
+                        transcripts.flush_user(
+                                &transcript_buf,
+                                server_tx,
+                                state.coding_dispatch.get(&params.session_id).as_deref(),
+                            ).await;
                         for call in fcalls {
                             let call_id = call
                                 .get("id")
@@ -1051,7 +1112,13 @@ pub async fn run_gemini_live_session_with_timing(
 
         // Whatever ended this connection, commit the turn in flight so failover/resumption keeps
         // the continuity context.
-        transcripts.flush_all(&transcript_buf, server_tx).await;
+        transcripts
+            .flush_all(
+                &transcript_buf,
+                server_tx,
+                state.coding_dispatch.get(&params.session_id).as_deref(),
+            )
+            .await;
 
         if let Some((reason, cooldown_secs)) = fallback_exit {
             cancel_active_calls(&mut active_calls);

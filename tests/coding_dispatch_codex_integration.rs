@@ -194,7 +194,12 @@ for line in sys.stdin:
         .store
         .create_session("alice", "voice-web", "assistant", "live", &[])
         .unwrap();
-    assert!(state.coding_dispatch.begin(&sess.session_id, &principal));
+    assert!(
+        state
+            .coding_dispatch
+            .begin(&sess.session_id, &principal)
+            .is_some()
+    );
 
     let (client_tx, mut client_rx) = mpsc::channel::<LiveClientEvent>(8);
     let (server_tx, mut server_rx) = mpsc::channel::<LiveServerEvent>(64);
@@ -208,6 +213,8 @@ for line in sys.stdin:
         persona: None,
     };
     let runner_state = Arc::clone(&state);
+    let transcript_buf = Arc::new(Mutex::new(TranscriptRingBuffer::new(6)));
+    let runner_buf = Arc::clone(&transcript_buf);
     let runner = tokio::spawn(async move {
         run_codex_live_session(
             runner_state,
@@ -215,7 +222,7 @@ for line in sys.stdin:
             params,
             &mut client_rx,
             &server_tx,
-            Arc::new(Mutex::new(TranscriptRingBuffer::new(6))),
+            runner_buf,
         )
         .await
     });
@@ -255,7 +262,15 @@ for line in sys.stdin:
     assert!(!prompt.contains("lua azul"));
     assert!(!prompt.contains(&phrase_sha256_hex(PHRASE)));
 
-    // The plan handoff never reached the backend agent.
+    // The plan handoff never reached the backend agent, and the confirmation utterance carrying
+    // the magic phrase was not saved into the conversation transcript buffer.
     let after = state.store.get_session(&sess.session_id).unwrap().unwrap();
     assert_eq!(after.turn_count, 0);
+    let entries = transcript_buf.lock().unwrap().entries();
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e.role == "user" && e.text.contains("Pode mandar")),
+        "confirmation utterance must not enter transcript_buf: {entries:?}"
+    );
 }

@@ -1267,6 +1267,9 @@ pub async fn run_codex_live_session_with_timing(
             // even if the server never reports `session.usage.updated`, keeps the weekly-quota
             // snapshot fresh, and persists accrued usage so a crash cannot lose it.
             _ = tick.tick() => {
+                if let Some(dispatch) = state.coding_dispatch.get(&params.session_id) {
+                    coding_dispatch::check_expired(&dispatch, server_tx).await;
+                }
                 if server
                     .refresh_rate_limits_if_stale(&codex_cfg, &state.voice_meter)
                     .await
@@ -1366,12 +1369,18 @@ pub async fn run_codex_live_session_with_timing(
                         let role = p.get("role").and_then(Value::as_str).unwrap_or("assistant");
                         let text = p.get("text").and_then(Value::as_str).unwrap_or("").trim();
                         if !text.is_empty() {
+                            let mut approved = false;
                             if role == "user"
                                 && let Some(dispatch) = state.coding_dispatch.get(&params.session_id)
                             {
-                                coding_dispatch::dispatch_user_speech(&dispatch, text, server_tx);
+                                dispatch.end_user_turn();
+                                approved =
+                                    coding_dispatch::dispatch_user_speech(&dispatch, text, server_tx);
+                                dispatch.end_user_turn();
                             }
-                            transcript_buf.lock().expect("transcript buf").push(role, text);
+                            if !approved {
+                                transcript_buf.lock().expect("transcript buf").push(role, text);
+                            }
                             let _ = server_tx.send(LiveServerEvent::Transcript {
                                 role: role.to_string(),
                                 text: text.to_string(),
@@ -1526,15 +1535,21 @@ async fn handle_oai_event(
                     .unwrap_or("")
                     .trim();
                 if !text.is_empty() && (role == "user" || role == "assistant") {
+                    let mut approved = false;
                     if role == "user"
                         && let Some(dispatch) = state.coding_dispatch.get(&params.session_id)
                     {
-                        coding_dispatch::dispatch_user_speech(&dispatch, text, server_tx);
+                        dispatch.end_user_turn();
+                        approved =
+                            coding_dispatch::dispatch_user_speech(&dispatch, text, server_tx);
+                        dispatch.end_user_turn();
                     }
-                    transcript_buf
-                        .lock()
-                        .expect("transcript buf")
-                        .push(role, text);
+                    if !approved {
+                        transcript_buf
+                            .lock()
+                            .expect("transcript buf")
+                            .push(role, text);
+                    }
                     let _ = server_tx
                         .send(LiveServerEvent::Transcript {
                             role: role.to_string(),

@@ -147,12 +147,18 @@ pub async fn handle_live_ws(
 struct DocumentSlot<'a> {
     state: &'a GatewayState,
     session_id: String,
+    doc_generation: u64,
+    dispatch_generation: Option<u64>,
 }
 
 impl Drop for DocumentSlot<'_> {
     fn drop(&mut self) {
-        self.state.session_documents.end(&self.session_id);
-        self.state.coding_dispatch.end(&self.session_id);
+        self.state
+            .session_documents
+            .end(&self.session_id, self.doc_generation);
+        if let Some(generation) = self.dispatch_generation {
+            self.state.coding_dispatch.end(&self.session_id, generation);
+        }
     }
 }
 
@@ -168,14 +174,17 @@ async fn run_live_bridge(
     socket: WebSocket,
 ) {
     // Documents the client attaches during the call live exactly as long as this bridge.
-    state
-        .session_documents
-        .begin(&session_id, &principal.subject, &principal.channel);
+    let doc_generation =
+        state
+            .session_documents
+            .begin(&session_id, &principal.subject, &principal.channel);
     // Only a logged-in web user on the allowlist gets coding dispatch; the slot's Drop ends it.
-    state.coding_dispatch.begin(&session_id, &principal);
+    let dispatch_generation = state.coding_dispatch.begin(&session_id, &principal);
     let _document_slot = DocumentSlot {
         state: &state,
         session_id: session_id.clone(),
+        doc_generation,
+        dispatch_generation,
     };
 
     let (mut ws_tx, mut ws_rx) = socket.split();

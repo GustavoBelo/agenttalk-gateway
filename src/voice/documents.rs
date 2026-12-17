@@ -535,22 +535,32 @@ impl SessionDocuments {
         })
     }
 
-    /// Opens the document slot of a live bridge. A new bridge for the same session starts clean.
-    pub fn begin(&self, session_id: &str, subject: &str, channel: &str) {
+    /// Opens the document slot of a live bridge and returns its monotonically increasing
+    /// generation ID. A new bridge for the same session starts clean.
+    pub fn begin(&self, session_id: &str, subject: &str, channel: &str) -> u64 {
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         self.lock().insert(
             session_id.to_string(),
             LiveDocuments {
-                generation: self.generation.fetch_add(1, Ordering::Relaxed) + 1,
+                generation,
                 subject: subject.to_string(),
                 channel: channel.to_string(),
                 ..Default::default()
             },
         );
+        generation
     }
 
-    /// Closes the slot and discards every document with it.
-    pub fn end(&self, session_id: &str) {
-        self.lock().remove(session_id);
+    /// Closes the slot and discards every document with it, only if the caller's `generation`
+    /// still owns the session (so a stale reconnecting bridge cannot wipe a newer bridge).
+    pub fn end(&self, session_id: &str, generation: u64) {
+        let mut guard = self.lock();
+        if guard
+            .get(session_id)
+            .is_some_and(|live| live.generation == generation)
+        {
+            guard.remove(session_id);
+        }
     }
 
     /// Fails unless a live bridge owns `session_id` for this exact principal.
@@ -774,5 +784,32 @@ mod tests {
         assert_eq!(binary.code, "document_not_text");
         let empty = extract_plain_text("  \n ".as_bytes(), 100).unwrap_err();
         assert_eq!(empty.code, "document_empty");
+    }
+
+    #[test]
+    fn stale_bridge_end_does_not_wipe_newer_generation() {
+        let docs = SessionDocuments::new(DocumentConfig::default());
+        let p = TokenPrincipal {
+            client_id: "web:alice".into(),
+            subject: "alice".into(),
+            display_name: None,
+            token: String::new(),
+            channel: "voice-web".into(),
+            agent: "assistant".into(),
+            scopes: Default::default(),
+            allowed_context_sources: vec![],
+            allowed_notify_subjects: vec![],
+        };
+        let gen1 = docs.begin("sess_1", "alice", "voice-web");
+        let gen2 = docs.begin("sess_1", "alice", "voice-web");
+        assert!(gen2 > gen1);
+
+        // Stale bridge dropping does not close the newer bridge's slot.
+        docs.end("sess_1", gen1);
+        assert!(docs.require_active("sess_1", &p).is_ok());
+
+        // Current bridge dropping closes the slot.
+        docs.end("sess_1", gen2);
+        assert!(docs.require_active("sess_1", &p).is_err());
     }
 }

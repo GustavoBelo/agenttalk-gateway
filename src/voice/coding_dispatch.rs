@@ -11,6 +11,7 @@
 //! user says is hashed and compared in constant time. The model has no tool that reaches stage 2.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -358,6 +359,15 @@ impl SessionDispatch {
         HearCheck::Nothing
     }
 
+    /// Marks the end of a user turn so the next utterance cannot fuse onto the end of the previous
+    /// word (for example `"ok"` followed by the magic phrase becoming `"ok<phrase>"`).
+    pub fn end_user_turn(&self) {
+        let mut state = self.state.lock().expect("coding state");
+        if !state.heard.is_empty() && !state.heard.ends_with(' ') {
+            state.heard.push(' ');
+        }
+    }
+
     /// Stage 2, step two: tells the webhook to run an approval `check_user` consumed.
     pub async fn execute(&self, approval: Approval) -> HearOutcome {
         let pending = approval.0;
@@ -405,7 +415,8 @@ impl SessionDispatch {
 /// bearer-token client, a text channel) simply has no dispatch capability to abuse.
 pub struct CodingDispatchRegistry {
     runtime: Option<Arc<Runtime>>,
-    sessions: Mutex<HashMap<String, Arc<SessionDispatch>>>,
+    sessions: Mutex<HashMap<String, (u64, Arc<SessionDispatch>)>>,
+    generation: AtomicU64,
 }
 
 impl CodingDispatchRegistry {
@@ -433,6 +444,7 @@ impl CodingDispatchRegistry {
         Self {
             runtime,
             sessions: Mutex::new(HashMap::new()),
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -441,11 +453,10 @@ impl CodingDispatchRegistry {
         principal.token.is_empty() && principal.client_id.starts_with("web:")
     }
 
-    /// Opens dispatch state for a voice session if the caller qualifies; returns whether it did.
-    pub fn begin(&self, session_id: &str, principal: &TokenPrincipal) -> bool {
-        let Some(runtime) = &self.runtime else {
-            return false;
-        };
+    /// Opens dispatch state for a voice session if the caller qualifies; returns a monotonically
+    /// increasing generation ID when opened so a stale bridge drop cannot clear a newer bridge.
+    pub fn begin(&self, session_id: &str, principal: &TokenPrincipal) -> Option<u64> {
+        let runtime = self.runtime.as_ref()?;
         if !Self::is_web_session(principal)
             || !runtime
                 .cfg
@@ -453,8 +464,9 @@ impl CodingDispatchRegistry {
                 .iter()
                 .any(|s| s == &principal.subject)
         {
-            return false;
+            return None;
         }
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         let dispatch = Arc::new(SessionDispatch {
             runtime: Arc::clone(runtime),
             subject: principal.subject.clone(),
@@ -463,8 +475,8 @@ impl CodingDispatchRegistry {
         self.sessions
             .lock()
             .expect("coding sessions")
-            .insert(session_id.to_string(), dispatch);
-        true
+            .insert(session_id.to_string(), (generation, dispatch));
+        Some(generation)
     }
 
     pub fn get(&self, session_id: &str) -> Option<Arc<SessionDispatch>> {
@@ -472,27 +484,34 @@ impl CodingDispatchRegistry {
             .lock()
             .expect("coding sessions")
             .get(session_id)
-            .cloned()
+            .map(|(_, d)| Arc::clone(d))
     }
 
-    pub fn end(&self, session_id: &str) {
-        self.sessions
-            .lock()
-            .expect("coding sessions")
-            .remove(session_id);
+    /// Closes the session's dispatch slot only if `generation` still owns it.
+    pub fn end(&self, session_id: &str, generation: u64) {
+        let mut guard = self.sessions.lock().expect("coding sessions");
+        if guard
+            .get(session_id)
+            .is_some_and(|(current, _)| *current == generation)
+        {
+            guard.remove(session_id);
+        }
     }
 }
 
 /// Routes one user transcript fragment through stage 2 and reports the result to the PWA.
 /// The consuming check runs inline (so fragments stay ordered); only the webhook call, which
 /// may take seconds, is spawned off the engine's event loop.
+///
+/// Returns `true` when the fragment matched and consumed a pending approval, so callers can omit
+/// the confirmation utterance from conversation context forwarded to backend agents.
 pub fn dispatch_user_speech(
     dispatch: &Arc<SessionDispatch>,
     fragment: &str,
     server_tx: &mpsc::Sender<LiveServerEvent>,
-) {
+) -> bool {
     match dispatch.check_user(fragment) {
-        HearCheck::Nothing => {}
+        HearCheck::Nothing => false,
         HearCheck::Expired(summary) => {
             let tx = server_tx.clone();
             tokio::spawn(async move {
@@ -500,6 +519,7 @@ pub fn dispatch_user_speech(
                     .send(LiveServerEvent::Meta(summary.event("coding.expired")))
                     .await;
             });
+            false
         }
         HearCheck::Approved(approval) => {
             let dispatch = Arc::clone(dispatch);
@@ -516,7 +536,17 @@ pub fn dispatch_user_speech(
                 };
                 let _ = tx.send(LiveServerEvent::Meta(event)).await;
             });
+            true
         }
+    }
+}
+
+/// Emits `coding.expired` to the PWA if a pending approval has outlived its TTL during silence.
+pub async fn check_expired(dispatch: &SessionDispatch, server_tx: &mpsc::Sender<LiveServerEvent>) {
+    if let Some(summary) = dispatch.take_expired() {
+        let _ = server_tx
+            .send(LiveServerEvent::Meta(summary.event("coding.expired")))
+            .await;
     }
 }
 
@@ -683,5 +713,68 @@ mod tests {
         );
         assert_eq!(parse_plan_marker("CODING_PLAN api | only title"), None);
         assert_eq!(parse_plan_marker("please CODING_PLAN a | b | c"), None);
+    }
+
+    fn test_registry() -> (CodingDispatchRegistry, TokenPrincipal) {
+        let cfg = CodingDispatchConfig {
+            enabled: true,
+            webhook_url: Some("https://hook.example.invalid/coding".into()),
+            hmac_secret: crate::config::SecretBytes(b"test-secret-0123456789".to_vec()),
+            magic_phrase_sha256: Some(phrase_sha256_hex("lua azul de cobre")),
+            allowed_projects: vec!["api".into()],
+            allowed_subjects: vec!["alice".into()],
+            approval_ttl_secs: 300,
+            ..CodingDispatchConfig::default()
+        };
+        let principal = TokenPrincipal {
+            client_id: "web:alice".into(),
+            subject: "alice".into(),
+            display_name: None,
+            token: String::new(),
+            channel: "voice-web".into(),
+            agent: "assistant".into(),
+            scopes: Default::default(),
+            allowed_context_sources: vec![],
+            allowed_notify_subjects: vec![],
+        };
+        (CodingDispatchRegistry::new(&cfg), principal)
+    }
+
+    #[test]
+    fn end_user_turn_separates_adjacent_utterances() {
+        let (reg, principal) = test_registry();
+        let _gen = reg.begin("sess_1", &principal).expect("dispatch enabled");
+        let dispatch = reg.get("sess_1").expect("dispatch present");
+        {
+            let mut st = dispatch.state.lock().expect("state");
+            st.pending = Some(Pending {
+                dispatch_id: "disp_1".into(),
+                project: "api".into(),
+                title: "Fix".into(),
+                prompt: "Do it".into(),
+                ttl_secs: 300,
+                expires_at: Instant::now() + Duration::from_secs(300),
+            });
+        }
+        assert!(matches!(dispatch.check_user("ok"), HearCheck::Nothing));
+        dispatch.end_user_turn();
+        assert!(matches!(
+            dispatch.check_user("lua azul de cobre"),
+            HearCheck::Approved(_)
+        ));
+    }
+
+    #[test]
+    fn stale_generation_end_preserves_newer_dispatch_slot() {
+        let (reg, principal) = test_registry();
+        let gen1 = reg.begin("sess_1", &principal).expect("gen1");
+        let gen2 = reg.begin("sess_1", &principal).expect("gen2");
+        assert!(gen2 > gen1);
+
+        reg.end("sess_1", gen1);
+        assert!(reg.get("sess_1").is_some());
+
+        reg.end("sess_1", gen2);
+        assert!(reg.get("sess_1").is_none());
     }
 }

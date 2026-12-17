@@ -260,13 +260,21 @@ async fn upload_pdf(base: &str, cookie: &str, session: &str, mode: &str) -> reqw
     .await
 }
 
-/// Logs in as Alice, opens a session and marks it as an active live call.
-async fn live_session(gw: &Gateway) -> (String, String) {
+/// Logs in as Alice, opens a session and marks it as an active live call, returning its
+/// document-slot generation.
+async fn live_session_with_gen(gw: &Gateway) -> (String, String, u64) {
     let alice = cookie(&gw.base, "alice", "alice-pass").await;
     let session = new_session(&gw.base, &alice).await;
-    gw.state
+    let generation = gw
+        .state
         .session_documents
         .begin(&session, "alice", "voice-web");
+    (alice, session, generation)
+}
+
+/// Logs in as Alice, opens a session and marks it as an active live call.
+async fn live_session(gw: &Gateway) -> (String, String) {
+    let (alice, session, _) = live_session_with_gen(gw).await;
     (alice, session)
 }
 
@@ -455,7 +463,7 @@ async fn size_type_and_file_count_limits_are_enforced() {
         ..DocumentConfig::default()
     }))
     .await;
-    let (alice, session) = live_session(&gw).await;
+    let (alice, session, generation) = live_session_with_gen(&gw).await;
 
     // Declared size is refused before the body is read.
     let resp = upload_txt(&gw.base, &alice, &session, &"a".repeat(65)).await;
@@ -516,7 +524,7 @@ async fn size_type_and_file_count_limits_are_enforced() {
     .await;
 
     // Hanging up discards the slot: the same session accepts nothing until a new call.
-    gw.state.session_documents.end(&session);
+    gw.state.session_documents.end(&session, generation);
     let resp = upload_txt(&gw.base, &alice, &session, "tres").await;
     expect_error(resp, StatusCode::CONFLICT, "no_active_voice_session").await;
 }
@@ -670,7 +678,7 @@ async fn an_upload_finishing_after_its_call_ended_cannot_touch_the_next_call() {
         .with_stub_tool(),
     )
     .await;
-    let (alice, session) = live_session(&gw).await;
+    let (alice, session, generation) = live_session_with_gen(&gw).await;
 
     // The slow stub keeps this upload in flight while the call is hung up and a new one starts.
     let (base, alice_clone, session_clone) = (gw.base.clone(), alice.clone(), session.clone());
@@ -680,8 +688,9 @@ async fn an_upload_finishing_after_its_call_ended_cannot_touch_the_next_call() {
             .status()
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
-    gw.state.session_documents.end(&session);
-    gw.state
+    gw.state.session_documents.end(&session, generation);
+    let _new_gen = gw
+        .state
         .session_documents
         .begin(&session, "alice", "voice-web");
 
@@ -735,7 +744,8 @@ async fn documents_reach_only_the_owning_session_and_only_a_completed_turn() {
     let (gw, _tmp) = spawn(Harness::new(DocumentConfig::default())).await;
     let session_a = new_session(&gw.base, &cookie(&gw.base, "alice", "alice-pass").await).await;
     let session_b = new_session(&gw.base, &cookie(&gw.base, "alice", "alice-pass").await).await;
-    gw.state
+    let gen_a = gw
+        .state
         .session_documents
         .begin(&session_a, "alice", "voice-web");
     gw.state
@@ -850,7 +860,7 @@ async fn documents_reach_only_the_owning_session_and_only_a_completed_turn() {
     );
 
     // Hanging up forgets everything.
-    gw.state.session_documents.end(&session_a);
+    gw.state.session_documents.end(&session_a, gen_a);
     assert!(
         docs.select_for_turn(&session_a, &alice, true)
             .docs
