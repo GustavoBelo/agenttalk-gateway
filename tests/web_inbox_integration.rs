@@ -328,3 +328,63 @@ async fn notify_delivers_an_encrypted_push_and_drops_expired_subscriptions() {
     assert_eq!(remaining.len(), 1);
     assert!(remaining[0].endpoint.contains("/live"));
 }
+
+/// The zero-dependency helper an agent runs to post into the inbox.
+#[tokio::test]
+async fn the_notify_helper_script_posts_cards() {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/agenttalk-notify.py");
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("python3 not found; skipping");
+        return;
+    }
+    let fx = spawn(opts()).await;
+    let alice = cookie(&fx.base, "alice", "alice-pass").await;
+    let base = fx.base.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("python3")
+            .args([
+                "-I",
+                script,
+                "Saia agora",
+                "--waze",
+                "Waze::-23.55,-46.63::Destino",
+                "--tel",
+                "Ligar::+55 11 99999-0000",
+                "--link",
+                "Detalhes::https://example.com/x",
+            ])
+            .env("AGENTTALK_URL", base)
+            .env("AGENTTALK_TOKEN", "tok-notify")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let msgs = messages(&fx.base, &alice).await;
+    assert_eq!(msgs.len(), 1);
+    let cards = msgs[0]["cards"].as_array().unwrap();
+    assert_eq!(cards.len(), 3);
+    assert_eq!(cards[0]["subtitle"], "Destino");
+    assert_eq!(cards[1]["url"], "tel:+551199999-0000");
+
+    let bad = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("python3")
+            .args(["-I", script, "x", "--link", "t::javascript:alert(1)"])
+            .env("AGENTTALK_URL", "http://127.0.0.1:1")
+            .env("AGENTTALK_TOKEN", "tok-notify")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!bad.status.success());
+}
