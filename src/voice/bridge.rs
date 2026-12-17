@@ -109,6 +109,14 @@ pub async fn handle_live_ws(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| state.config.voice.default_language.clone());
 
+    let speaker_name = principal
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&record.subject)
+        .to_string();
+
     let ws = ws.map_err(|_| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -122,6 +130,7 @@ pub async fn handle_live_ws(
             state,
             principal,
             session_id,
+            speaker_name,
             requested_engine,
             output_rate,
             language,
@@ -130,10 +139,12 @@ pub async fn handle_live_ws(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_live_bridge(
     state: Arc<GatewayState>,
     principal: TokenPrincipal,
     session_id: String,
+    speaker_name: String,
     requested_engine: String,
     output_sample_rate: u32,
     language: String,
@@ -227,6 +238,7 @@ async fn run_live_bridge(
             Arc::clone(&state),
             principal,
             &session_id,
+            &speaker_name,
             &requested_engine,
             output_sample_rate,
             &language,

@@ -49,6 +49,7 @@ pub fn build_voice_system_prompt(
     display_name: &str,
     language: &str,
     persona: Option<&str>,
+    speaker_name: Option<&str>,
 ) -> String {
     let name = if display_name.trim().is_empty() {
         "Assistant"
@@ -62,6 +63,13 @@ pub fn build_voice_system_prompt(
          You are the real-time voice front-end; the backend agent {name} handles real work, \
          memory, files, tools, and reasoning."
     ));
+
+    if let Some(speaker) = speaker_name.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(format!(
+            "SPEAKER IDENTITY:\nThe authenticated speaker in this voice session is {speaker}. \
+             Address them appropriately and keep their personal context distinct from other household members."
+        ));
+    }
 
     if let Some(p) = persona.map(str::trim).filter(|s| !s.is_empty()) {
         let clipped: String = p.chars().take(800).collect();
@@ -396,6 +404,49 @@ impl DelegationOutcome {
     }
 }
 
+/// Builds the voice-delegation user payload including live-voice note, authenticated speaker
+/// identity (`display_name` when present, falling back to `subject`), and optional recent spoken context.
+pub fn build_delegation_input(
+    speaker_display_name: Option<&str>,
+    subject: &str,
+    request_text: &str,
+    recent_context: Option<&str>,
+    language: &str,
+) -> String {
+    let mut parts = vec![voice_live_turn_note(language).to_string()];
+
+    let clean_subject = subject.trim();
+    let clean_display = speaker_display_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let speaker_label = match (clean_display, clean_subject) {
+        (Some(name), subj) if !subj.is_empty() && !name.eq_ignore_ascii_case(subj) => {
+            Some(format!("{name} (subject: {subj})"))
+        }
+        (Some(name), _) => Some(name.to_string()),
+        (None, subj) if !subj.is_empty() => Some(subj.to_string()),
+        (None, _) => None,
+    };
+    if let Some(label) = speaker_label {
+        let speaker_note = if is_portuguese(language) {
+            format!(
+                "[Falante autenticado: {label}. Trate o falante de forma adequada e mantenha seu contexto pessoal distinto de outros membros.]"
+            )
+        } else {
+            format!(
+                "[Authenticated speaker: {label}. Address the speaker appropriately and keep their personal context distinct from other household members.]"
+            )
+        };
+        parts.push(speaker_note);
+    }
+
+    if let Some(ctx) = recent_context.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(ctx.to_string());
+    }
+    parts.push(request_text.trim().to_string());
+    parts.join("\n\n")
+}
+
 /// Executes an authorized delegated turn against the session's configured AgentAdapter.
 /// Enforces session ownership, `personal:read` scope, single-flight turn locking,
 /// and immediate cancellation via `cancel`.
@@ -482,12 +533,13 @@ pub async fn execute_delegation(
     };
 
     let agent_cfg = &state.config.agents[&record.agent];
-    let mut user_payload_parts = vec![voice_live_turn_note(language).to_string()];
-    if let Some(ctx) = recent_context.map(str::trim).filter(|s| !s.is_empty()) {
-        user_payload_parts.push(ctx.to_string());
-    }
-    user_payload_parts.push(trimmed.to_string());
-    let composed_input = user_payload_parts.join("\n\n");
+    let composed_input = build_delegation_input(
+        principal.display_name.as_deref(),
+        &record.subject,
+        trimmed,
+        recent_context,
+        language,
+    );
 
     let prompt = build_adapter_prompt(
         &composed_input,

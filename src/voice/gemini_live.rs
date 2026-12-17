@@ -37,6 +37,7 @@ pub struct GeminiLiveParams {
     pub output_sample_rate: u32,
     pub voice_name: String,
     pub display_name: String,
+    pub speaker_name: Option<String>,
     pub persona: Option<String>,
 }
 
@@ -49,6 +50,7 @@ struct CompletedToolCall {
 fn build_setup_payload(
     state: &GatewayState,
     params: &GeminiLiveParams,
+    speaker_name: &str,
     resumption_handle: Option<&str>,
 ) -> Value {
     let gemini_cfg = &state.config.voice.gemini;
@@ -61,6 +63,7 @@ fn build_setup_payload(
         &params.display_name,
         &params.language,
         params.persona.as_deref(),
+        Some(speaker_name),
     );
 
     let mut session_resumption = json!({});
@@ -467,7 +470,13 @@ pub async fn run_gemini_live_session_with_timing(
         };
 
         let (mut ws_write, mut ws_read) = ws_stream.split();
-        let setup_msg = build_setup_payload(&state, &params, resumption_handle.as_deref());
+        let speaker = params
+            .speaker_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| principal.speaker_label());
+        let setup_msg = build_setup_payload(&state, &params, speaker, resumption_handle.as_deref());
         if ws_write
             .send(WsMessage::Text(setup_msg.to_string().into()))
             .await

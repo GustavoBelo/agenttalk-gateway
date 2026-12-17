@@ -159,6 +159,7 @@ fn params(session: &str) -> GeminiLiveParams {
         output_sample_rate: 24_000,
         voice_name: "Charon".into(),
         display_name: "Assistant".into(),
+        speaker_name: None,
         persona: None,
     }
 }

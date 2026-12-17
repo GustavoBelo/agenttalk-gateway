@@ -15,8 +15,8 @@ use agenttalk_gateway::config::{
 use agenttalk_gateway::policy::Sensitivity;
 use agenttalk_gateway::server::GatewayState;
 use agenttalk_gateway::voice::delegation::{
-    DelegationOutcome, TranscriptRingBuffer, build_voice_system_prompt, execute_delegation,
-    is_junk_delegation, plain_for_voice,
+    DelegationOutcome, TranscriptRingBuffer, build_delegation_input, build_voice_system_prompt,
+    execute_delegation, is_junk_delegation, plain_for_voice,
 };
 
 #[test]
@@ -76,11 +76,34 @@ fn transcript_ring_buffer_bounds_size_and_builds_codex_initial_items() {
 
 #[test]
 fn voice_system_prompt_contains_policy_and_identity() {
-    let prompt = build_voice_system_prompt("Assistant", "pt-BR", Some("Calm and direct."));
+    let prompt = build_voice_system_prompt(
+        "Assistant",
+        "pt-BR",
+        Some("Calm and direct."),
+        Some("Alice"),
+    );
     assert!(prompt.contains("Assistant"));
     assert!(prompt.contains("VOICE DELEGATION POLICY"));
     assert!(prompt.contains("Calm and direct."));
+    assert!(prompt.contains("authenticated speaker in this voice session is Alice"));
     assert!(prompt.len() < 2500);
+}
+
+#[test]
+fn delegation_input_includes_speaker_display_name_and_subject_fallback() {
+    let with_name = build_delegation_input(
+        Some("Alice Silva"),
+        "alice",
+        "Qual minha agenda hoje?",
+        None,
+        "pt-BR",
+    );
+    assert!(with_name.contains("Falante autenticado: Alice Silva (subject: alice)"));
+    assert!(with_name.contains("Qual minha agenda hoje?"));
+
+    let fallback_subject = build_delegation_input(None, "bob", "Check my schedule", None, "en-US");
+    assert!(fallback_subject.contains("Authenticated speaker: bob"));
+    assert!(!fallback_subject.contains("(subject:"));
 }
 
 fn build_state(mock_delay_ms: u64) -> (Arc<GatewayState>, TokenPrincipal, TokenPrincipal, TempDir) {

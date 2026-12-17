@@ -234,6 +234,7 @@ fn start(state: &Arc<GatewayState>, timing: CodexLiveTiming) -> Session {
         output_sample_rate: 24_000,
         voice_name: "cove".into(),
         display_name: "Assistant".into(),
+        speaker_name: None,
         persona: None,
     };
     let join = tokio::spawn(async move {

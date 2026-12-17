@@ -274,6 +274,7 @@ for line in sys.stdin:
         output_sample_rate: 24_000,
         voice_name: "cove".into(),
         display_name: "Assistant".into(),
+        speaker_name: None,
         persona: None,
     };
 
@@ -459,6 +460,7 @@ for line in sys.stdin:
             output_sample_rate: 24_000,
             voice_name: "cove".into(),
             display_name: "Assistant".into(),
+            speaker_name: None,
             persona: None,
         },
         &mut client_rx,
@@ -547,6 +549,7 @@ for line in sys.stdin:
             output_sample_rate: 24_000,
             voice_name: "cove".into(),
             display_name: "Assistant".into(),
+            speaker_name: None,
             persona: None,
         },
         &mut client_rx,

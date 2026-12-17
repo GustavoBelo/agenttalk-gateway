@@ -56,6 +56,7 @@ pub struct CodexLiveParams {
     pub output_sample_rate: u32,
     pub voice_name: String,
     pub display_name: String,
+    pub speaker_name: Option<String>,
     pub persona: Option<String>,
 }
 
@@ -982,10 +983,17 @@ pub async fn run_codex_live_session_with_timing(
         None => json!({ "type": "websocket" }),
     };
 
+    let speaker = params
+        .speaker_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| principal.speaker_label());
     let system_prompt = build_voice_system_prompt(
         &params.display_name,
         &params.language,
         params.persona.as_deref(),
+        Some(speaker),
     );
     let skip_instr = if is_portuguese(&params.language) {
         AGENT_INSTR_SKIP_PT

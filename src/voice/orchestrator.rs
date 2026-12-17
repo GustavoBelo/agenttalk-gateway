@@ -81,12 +81,18 @@ impl EngineOrchestrator {
         state: Arc<GatewayState>,
         principal: TokenPrincipal,
         session_id: &str,
+        speaker_name: &str,
         initial_engine: &str,
         output_sample_rate: u32,
         language: &str,
         client_rx: &mut mpsc::Receiver<LiveClientEvent>,
         server_tx: &mpsc::Sender<LiveServerEvent>,
     ) {
+        let speaker_label = if speaker_name.trim().is_empty() {
+            principal.speaker_label().to_string()
+        } else {
+            speaker_name.trim().to_string()
+        };
         let transcript_buf = Arc::new(Mutex::new(TranscriptRingBuffer::new(6)));
         let mut requested = initial_engine.trim().to_ascii_lowercase();
         let mut last_engine_label = "none".to_string();
@@ -225,6 +231,7 @@ impl EngineOrchestrator {
                                 output_sample_rate,
                                 voice_name: gemini_voice.clone(),
                                 display_name: display_name.clone(),
+                                speaker_name: Some(speaker_label.clone()),
                                 persona: agent_cfg.voice.system_persona.clone(),
                             };
 
@@ -314,6 +321,7 @@ impl EngineOrchestrator {
                             output_sample_rate,
                             voice_name: codex_voice.clone(),
                             display_name: display_name.clone(),
+                            speaker_name: Some(speaker_label.clone()),
                             persona: agent_cfg.voice.system_persona.clone(),
                         };
 
