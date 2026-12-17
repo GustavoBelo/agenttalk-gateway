@@ -37,6 +37,7 @@
   let micSource = null;
   let micNode = null;
   let wakeLock = null;
+  let wakeLockPending = false;
   let micMuted = false;
   let soundMuted = false;
   let playHead = 0;
@@ -366,13 +367,15 @@
   // Keeps the screen on during a call. The browser drops the lock whenever the page is hidden,
   // so it is re-requested from the visibilitychange handler below.
   async function requestWakeLock() {
-    if (!navigator.wakeLock || wakeLock || !connected) return;
+    if (!navigator.wakeLock || wakeLock || wakeLockPending || !connected) return;
+    wakeLockPending = true;
     try {
       const lock = await navigator.wakeLock.request('screen');
       if (!connected) { lock.release().catch(() => {}); return; }
       wakeLock = lock;
       lock.addEventListener('release', () => { if (wakeLock === lock) wakeLock = null; });
     } catch (_) { /* optional: denied or unsupported */ }
+    finally { wakeLockPending = false; }
   }
 
   function cleanup() {
@@ -696,7 +699,8 @@
   els['msg-form'].addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const text = els['msg-input'].value.trim();
-    if (!text || sending) return;
+    if (!text || sending || !me) return;
+    const owner = me;
     sending = true;
     els['msg-send'].disabled = true;
     els['msg-input'].value = '';
@@ -711,6 +715,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text }),
       });
+      if (owner !== me) return;
       els['msg-list'].querySelectorAll('.local, .pending').forEach((n) => n.remove());
       if (r.status === 401) { stopInbox(); me = null; show('login'); return; }
       if (!r.ok) {
@@ -723,13 +728,14 @@
         addMessages([r.body.user, r.body.reply]);
       }
     } catch (_) {
+      if (owner !== me) return;
       els['msg-list'].querySelectorAll('.local, .pending').forEach((n) => n.remove());
       els['msg-input'].value = text;
       els['msg-list'].appendChild(renderMessage({ role: 'assistant', body: 'Sem conexão com o servidor.' }, 'pending'));
     } finally {
       sending = false;
       els['msg-send'].disabled = false;
-      scrollMessages();
+      if (owner === me) scrollMessages();
     }
   });
 

@@ -6,7 +6,14 @@ self.addEventListener('fetch', () => {});
 
 // Same-origin paths only: a push payload must never be able to open an arbitrary site.
 function safeTarget(raw) {
-  return typeof raw === 'string' && raw.startsWith('/') && !raw.startsWith('//') ? raw : '/?tab=messages';
+  if (typeof raw !== 'string' || !raw.trim()) return '/?tab=messages';
+  try {
+    const url = new URL(raw, self.location.origin);
+    if (url.origin === self.location.origin) {
+      return url.pathname + url.search + url.hash;
+    }
+  } catch (_) { /* invalid URL */ }
+  return '/?tab=messages';
 }
 
 self.addEventListener('push', (event) => {

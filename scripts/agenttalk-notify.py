@@ -73,7 +73,14 @@ def notify(
     secret = token or os.environ.get("AGENTTALK_TOKEN", "")
     if not base or not secret:
         raise RuntimeError("set AGENTTALK_URL and AGENTTALK_TOKEN")
-    if not base.startswith(("https://", "http://localhost", "http://127.0.0.1")):
+    parsed = urllib.parse.urlparse(base)
+    if parsed.scheme == "https":
+        valid_url = bool(parsed.hostname)
+    elif parsed.scheme == "http":
+        valid_url = parsed.hostname in ("localhost", "127.0.0.1", "::1")
+    else:
+        valid_url = False
+    if not valid_url or parsed.username or parsed.password:
         raise RuntimeError("AGENTTALK_URL must be https:// (http only for localhost)")
     body: dict = {"text": text}
     if cards:

@@ -399,4 +399,19 @@ async fn the_notify_helper_script_posts_cards() {
     .await
     .unwrap();
     assert!(!bad.status.success());
+
+    let spoofed_host = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("python3")
+            .args(["-I", script, "x"])
+            .env("AGENTTALK_URL", "http://localhost.evil.example")
+            .env("AGENTTALK_TOKEN", "tok-notify")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!spoofed_host.status.success());
+    assert!(
+        String::from_utf8_lossy(&spoofed_host.stderr).contains("AGENTTALK_URL must be https://")
+    );
 }
