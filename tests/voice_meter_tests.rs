@@ -11,10 +11,10 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 
 use agenttalk_gateway::config::{
-    AdapterKind, AgentConfig, AgentVoiceConfig, AiStudioBackendConfig, CodexLiveConfig,
-    CodexTransport, GatewayConfig, GeminiBackendKind, GeminiPricingConfig, GeminiVoiceConfig,
-    HermesTransport, ServerConfig, SpendBudgetConfig, SpendPeriod, TokenPrincipal,
-    VertexBackendConfig, VoiceConfig, VoiceEngineId, WebConfig, load_config,
+    AdapterKind, AgentConfig, AgentModelsConfig, AgentVoiceConfig, AiStudioBackendConfig,
+    CodexLiveConfig, CodexTransport, GatewayConfig, GeminiBackendKind, GeminiPricingConfig,
+    GeminiVoiceConfig, HermesTransport, ServerConfig, SpendBudgetConfig, SpendPeriod,
+    TokenPrincipal, VertexBackendConfig, VoiceConfig, VoiceEngineId, WebConfig, load_config,
 };
 use agenttalk_gateway::server::{GatewayState, build_router};
 use agenttalk_gateway::voice::meter::{
@@ -529,6 +529,7 @@ async fn voice_status_endpoint_requires_auth_and_never_leaks_secrets() {
             api_key: String::new(),
             supports_interrupt: true,
             mock_delay_ms: 0,
+            models: AgentModelsConfig::default(),
             voice: AgentVoiceConfig {
                 display_name: Some("Assistant".into()),
                 allow_cloud_personal: true,

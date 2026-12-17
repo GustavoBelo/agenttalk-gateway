@@ -14,7 +14,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::adapters::{TurnEvent, TurnRequest};
 use crate::auth::{require_session_ownership, validate_shared_context_channels};
-use crate::config::TokenPrincipal;
+use crate::config::{DelegationDepth, TokenPrincipal};
 use crate::policy::{Sensitivity, authorize_turn_intent, build_adapter_prompt};
 use crate::server::GatewayState;
 use crate::store::{TurnInsert, random_id};
@@ -522,7 +522,8 @@ pub fn build_delegation_input_with_documents(
 /// and immediate cancellation via `cancel`.
 ///
 /// Documents attached during the live call ride along as untrusted data: those no completed
-/// turn has carried yet, plus all of them when `with_documents` is set.
+/// turn has carried yet, plus all of them when `with_documents` is set. `depth` selects the
+/// backend model: only work the voice model judged "deep" gets the stronger one.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_delegation(
     state: Arc<GatewayState>,
@@ -535,6 +536,7 @@ pub async fn execute_delegation(
     cancel: CancellationToken,
     events_tx: Option<mpsc::Sender<TurnEvent>>,
     with_documents: bool,
+    depth: DelegationDepth,
 ) -> DelegationOutcome {
     let trimmed = request_text.trim();
     if trimmed.is_empty() {
@@ -659,6 +661,7 @@ pub async fn execute_delegation(
         sensitivity,
         backend_session_id: record.backend_session_id.clone(),
         timeout_seconds: state.config.server.turn_timeout_seconds,
+        depth,
     };
 
     let started = Instant::now();

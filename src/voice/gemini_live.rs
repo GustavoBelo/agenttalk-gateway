@@ -18,7 +18,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{GeminiBackendKind, TokenPrincipal, VoiceEngineId};
+use crate::config::{DelegationDepth, GeminiBackendKind, TokenPrincipal, VoiceEngineId};
 use crate::server::GatewayState;
 use crate::voice::delegation::{
     TranscriptRingBuffer, build_voice_system_prompt, execute_delegation,
@@ -95,7 +95,7 @@ fn build_setup_payload(
         "tools": [{
             "functionDeclarations": [{
                 "name": "delegate_to_hermes",
-                "description": "Delegate real user requests, lookups, actions, memory/file/calendar queries, or reasoning tasks to the backend agent.",
+                "description": "Delegate real user requests, lookups, actions, memory/file/calendar queries, or reasoning tasks to the backend agent. Choose depth \"deep\" only for multi-step planning, long analysis or hard reasoning; use \"quick\" (the default) for lookups, simple actions and CRUD such as adding an item to an inventory.",
                 "behavior": "NON_BLOCKING",
                 "parameters": {
                     "type": "OBJECT",
@@ -118,6 +118,11 @@ fn build_setup_payload(
                             "description": "Set true whenever the user refers to a document they attached \
                                 from the app during this call (to read, summarize, compare or \
                                 extract from it). Only the backend agent receives the document text."
+                        },
+                        "depth": {
+                            "type": "STRING",
+                            "enum": ["quick", "deep"],
+                            "description": "How much work the request needs. 'deep' only for multi-step planning, long analysis or hard reasoning; 'quick' (default) for lookups, simple actions and CRUD such as adding an item to an inventory."
                         }
                     },
                     "required": ["request"]
@@ -901,6 +906,9 @@ pub async fn run_gemini_live_session_with_timing(
                                 .get("with_documents")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false);
+                            let depth = DelegationDepth::parse(
+                                args.get("depth").and_then(Value::as_str).unwrap_or("quick"),
+                            );
 
                             let recent_ctx = explicit_ctx.or_else(|| {
                                 transcript_buf
@@ -935,6 +943,7 @@ pub async fn run_gemini_live_session_with_timing(
                                     cancel,
                                     None,
                                     with_documents,
+                                    depth,
                                 )
                                 .await;
                                 let result_text = outcome.to_voice_response_text(&lang);

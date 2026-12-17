@@ -9,7 +9,18 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Scopes a `[[tokens]]` entry may hold.
 pub const VALID_SCOPES: &[&str] = &[
+    "session:chat",
+    "session:interrupt",
+    "personal:read",
+    "context:share",
+    "notify:send",
+];
+
+/// Scopes a `[[web_users]]` entry may hold. `notify:send` is deliberately absent: `/v1/notify`
+/// only accepts bearer tokens, so a cookie session could never use it.
+pub const VALID_WEB_USER_SCOPES: &[&str] = &[
     "session:chat",
     "session:interrupt",
     "personal:read",
@@ -537,6 +548,38 @@ pub struct AgentVoiceConfig {
     pub system_persona: Option<String>,
 }
 
+/// How much work a delegated request needs, which picks the backend model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DelegationDepth {
+    /// Lookups, simple actions and CRUD.
+    #[default]
+    Quick,
+    /// Multi-step planning, long analysis or hard reasoning.
+    Deep,
+}
+
+impl DelegationDepth {
+    /// Anything but an explicit "deep" is quick, so a malformed argument never upgrades a call
+    /// to the more expensive model.
+    pub fn parse(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("deep") {
+            Self::Deep
+        } else {
+            Self::Quick
+        }
+    }
+}
+
+/// Per-depth backend model and reasoning effort for one agent (`[agents.<name>.models]`).
+/// Every field is optional; an unset one falls back to the agent's own `model` / `reasoning`.
+#[derive(Debug, Clone, Default)]
+pub struct AgentModelsConfig {
+    pub quick: Option<String>,
+    pub deep: Option<String>,
+    pub quick_reasoning: Option<String>,
+    pub deep_reasoning: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     pub name: String,
@@ -551,12 +594,35 @@ pub struct AgentConfig {
     pub read_only_guardrail: bool,
     pub reasoning: String,
     pub model: String,
+    pub models: AgentModelsConfig,
     pub base_url: String,
     pub api_key_env: String,
     pub api_key: String,
     pub supports_interrupt: bool,
     pub mock_delay_ms: u64,
     pub voice: AgentVoiceConfig,
+}
+
+impl AgentConfig {
+    /// Backend model for a delegation depth. Empty means the backend's own default.
+    pub fn model_for(&self, depth: DelegationDepth) -> &str {
+        let override_model = match depth {
+            DelegationDepth::Quick => &self.models.quick,
+            DelegationDepth::Deep => &self.models.deep,
+        };
+        override_model.as_deref().unwrap_or(self.model.as_str())
+    }
+
+    /// Reasoning effort for a delegation depth. Empty means the backend's own default.
+    pub fn reasoning_for(&self, depth: DelegationDepth) -> &str {
+        let override_reasoning = match depth {
+            DelegationDepth::Quick => &self.models.quick_reasoning,
+            DelegationDepth::Deep => &self.models.deep_reasoning,
+        };
+        override_reasoning
+            .as_deref()
+            .unwrap_or(self.reasoning.as_str())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -837,6 +903,15 @@ struct RawAgentConfig {
     supports_interrupt: Option<bool>,
     mock_delay_ms: Option<u64>,
     voice: Option<RawAgentVoiceConfig>,
+    models: Option<RawAgentModelsConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawAgentModelsConfig {
+    quick: Option<String>,
+    deep: Option<String>,
+    quick_reasoning: Option<String>,
+    deep_reasoning: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -873,6 +948,21 @@ fn clean_list(items: Vec<String>) -> Vec<String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+fn parse_agent_models(raw: Option<RawAgentModelsConfig>) -> AgentModelsConfig {
+    fn clean(value: Option<String>) -> Option<String> {
+        value
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+    let raw = raw.unwrap_or_default();
+    AgentModelsConfig {
+        quick: clean(raw.quick),
+        deep: clean(raw.deep),
+        quick_reasoning: clean(raw.quick_reasoning),
+        deep_reasoning: clean(raw.deep_reasoning),
+    }
 }
 
 pub fn expand_tilde(raw: &str) -> PathBuf {
@@ -1648,6 +1738,7 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<GatewayConfig, ConfigError>
                 read_only_guardrail: entry.read_only_guardrail.unwrap_or(true),
                 reasoning: entry.reasoning.unwrap_or_default().trim().to_string(),
                 model: entry.model.unwrap_or_default().trim().to_string(),
+                models: parse_agent_models(entry.models),
                 base_url: entry
                     .base_url
                     .unwrap_or_default()
@@ -1793,7 +1884,7 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<GatewayConfig, ConfigError>
             .unwrap_or_else(|| vec!["session:chat".into(), "personal:read".into()]);
         let mut scopes = BTreeSet::new();
         for scope in clean_list(raw_scopes) {
-            if !VALID_SCOPES.contains(&scope.as_str()) {
+            if !VALID_WEB_USER_SCOPES.contains(&scope.as_str()) {
                 return Err(ConfigError::Validation(format!(
                     "Unknown scope '{scope}' for web user '{username}'"
                 )));
@@ -2121,6 +2212,61 @@ agent = "assistant"
                 .unwrap_err()
                 .to_string()
                 .contains("requires web.enabled")
+        );
+    }
+
+    #[test]
+    fn agent_models_parse_per_depth_and_fall_back_to_the_agent_defaults() {
+        let (_tmp, path) = write_cfg(
+            "[agents.planner]\nadapter = \"mock\"\nmodel = \"agent-default\"\nreasoning = \"medium\"\n\
+             [agents.planner.models]\nquick = \"fast-model\"\ndeep = \"strong-model\"\n\
+             quick_reasoning = \"low\"\n",
+        );
+        let cfg = load_config(&path).unwrap();
+        let plain = &cfg.agents["assistant"];
+        assert_eq!(plain.model_for(DelegationDepth::Quick), "");
+        assert_eq!(plain.reasoning_for(DelegationDepth::Deep), "");
+
+        let planner = &cfg.agents["planner"];
+        assert_eq!(planner.model_for(DelegationDepth::Quick), "fast-model");
+        assert_eq!(planner.reasoning_for(DelegationDepth::Quick), "low");
+        assert_eq!(planner.model_for(DelegationDepth::Deep), "strong-model");
+        // deep_reasoning is unset, so the agent's own effort applies.
+        assert_eq!(planner.reasoning_for(DelegationDepth::Deep), "medium");
+
+        assert_eq!(DelegationDepth::parse("deep"), DelegationDepth::Deep);
+        assert_eq!(DelegationDepth::parse(" Deep "), DelegationDepth::Deep);
+        assert_eq!(DelegationDepth::parse("quick"), DelegationDepth::Quick);
+        assert_eq!(DelegationDepth::parse("thorough"), DelegationDepth::Quick);
+    }
+
+    #[test]
+    fn notify_scope_is_token_only() {
+        let hash = crate::auth::hash_password("secret").unwrap();
+        let (_tmp, ok) = write_cfg(
+            "[[tokens]]\nclient_id = \"notifier\"\nsubject = \"home\"\ntoken = \"tok-n\"\n\
+             channel = \"automation\"\nagent = \"assistant\"\nscopes = [\"notify:send\"]\n",
+        );
+        let cfg = load_config(&ok).unwrap();
+        let notifier = cfg
+            .tokens
+            .iter()
+            .find(|t| t.client_id == "notifier")
+            .expect("notifier token");
+        assert_eq!(
+            notifier.scopes.iter().collect::<Vec<_>>(),
+            vec!["notify:send"]
+        );
+
+        let (_t2, bad) = write_cfg(&format!(
+            "[[web_users]]\nusername = \"alice\"\ndisplay_name = \"Alice\"\npassword_hash = \"{hash}\"\n\
+             subject = \"alice\"\nagent = \"assistant\"\nscopes = [\"session:chat\", \"notify:send\"]\n"
+        ));
+        assert!(
+            load_config(&bad)
+                .unwrap_err()
+                .to_string()
+                .contains("notify:send")
         );
     }
 }

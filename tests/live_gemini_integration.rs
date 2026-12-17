@@ -21,9 +21,10 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::{accept_hdr_async, connect_async};
 
 use agenttalk_gateway::config::{
-    AdapterKind, AgentConfig, AgentVoiceConfig, AiStudioBackendConfig, GatewayConfig,
-    GeminiBackendKind, GeminiPricingConfig, GeminiVoiceConfig, HermesTransport, ServerConfig,
-    SpendBudgetConfig, SpendPeriod, TokenPrincipal, VertexBackendConfig, VoiceConfig, WebConfig,
+    AdapterKind, AgentConfig, AgentModelsConfig, AgentVoiceConfig, AiStudioBackendConfig,
+    GatewayConfig, GeminiBackendKind, GeminiPricingConfig, GeminiVoiceConfig, HermesTransport,
+    ServerConfig, SpendBudgetConfig, SpendPeriod, TokenPrincipal, VertexBackendConfig, VoiceConfig,
+    WebConfig,
 };
 use agenttalk_gateway::server::{GatewayState, build_router};
 use agenttalk_gateway::voice::gcp_auth::GcpTokenProvider;
@@ -51,6 +52,7 @@ fn build_test_gateway(tmp: &TempDir, voice: VoiceConfig, mock_delay_ms: u64) -> 
             api_key: String::new(),
             supports_interrupt: true,
             mock_delay_ms,
+            models: AgentModelsConfig::default(),
             voice: AgentVoiceConfig {
                 display_name: Some("Assistant".into()),
                 allow_cloud_personal: true,

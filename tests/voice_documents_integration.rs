@@ -16,8 +16,9 @@ use tokio_util::sync::CancellationToken;
 
 use agenttalk_gateway::auth::hash_password;
 use agenttalk_gateway::config::{
-    AdapterKind, AgentConfig, AgentVoiceConfig, DocumentConfig, GatewayConfig, HermesTransport,
-    ServerConfig, TokenPrincipal, VoiceConfig, WebConfig, WebUserConfig,
+    AdapterKind, AgentConfig, AgentModelsConfig, AgentVoiceConfig, DelegationDepth, DocumentConfig,
+    GatewayConfig, HermesTransport, ServerConfig, TokenPrincipal, VoiceConfig, WebConfig,
+    WebUserConfig,
 };
 use agenttalk_gateway::server::{GatewayState, build_router};
 use agenttalk_gateway::voice::delegation::{
@@ -141,6 +142,7 @@ async fn spawn(harness: Harness) -> (Gateway, TempDir) {
             api_key: String::new(),
             supports_interrupt: true,
             mock_delay_ms: harness.mock_delay_ms,
+            models: AgentModelsConfig::default(),
             voice: AgentVoiceConfig::default(),
         },
     );
@@ -722,6 +724,7 @@ async fn delegate(gw: &Gateway, session: &str, with_documents: bool) -> Delegati
         CancellationToken::new(),
         None,
         with_documents,
+        DelegationDepth::Quick,
     )
     .await
 }
@@ -832,6 +835,7 @@ async fn documents_reach_only_the_owning_session_and_only_a_completed_turn() {
         cancel,
         None,
         false,
+        DelegationDepth::Quick,
     )
     .await;
     assert!(matches!(outcome, DelegationOutcome::Interrupted { .. }));

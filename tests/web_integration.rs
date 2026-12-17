@@ -9,8 +9,8 @@ use tokio::net::TcpListener;
 
 use agenttalk_gateway::auth::hash_password;
 use agenttalk_gateway::config::{
-    AdapterKind, AgentConfig, AgentVoiceConfig, GatewayConfig, HermesTransport, ServerConfig,
-    VoiceConfig, WebConfig, WebUserConfig,
+    AdapterKind, AgentConfig, AgentModelsConfig, AgentVoiceConfig, GatewayConfig, HermesTransport,
+    ServerConfig, VoiceConfig, WebConfig, WebUserConfig,
 };
 use agenttalk_gateway::server::{GatewayState, build_router};
 
@@ -53,6 +53,7 @@ async fn spawn(web: WebConfig) -> (String, TempDir) {
             api_key: String::new(),
             supports_interrupt: true,
             mock_delay_ms: 0,
+            models: AgentModelsConfig::default(),
             voice: AgentVoiceConfig::default(),
         },
     );

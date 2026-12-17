@@ -72,13 +72,16 @@ impl HermesAdapter {
             args.push("-t".into());
             args.push(toolsets.join(","));
         }
-        if !self.config.reasoning.is_empty() {
+        // Model-by-need: a "deep" delegation gets the stronger model when one is configured.
+        let reasoning = self.config.reasoning_for(request.depth);
+        if !reasoning.is_empty() {
             args.push("--reasoning".into());
-            args.push(self.config.reasoning.clone());
+            args.push(reasoning.to_string());
         }
-        if !self.config.model.is_empty() {
+        let model = self.config.model_for(request.depth);
+        if !model.is_empty() {
             args.push("-m".into());
-            args.push(self.config.model.clone());
+            args.push(model.to_string());
         }
 
         if !self.config.ssh_host.is_empty() {
@@ -345,8 +348,9 @@ impl HermesAdapter {
             "messages": [{ "role": "user", "content": request.prompt }],
             "stream": false,
         });
-        if !self.config.model.is_empty() {
-            body["model"] = json!(self.config.model);
+        let model = self.config.model_for(request.depth);
+        if !model.is_empty() {
+            body["model"] = json!(model);
         }
 
         let resp = req

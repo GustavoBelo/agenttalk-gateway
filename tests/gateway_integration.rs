@@ -19,8 +19,8 @@ use agenttalk_gateway::auth::{
     validate_shared_context_channels,
 };
 use agenttalk_gateway::config::{
-    AdapterKind, AgentConfig, AgentVoiceConfig, GatewayConfig, HermesTransport, ServerConfig,
-    TokenPrincipal, VoiceConfig, WebConfig,
+    AdapterKind, AgentConfig, AgentModelsConfig, AgentVoiceConfig, DelegationDepth, GatewayConfig,
+    HermesTransport, ServerConfig, TokenPrincipal, VoiceConfig, WebConfig,
 };
 use agenttalk_gateway::policy::{
     Sensitivity, authorize_turn_intent, build_adapter_prompt, is_personal_query,
@@ -50,6 +50,7 @@ fn mock_agent(name: &str, supports_interrupt: bool, mock_delay_ms: u64) -> Agent
         api_key: String::new(),
         supports_interrupt,
         mock_delay_ms,
+        models: AgentModelsConfig::default(),
         voice: AgentVoiceConfig::default(),
     }
 }
@@ -511,6 +512,79 @@ async fn http_contract_open_resume_personal_refusal_sse_and_interrupt() {
     server_task.abort();
 }
 
+fn agent_with_models(models: AgentModelsConfig) -> AgentConfig {
+    AgentConfig {
+        name: "assistant".into(),
+        adapter: AdapterKind::Hermes,
+        transport: HermesTransport::Cli,
+        profile: "default".into(),
+        ssh_host: String::new(),
+        hermes_bin: "hermes".into(),
+        source_prefix: "agenttalk-proto".into(),
+        general_toolsets: vec![],
+        personal_read_toolsets: vec![],
+        read_only_guardrail: true,
+        reasoning: "medium".into(),
+        model: "agent-default".into(),
+        models,
+        base_url: String::new(),
+        api_key_env: String::new(),
+        api_key: String::new(),
+        supports_interrupt: true,
+        mock_delay_ms: 0,
+        voice: AgentVoiceConfig::default(),
+    }
+}
+
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|i| args.get(i + 1).cloned())
+}
+
+fn depth_request(depth: DelegationDepth) -> TurnRequest {
+    TurnRequest {
+        turn_id: "t1".into(),
+        session_id: "s1".into(),
+        channel: "voice-desktop".into(),
+        prompt: "hello".into(),
+        raw_user_text: "hello".into(),
+        sensitivity: Sensitivity::General,
+        backend_session_id: None,
+        timeout_seconds: 10.0,
+        depth,
+    }
+}
+
+/// Model-by-need: the delegation depth picks `-m`/`--reasoning`, each falling back to the
+/// agent's own value when the depth does not configure one.
+#[test]
+fn hermes_adapter_picks_model_and_reasoning_by_delegation_depth() {
+    let tuned = AgentModelsConfig {
+        quick: Some("fast-model".into()),
+        deep: Some("strong-model".into()),
+        quick_reasoning: Some("low".into()),
+        deep_reasoning: None,
+    };
+    let adapter = HermesAdapter::new(agent_with_models(tuned));
+
+    let (_, quick) = adapter.build_cli_command(&depth_request(DelegationDepth::Quick));
+    assert_eq!(flag_value(&quick, "-m").as_deref(), Some("fast-model"));
+    assert_eq!(flag_value(&quick, "--reasoning").as_deref(), Some("low"));
+
+    let (_, deep) = adapter.build_cli_command(&depth_request(DelegationDepth::Deep));
+    assert_eq!(flag_value(&deep, "-m").as_deref(), Some("strong-model"));
+    // deep_reasoning is unset, so the agent's own effort applies.
+    assert_eq!(flag_value(&deep, "--reasoning").as_deref(), Some("medium"));
+
+    let plain = HermesAdapter::new(agent_with_models(AgentModelsConfig::default()));
+    for depth in [DelegationDepth::Quick, DelegationDepth::Deep] {
+        let (_, args) = plain.build_cli_command(&depth_request(depth));
+        assert_eq!(flag_value(&args, "-m").as_deref(), Some("agent-default"));
+        assert_eq!(flag_value(&args, "--reasoning").as_deref(), Some("medium"));
+    }
+}
+
 #[tokio::test]
 async fn hermes_cli_command_stream_json_and_interruption() {
     let ssh_cfg = AgentConfig {
@@ -531,6 +605,7 @@ async fn hermes_cli_command_stream_json_and_interruption() {
         api_key: String::new(),
         supports_interrupt: true,
         mock_delay_ms: 0,
+        models: AgentModelsConfig::default(),
         voice: AgentVoiceConfig::default(),
     };
     let ssh_adapter = HermesAdapter::new(ssh_cfg);
@@ -544,6 +619,7 @@ async fn hermes_cli_command_stream_json_and_interruption() {
         sensitivity: Sensitivity::General,
         backend_session_id: None,
         timeout_seconds: 10.0,
+        depth: DelegationDepth::Quick,
     };
     let (program, args) = ssh_adapter.build_cli_command(&general_req);
     assert_eq!(program, "ssh");
@@ -605,6 +681,7 @@ printf '{"type":"result","session_id":"hs_abc","exit_code":0,"text":"Olá mundo"
         api_key: String::new(),
         supports_interrupt: true,
         mock_delay_ms: 0,
+        models: AgentModelsConfig::default(),
         voice: AgentVoiceConfig::default(),
     };
     let local_adapter = HermesAdapter::new(local_cfg);
@@ -619,6 +696,7 @@ printf '{"type":"result","session_id":"hs_abc","exit_code":0,"text":"Olá mundo"
         sensitivity: Sensitivity::Personal,
         backend_session_id: None,
         timeout_seconds: 10.0,
+        depth: DelegationDepth::Quick,
     };
     let res = local_adapter
         .run_turn(fast_req.clone(), CancellationToken::new(), Some(ev_tx))

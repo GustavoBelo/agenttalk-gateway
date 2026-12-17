@@ -16,8 +16,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use agenttalk_gateway::config::{
-    AdapterKind, AgentConfig, AgentVoiceConfig, CodexLiveConfig, CodexTransport, GatewayConfig,
-    HermesTransport, ServerConfig, TokenPrincipal, VoiceConfig, WebConfig,
+    AdapterKind, AgentConfig, AgentModelsConfig, AgentVoiceConfig, CodexLiveConfig, CodexTransport,
+    GatewayConfig, HermesTransport, ServerConfig, TokenPrincipal, VoiceConfig, WebConfig,
 };
 use agenttalk_gateway::server::GatewayState;
 use agenttalk_gateway::voice::codex_live::{
@@ -170,6 +170,7 @@ fn build_gateway(tmp: &TempDir, codex: CodexLiveConfig, mock_delay_ms: u64) -> A
             api_key: String::new(),
             supports_interrupt: true,
             mock_delay_ms,
+            models: AgentModelsConfig::default(),
             voice: AgentVoiceConfig {
                 display_name: Some("Assistant".into()),
                 allow_cloud_personal: true,

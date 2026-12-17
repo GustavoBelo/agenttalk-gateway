@@ -27,7 +27,9 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{CodexLiveConfig, CodexTransport, TokenPrincipal, VoiceEngineId};
+use crate::config::{
+    CodexLiveConfig, CodexTransport, DelegationDepth, TokenPrincipal, VoiceEngineId,
+};
 use crate::server::GatewayState;
 use crate::voice::delegation::{
     TranscriptRingBuffer, build_voice_system_prompt, execute_delegation, is_junk_delegation,
@@ -1711,8 +1713,10 @@ fn spawn_delegation_task(
             cancel_task,
             None,
             // Codex realtime handoffs carry free text, so there is no explicit request flag:
-            // pending documents simply ride along with the next delegated turn.
+            // pending documents simply ride along with the next delegated turn, and no depth
+            // hint: every handoff runs on the agent's default model.
             false,
+            DelegationDepth::Quick,
         )
         .await;
         let response_text = outcome.to_voice_response_text(&lang);

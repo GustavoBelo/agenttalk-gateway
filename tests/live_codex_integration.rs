@@ -17,8 +17,8 @@ use tempfile::TempDir;
 use tokio::sync::mpsc;
 
 use agenttalk_gateway::config::{
-    AdapterKind, AgentConfig, AgentVoiceConfig, CodexLiveConfig, CodexTransport, GatewayConfig,
-    HermesTransport, ServerConfig, TokenPrincipal, VoiceConfig, WebConfig,
+    AdapterKind, AgentConfig, AgentModelsConfig, AgentVoiceConfig, CodexLiveConfig, CodexTransport,
+    GatewayConfig, HermesTransport, ServerConfig, TokenPrincipal, VoiceConfig, WebConfig,
 };
 use agenttalk_gateway::server::GatewayState;
 use agenttalk_gateway::voice::codex_live::{
@@ -60,6 +60,7 @@ fn build_gateway_for_codex(
             api_key: String::new(),
             supports_interrupt: true,
             mock_delay_ms: 0,
+            models: AgentModelsConfig::default(),
             voice: AgentVoiceConfig {
                 display_name: Some("Assistant".into()),
                 allow_cloud_personal: true,

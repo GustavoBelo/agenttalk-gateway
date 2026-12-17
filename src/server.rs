@@ -27,7 +27,7 @@ use crate::auth::{
     require_scope, require_session_ownership, validate_shared_context_channels, verify_password,
     verify_password_dummy,
 };
-use crate::config::{GatewayConfig, GeminiBackendKind, TokenPrincipal};
+use crate::config::{DelegationDepth, GatewayConfig, GeminiBackendKind, TokenPrincipal};
 use crate::policy::{authorize_turn_intent, build_adapter_prompt};
 use crate::store::{
     SessionRecord, SessionStore, TurnInsert, WebSessionInsert, WebSessionRecord, random_id,
@@ -1052,6 +1052,7 @@ async fn handle_turn(
         sensitivity,
         backend_session_id: record.backend_session_id.clone(),
         timeout_seconds: state.config.server.turn_timeout_seconds,
+        depth: DelegationDepth::Quick,
     };
 
     if wants_stream {

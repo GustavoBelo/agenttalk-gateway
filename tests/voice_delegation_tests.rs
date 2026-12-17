@@ -9,8 +9,8 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
 use agenttalk_gateway::config::{
-    AdapterKind, AgentConfig, AgentVoiceConfig, GatewayConfig, HermesTransport, ServerConfig,
-    TokenPrincipal, VoiceConfig, WebConfig,
+    AdapterKind, AgentConfig, AgentModelsConfig, AgentVoiceConfig, DelegationDepth, GatewayConfig,
+    HermesTransport, ServerConfig, TokenPrincipal, VoiceConfig, WebConfig,
 };
 use agenttalk_gateway::policy::Sensitivity;
 use agenttalk_gateway::server::GatewayState;
@@ -129,6 +129,7 @@ fn build_state(mock_delay_ms: u64) -> (Arc<GatewayState>, TokenPrincipal, TokenP
             api_key: String::new(),
             supports_interrupt: true,
             mock_delay_ms,
+            models: AgentModelsConfig::default(),
             voice: AgentVoiceConfig::default(),
         },
     );
@@ -201,6 +202,7 @@ async fn delegation_enforces_personal_read_scope_and_persists_turns() {
         CancellationToken::new(),
         None,
         false,
+        DelegationDepth::Quick,
     )
     .await;
     assert!(matches!(denied, DelegationOutcome::Denied { .. }));
@@ -222,6 +224,7 @@ async fn delegation_enforces_personal_read_scope_and_persists_turns() {
         CancellationToken::new(),
         None,
         false,
+        DelegationDepth::Quick,
     )
     .await;
     match ok {
@@ -269,6 +272,7 @@ async fn delegation_cancellation_stops_slow_adapter_under_150ms() {
         cancel,
         None,
         false,
+        DelegationDepth::Quick,
     )
     .await;
 

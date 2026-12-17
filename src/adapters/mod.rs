@@ -11,7 +11,7 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{AdapterKind, AgentConfig};
+use crate::config::{AdapterKind, AgentConfig, DelegationDepth};
 use crate::policy::Sensitivity;
 
 #[derive(Debug, Error)]
@@ -28,6 +28,8 @@ pub struct TurnRequest {
     pub sensitivity: Sensitivity,
     pub backend_session_id: Option<String>,
     pub timeout_seconds: f64,
+    /// How much work the turn needs; the adapter picks the model and reasoning effort for it.
+    pub depth: DelegationDepth,
 }
 
 #[derive(Debug, Clone)]
