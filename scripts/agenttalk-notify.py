@@ -15,8 +15,8 @@ Examples:
   agenttalk-notify.py "Your package arrived." --link "Tracking::https://example.com/t/123"
 
 Card options take `Title::value` (add `::Subtitle` for a second line). `--waze` and `--maps`
-accept `lat,lon`; `--maps` also takes a free-text address; `--tel` a phone number; `--link` an
-https URL. The gateway rejects any other URL scheme.
+accept `lat,lon` or a free-text place or address; `--tel` a phone number; `--link` an https URL.
+The gateway rejects any other URL scheme.
 """
 
 from __future__ import annotations
@@ -40,10 +40,12 @@ def card(kind: str, title: str, url: str, subtitle: str | None = None) -> dict:
     return out
 
 
-def waze_card(title: str, latlon: str, subtitle: str | None = None) -> dict:
-    if not LATLON.match(latlon):
-        raise ValueError(f"waze expects 'lat,lon', got {latlon!r}")
-    return card("waze", title, f"waze://?ll={latlon}&navigate=yes", subtitle)
+def waze_card(title: str, place: str, subtitle: str | None = None) -> dict:
+    if LATLON.match(place):
+        return card("waze", title, f"waze://?ll={place}&navigate=yes", subtitle)
+    # Agents usually know a place by name, not coordinates; Waze's universal link geocodes it.
+    query = urllib.parse.urlencode({"q": place})
+    return card("waze", title, f"https://waze.com/ul?{query}", subtitle)
 
 
 def maps_card(title: str, place: str, subtitle: str | None = None) -> dict:
