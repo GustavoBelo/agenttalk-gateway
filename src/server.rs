@@ -239,7 +239,11 @@ impl GatewayState {
 }
 
 pub fn build_router(state: Arc<GatewayState>) -> Router {
-    Router::new()
+    let mut router = Router::new();
+    if state.config.web.enabled {
+        router = crate::web::add_routes(router);
+    }
+    router
         .route("/healthz", get(handle_healthz))
         .route("/v1/web/login", post(handle_web_login))
         .route("/v1/web/me", get(handle_web_me))
