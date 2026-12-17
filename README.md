@@ -73,6 +73,43 @@ cargo run --release -- check-config -c config.local.toml
 cargo run --release -- serve -c config.local.toml
 ```
 
+## Voice Web App (PWA)
+
+The gateway binary serves a mobile-first voice client at `/` (vanilla JS, no build
+step, nothing fetched from third parties). It logs in with a per-device account,
+keeps an HttpOnly cookie, and talks to the same-origin live WebSocket. It has mic
+and sound mute toggles, an engine selector and a hang-up button, and can be added
+to a phone's home screen.
+
+```toml
+[web]
+enabled = true          # set false to disable the UI and its routes
+cookie_secure = true    # keep true behind TLS; false only for plain-HTTP local dev
+session_ttl_days = 30
+app_title = "AgentTalk Voice"
+
+[[web_users]]
+username = "alice"
+display_name = "Alice"            # spoken-to name injected into the voice prompt
+password_hash = "$argon2id$..."   # from `hash-password`, never a plain password
+subject = "alice"                 # sessions are isolated per subject
+agent = "assistant"
+channel = "voice-web"
+scopes = ["session:chat", "personal:read"]
+```
+
+Generate the hash on stdin so the password never lands in shell history:
+
+```sh
+printf '%s\n' 'choose-a-strong-password' | agenttalk-gateway hash-password
+```
+
+Microphone access and installation require HTTPS (or `127.0.0.1`), so put the
+gateway behind a TLS reverse proxy for phones. Bearer tokens keep working
+unchanged for CLI and desktop clients; the cookie is an additional way in.
+Endpoints: `POST /v1/web/login` (rate limited per username), `GET /v1/web/me`,
+`POST /v1/web/logout`.
+
 ## Wire Contract
 
 See [docs/gateway-contract.md](docs/gateway-contract.md) for the full HTTP/SSE
