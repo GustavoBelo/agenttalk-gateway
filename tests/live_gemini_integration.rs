@@ -74,6 +74,7 @@ fn build_test_gateway(tmp: &TempDir, voice: VoiceConfig, mock_delay_ms: u64) -> 
             .map(String::from)
             .collect::<BTreeSet<_>>(),
         allowed_context_sources: vec![],
+        allowed_notify_subjects: vec![],
     };
     let guest = TokenPrincipal {
         client_id: "voice-guest".into(),
@@ -87,6 +88,7 @@ fn build_test_gateway(tmp: &TempDir, voice: VoiceConfig, mock_delay_ms: u64) -> 
             .map(String::from)
             .collect::<BTreeSet<_>>(),
         allowed_context_sources: vec![],
+        allowed_notify_subjects: vec![],
     };
 
     let cfg = GatewayConfig {

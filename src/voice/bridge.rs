@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::auth::{ApiError, require_scope, require_session_ownership};
+use crate::auth::{ApiError, require_same_origin, require_scope, require_session_ownership};
 use crate::config::{TokenPrincipal, VoiceEngineId};
 use crate::server::GatewayState;
 use crate::voice::{LiveClientEvent, LiveServerEvent};
@@ -33,6 +33,9 @@ pub async fn handle_live_ws(
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
     let principal = state.authenticate_request(&headers)?;
+    if headers.get(axum::http::header::AUTHORIZATION).is_none() {
+        require_same_origin(&headers, true)?;
+    }
     require_scope(&principal, "session:chat", None)?;
 
     let record = state

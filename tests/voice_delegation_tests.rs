@@ -146,6 +146,7 @@ fn build_state(mock_delay_ms: u64) -> (Arc<GatewayState>, TokenPrincipal, TokenP
             .map(String::from)
             .collect::<BTreeSet<_>>(),
         allowed_context_sources: vec![],
+        allowed_notify_subjects: vec![],
     };
     let guest = TokenPrincipal {
         client_id: "voice-guest".into(),
@@ -159,6 +160,7 @@ fn build_state(mock_delay_ms: u64) -> (Arc<GatewayState>, TokenPrincipal, TokenP
             .map(String::from)
             .collect::<BTreeSet<_>>(),
         allowed_context_sources: vec![],
+        allowed_notify_subjects: vec![],
     };
 
     let cfg = GatewayConfig {

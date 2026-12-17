@@ -20,10 +20,13 @@ use tokio::net::TcpListener;
 use common::{Options, cookie, notify_token, spawn};
 
 fn opts() -> Options {
+    let mut multi_notifier = notify_token("notifier-all", "tok-notify-all", "alice", "notify:send");
+    multi_notifier.allowed_notify_subjects = vec!["bob".into(), "nobody".into()];
     Options {
         allow_private: true,
         tokens: vec![
             notify_token("notifier", "tok-notify", "alice", "notify:send"),
+            multi_notifier,
             notify_token("chatter", "tok-chat", "alice", "session:chat"),
         ],
         ..Options::default()
@@ -145,10 +148,19 @@ async fn notify_stores_cards_per_subject_and_validates_them() {
     assert!(unknown_field.status().is_client_error());
     assert_eq!(messages(&fx.base, &alice).await.len(), 1);
 
-    // Explicit subject: only a configured web user's.
-    let to_bob = notify(
+    // Explicit subject: denied unless allowlisted on the token AND configured as a web user.
+    let denied_bob = notify(
         &fx.base,
         "tok-notify",
+        json!({ "text": "para o bob sem allowlist", "subject": "bob" }),
+    )
+    .await;
+    assert_eq!(denied_bob.status(), StatusCode::FORBIDDEN);
+    assert!(messages(&fx.base, &bob).await.is_empty());
+
+    let to_bob = notify(
+        &fx.base,
+        "tok-notify-all",
         json!({ "text": "para o bob", "subject": "bob" }),
     )
     .await;
@@ -156,7 +168,7 @@ async fn notify_stores_cards_per_subject_and_validates_them() {
     assert_eq!(messages(&fx.base, &bob).await.len(), 1);
     let stranger = notify(
         &fx.base,
-        "tok-notify",
+        "tok-notify-all",
         json!({ "text": "x", "subject": "nobody" }),
     )
     .await;

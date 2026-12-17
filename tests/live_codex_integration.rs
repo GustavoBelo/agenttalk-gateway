@@ -82,6 +82,7 @@ fn build_gateway_for_codex(
             .map(String::from)
             .collect::<BTreeSet<_>>(),
         allowed_context_sources: vec![],
+        allowed_notify_subjects: vec![],
     };
 
     let voice = VoiceConfig {

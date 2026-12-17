@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 use agenttalk_gateway::auth::hash_password;
 use agenttalk_gateway::config::{
     AdapterKind, AgentConfig, AgentModelsConfig, AgentVoiceConfig, GatewayConfig, HermesTransport,
-    ServerConfig, VoiceConfig, WebConfig, WebUserConfig,
+    ServerConfig, TokenPrincipal, VoiceConfig, WebConfig, WebUserConfig,
 };
 use agenttalk_gateway::server::{GatewayState, build_router};
 
@@ -355,4 +355,289 @@ async fn pwa_routes_are_absent_when_web_is_disabled() {
     let (base, _tmp) = spawn(web).await;
     let resp = reqwest::get(format!("{base}/")).await.unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn cookie_mutations_and_ws_upgrade_enforce_same_origin() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mut agents = BTreeMap::new();
+    agents.insert(
+        "assistant".into(),
+        AgentConfig {
+            name: "assistant".into(),
+            adapter: AdapterKind::Mock,
+            transport: HermesTransport::Cli,
+            profile: "default".into(),
+            ssh_host: String::new(),
+            hermes_bin: "hermes".into(),
+            source_prefix: "agenttalk-proto".into(),
+            general_toolsets: vec![],
+            personal_read_toolsets: vec![],
+            read_only_guardrail: true,
+            reasoning: String::new(),
+            model: String::new(),
+            base_url: String::new(),
+            api_key_env: String::new(),
+            api_key: String::new(),
+            supports_interrupt: true,
+            mock_delay_ms: 0,
+            models: AgentModelsConfig::default(),
+            voice: AgentVoiceConfig::default(),
+        },
+    );
+    let cfg = GatewayConfig {
+        server: ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            state_db: tmp.path().join("gateway.sqlite3"),
+            turn_timeout_seconds: 10.0,
+        },
+        voice: VoiceConfig::default(),
+        web: WebConfig::default(),
+        agents,
+        tokens: vec![TokenPrincipal {
+            client_id: "cli".into(),
+            subject: "alice".into(),
+            display_name: None,
+            token: "tok-alice".into(),
+            channel: "voice-web".into(),
+            agent: "assistant".into(),
+            scopes: ["session:chat"].into_iter().map(String::from).collect(),
+            allowed_context_sources: vec![],
+            allowed_notify_subjects: vec![],
+        }],
+        web_users: vec![web_user("alice", "Alice", "alice-pass")],
+    };
+    let app = build_router(GatewayState::new(cfg).expect("state"));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+
+    let client = reqwest::Client::new();
+    let alice = session_cookie(&base, "alice", "alice-pass").await;
+
+    // Cross-origin POST /v1/sessions rejected with 403.
+    let cross_create = client
+        .post(format!("{base}/v1/sessions"))
+        .header("Cookie", &alice)
+        .header("Origin", "https://evil.example")
+        .json(&json!({ "channel": "voice-web" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_create.status(), StatusCode::FORBIDDEN);
+
+    // Cross-origin POST /v1/web/messages rejected with 403.
+    let cross_msg = client
+        .post(format!("{base}/v1/web/messages"))
+        .header("Cookie", &alice)
+        .header("Origin", "https://evil.example")
+        .json(&json!({ "text": "csrf" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_msg.status(), StatusCode::FORBIDDEN);
+
+    // Cross-origin POST /v1/web/logout rejected with 403 and does not invalidate session.
+    let cross_logout = client
+        .post(format!("{base}/v1/web/logout"))
+        .header("Cookie", &alice)
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_logout.status(), StatusCode::FORBIDDEN);
+
+    // Same-origin POST /v1/sessions succeeds.
+    let created = client
+        .post(format!("{base}/v1/sessions"))
+        .header("Cookie", &alice)
+        .header("Origin", &base)
+        .json(&json!({ "channel": "voice-web" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let sid = created.json::<Value>().await.unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Cross-origin DELETE /v1/sessions/{sid} rejected with 403.
+    let cross_del = client
+        .delete(format!("{base}/v1/sessions/{sid}"))
+        .header("Cookie", &alice)
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_del.status(), StatusCode::FORBIDDEN);
+
+    // Cookie-authenticated WS upgrade without Origin returns 403.
+    let ws_no_origin = client
+        .get(format!("{base}/v1/sessions/{sid}/live"))
+        .header("Cookie", &alice)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_no_origin.status(), StatusCode::FORBIDDEN);
+
+    // Cookie-authenticated WS upgrade with cross-origin Origin returns 403.
+    let ws_cross_origin = client
+        .get(format!("{base}/v1/sessions/{sid}/live"))
+        .header("Cookie", &alice)
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_cross_origin.status(), StatusCode::FORBIDDEN);
+
+    // Cookie-authenticated WS upgrade with matching Origin passes same-origin check (reaches
+    // WebSocketUpgrade check, returning 400 because reqwest did not send Upgrade headers).
+    let ws_same_origin = client
+        .get(format!("{base}/v1/sessions/{sid}/live"))
+        .header("Cookie", &alice)
+        .header("Origin", &base)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_same_origin.status(), StatusCode::BAD_REQUEST);
+
+    // Bearer-authenticated WS request without Origin remains allowed (reaches WS upgrade check).
+    let ws_bearer_no_origin = client
+        .get(format!("{base}/v1/sessions/{sid}/live"))
+        .header("Authorization", "Bearer tok-alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_bearer_no_origin.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn cookie_auth_uses_live_config_claims_and_rejects_subject_mismatch() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("gateway.sqlite3");
+
+    let build_cfg = |alice: WebUserConfig| {
+        let mut agents = BTreeMap::new();
+        agents.insert(
+            "assistant".into(),
+            AgentConfig {
+                name: "assistant".into(),
+                adapter: AdapterKind::Mock,
+                transport: HermesTransport::Cli,
+                profile: "default".into(),
+                ssh_host: String::new(),
+                hermes_bin: "hermes".into(),
+                source_prefix: "agenttalk-proto".into(),
+                general_toolsets: vec![],
+                personal_read_toolsets: vec![],
+                read_only_guardrail: true,
+                reasoning: String::new(),
+                model: String::new(),
+                base_url: String::new(),
+                api_key_env: String::new(),
+                api_key: String::new(),
+                supports_interrupt: true,
+                mock_delay_ms: 0,
+                models: AgentModelsConfig::default(),
+                voice: AgentVoiceConfig::default(),
+            },
+        );
+        GatewayConfig {
+            server: ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                state_db: db_path.clone(),
+                turn_timeout_seconds: 10.0,
+            },
+            voice: VoiceConfig::default(),
+            web: WebConfig::default(),
+            agents,
+            tokens: vec![],
+            web_users: vec![alice],
+        }
+    };
+
+    // 1. Log in with initial config.
+    let initial_alice = web_user("alice", "Alice", "alice-pass");
+    let state1 = GatewayState::new(build_cfg(initial_alice.clone())).expect("state1");
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr1 = listener1.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener1, build_router(state1)).await;
+    });
+    let base1 = format!("http://{addr1}");
+    let cookie = session_cookie(&base1, "alice", "alice-pass").await;
+
+    // 2. Restart gateway with updated display_name, channel, and revoked personal:read scope.
+    let mut updated_alice = initial_alice.clone();
+    updated_alice.display_name = "Alice Updated".into();
+    updated_alice.channel = "voice-web-v2".into();
+    updated_alice.scopes = ["session:chat"].into_iter().map(String::from).collect();
+    let state2 = GatewayState::new(build_cfg(updated_alice)).expect("state2");
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr2 = listener2.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener2, build_router(state2)).await;
+    });
+    let base2 = format!("http://{addr2}");
+
+    let client = reqwest::Client::new();
+    let me: Value = client
+        .get(format!("{base2}/v1/web/me"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me["display_name"], "Alice Updated");
+    assert_eq!(me["channel"], "voice-web-v2");
+
+    let caps: Value = client
+        .get(format!("{base2}/v1/capabilities"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(caps["channel"], "voice-web-v2");
+    assert_eq!(caps["features"]["personal_read"], false);
+
+    // 3. Restart gateway where username "alice" now maps to a different subject -> 401 & deleted.
+    let mut renamed_subject = initial_alice;
+    renamed_subject.subject = "alice-v2".into();
+    let state3 = GatewayState::new(build_cfg(renamed_subject)).expect("state3");
+    let state3_check = state3.clone();
+    let listener3 = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr3 = listener3.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener3, build_router(state3)).await;
+    });
+    let base3 = format!("http://{addr3}");
+
+    let rejected = client
+        .get(format!("{base3}/v1/web/me"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+
+    let raw_tok = cookie.strip_prefix("agenttalk_session=").unwrap();
+    let hash = agenttalk_gateway::auth::hash_session_token(raw_tok);
+    assert!(
+        state3_check
+            .store
+            .get_valid_web_session(&hash)
+            .unwrap()
+            .is_none()
+    );
 }

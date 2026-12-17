@@ -145,6 +145,7 @@ fn owner() -> TokenPrincipal {
             .map(String::from)
             .collect::<BTreeSet<_>>(),
         allowed_context_sources: vec![],
+        allowed_notify_subjects: vec![],
     }
 }
 

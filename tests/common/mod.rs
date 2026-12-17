@@ -43,6 +43,7 @@ pub fn notify_token(client_id: &str, token: &str, subject: &str, scope: &str) ->
         agent: "assistant".into(),
         scopes: [scope.to_string()].into_iter().collect(),
         allowed_context_sources: vec![],
+        allowed_notify_subjects: vec![],
     }
 }
 

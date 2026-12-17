@@ -12,7 +12,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::adapters::TurnRequest;
-use crate::auth::{ApiError, extract_session_cookie, hash_session_token, require_scope};
+use crate::auth::{
+    ApiError, extract_session_cookie, hash_session_token, require_notify_subject,
+    require_same_origin, require_scope,
+};
 use crate::cards::{LinkCard, validate_cards};
 use crate::config::DelegationDepth;
 use crate::policy::{authorize_turn_intent, build_adapter_prompt};
@@ -76,6 +79,7 @@ pub async fn handle_push_subscribe(
     Json(body): Json<SubscribeBody>,
 ) -> Result<Response, ApiError> {
     let (session, _principal) = state.authenticate_cookie_session(&headers)?;
+    require_same_origin(&headers, false)?;
     require_push(&state)?;
 
     let endpoint = body.endpoint.trim();
@@ -123,6 +127,7 @@ pub async fn handle_push_unsubscribe(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let (session, _principal) = state.authenticate_cookie_session(&headers)?;
+    require_same_origin(&headers, false)?;
     // Scoped by subject: another user's subscription id looks exactly like an unknown one.
     let deleted = state
         .store
@@ -200,6 +205,7 @@ pub async fn handle_messages_send(
     Json(body): Json<SendMessageBody>,
 ) -> Result<Response, ApiError> {
     let (session, principal) = state.authenticate_cookie_session(&headers)?;
+    require_same_origin(&headers, false)?;
     require_scope(&principal, "session:chat", None)?;
     let text = body.text.trim().to_string();
     if text.is_empty() || text.chars().count() > MAX_MESSAGE_CHARS {
@@ -377,19 +383,22 @@ pub async fn handle_notify(
     {
         None => principal.subject.clone(),
         Some(s) if s == principal.subject => principal.subject.clone(),
-        Some(s) => state
-            .config
-            .web_users
-            .iter()
-            .find(|u| u.subject == s)
-            .map(|u| u.subject.clone())
-            .ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::FORBIDDEN,
-                    "permission_denied",
-                    "Unknown notification subject.",
-                )
-            })?,
+        Some(s) => {
+            require_notify_subject(&principal, s)?;
+            state
+                .config
+                .web_users
+                .iter()
+                .find(|u| u.subject == s)
+                .map(|u| u.subject.clone())
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        "permission_denied",
+                        "Unknown notification subject.",
+                    )
+                })?
+        }
     };
     let cards = validate_cards(body.cards, state.config.web.push.allow_private_endpoints)
         .map_err(bad_request)?;

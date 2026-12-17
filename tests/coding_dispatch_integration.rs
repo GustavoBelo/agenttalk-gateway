@@ -202,6 +202,7 @@ enum Who<'a> {
 }
 
 async fn connect_voice(gw: &Gateway, who: Who<'_>) -> Client {
+    let is_web = matches!(who, Who::Web(_, _));
     let (auth_name, auth_value) = match who {
         Who::Web(user, pass) => ("cookie", common::cookie(&gw.base, user, pass).await),
         Who::Bearer(tok) => ("authorization", format!("Bearer {tok}")),
@@ -224,6 +225,10 @@ async fn connect_voice(gw: &Gateway, who: Who<'_>) -> Client {
     let mut req = url.into_client_request().unwrap();
     req.headers_mut()
         .insert(auth_name, HeaderValue::from_str(&auth_value).unwrap());
+    if is_web {
+        req.headers_mut()
+            .insert("origin", HeaderValue::from_str(&gw.base).unwrap());
+    }
     let (stream, _) = connect_async(req).await.expect("ws");
     stream
 }

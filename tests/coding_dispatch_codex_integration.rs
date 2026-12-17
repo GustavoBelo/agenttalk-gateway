@@ -154,6 +154,7 @@ for line in sys.stdin:
             .map(String::from)
             .collect::<BTreeSet<_>>(),
         allowed_context_sources: vec![],
+        allowed_notify_subjects: vec![],
     };
     let cfg = GatewayConfig {
         server: ServerConfig {

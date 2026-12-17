@@ -571,6 +571,7 @@ async fn voice_status_endpoint_requires_auth_and_never_leaks_secrets() {
             agent: "assistant".into(),
             scopes,
             allowed_context_sources: vec![],
+            allowed_notify_subjects: vec![],
         }],
         web_users: vec![],
     };

@@ -82,6 +82,7 @@ async fn spawn_test_server() -> (String, TempDir, tokio::task::JoinHandle<()>) {
                 agent: "assistant".into(),
                 scopes: scopes(&["session:chat", "personal:read", "context:share"]),
                 allowed_context_sources: vec!["cli".into()],
+                allowed_notify_subjects: vec![],
             },
             TokenPrincipal {
                 client_id: "cli-owner".into(),
@@ -92,6 +93,7 @@ async fn spawn_test_server() -> (String, TempDir, tokio::task::JoinHandle<()>) {
                 agent: "assistant".into(),
                 scopes: scopes(&["session:chat", "personal:read"]),
                 allowed_context_sources: vec![],
+                allowed_notify_subjects: vec![],
             },
             TokenPrincipal {
                 client_id: "guest-no-personal".into(),
@@ -102,6 +104,7 @@ async fn spawn_test_server() -> (String, TempDir, tokio::task::JoinHandle<()>) {
                 agent: "assistant".into(),
                 scopes: scopes(&["session:chat"]),
                 allowed_context_sources: vec![],
+                allowed_notify_subjects: vec![],
             },
             TokenPrincipal {
                 client_id: "voice-slow".into(),
@@ -112,6 +115,7 @@ async fn spawn_test_server() -> (String, TempDir, tokio::task::JoinHandle<()>) {
                 agent: "slow".into(),
                 scopes: scopes(&["session:chat"]),
                 allowed_context_sources: vec![],
+                allowed_notify_subjects: vec![],
             },
             TokenPrincipal {
                 client_id: "voice-no-int".into(),
@@ -122,6 +126,7 @@ async fn spawn_test_server() -> (String, TempDir, tokio::task::JoinHandle<()>) {
                 agent: "no_interrupt".into(),
                 scopes: scopes(&["session:chat"]),
                 allowed_context_sources: vec![],
+                allowed_notify_subjects: vec![],
             },
         ],
         web_users: vec![],
@@ -148,6 +153,7 @@ fn auth_policy_and_channel_isolation() {
         agent: "assistant".into(),
         scopes: scopes(&["session:chat", "personal:read", "context:share"]),
         allowed_context_sources: vec!["cli".into()],
+        allowed_notify_subjects: vec![],
     };
     let guest = TokenPrincipal {
         client_id: "guest-1".into(),
@@ -158,6 +164,7 @@ fn auth_policy_and_channel_isolation() {
         agent: "assistant".into(),
         scopes: scopes(&["session:chat"]),
         allowed_context_sources: vec![],
+        allowed_notify_subjects: vec![],
     };
     let auth = Authenticator::new(vec![owner.clone(), guest.clone()]);
 

@@ -496,6 +496,10 @@ impl SessionStore {
         };
         if rec.expires_at <= now {
             let _ = conn.execute(
+                "DELETE FROM web_push_subscriptions WHERE session_token_hash = ?1",
+                params![token_hash],
+            );
+            let _ = conn.execute(
                 "DELETE FROM web_sessions WHERE token_hash = ?1",
                 params![token_hash],
             );
@@ -521,15 +525,17 @@ impl SessionStore {
     pub fn purge_expired_web_sessions(&self) -> rusqlite::Result<usize> {
         let now = utc_now();
         let conn = self.conn.lock().expect("sqlite lock");
-        conn.execute(
-            "DELETE FROM web_push_subscriptions WHERE session_token_hash IN
-                 (SELECT token_hash FROM web_sessions WHERE expires_at <= ?1)",
+        let deleted = conn.execute(
+            "DELETE FROM web_sessions WHERE expires_at <= ?1",
             params![now],
         )?;
         conn.execute(
-            "DELETE FROM web_sessions WHERE expires_at <= ?1",
-            params![now],
-        )
+            "DELETE FROM web_push_subscriptions
+             WHERE session_token_hash != ''
+               AND session_token_hash NOT IN (SELECT token_hash FROM web_sessions)",
+            [],
+        )?;
+        Ok(deleted)
     }
 
     /// Registers (or re-registers) a browser subscription. The endpoint is unique, so the same
@@ -727,5 +733,95 @@ impl SessionStore {
             Self::row_to_session,
         )
         .optional()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_store() -> (SessionStore, tempfile::TempDir) {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let store = SessionStore::open(&tmp.path().join("store.sqlite3")).expect("open");
+        (store, tmp)
+    }
+
+    fn insert_session(store: &SessionStore, token_hash: &str, subject: &str, expires_at: &str) {
+        let scopes = BTreeSet::from(["session:chat".to_string()]);
+        store
+            .create_web_session(WebSessionInsert {
+                token_hash,
+                username: subject,
+                display_name: subject,
+                subject,
+                agent: "assistant",
+                channel: "voice-web",
+                scopes: &scopes,
+                ttl_days: 1,
+                user_agent: "test",
+            })
+            .expect("create session");
+        let conn = store.conn.lock().expect("lock");
+        conn.execute(
+            "UPDATE web_sessions SET expires_at = ?1 WHERE token_hash = ?2",
+            params![expires_at, token_hash],
+        )
+        .expect("update expiry");
+    }
+
+    #[test]
+    fn expired_and_orphaned_web_sessions_clean_up_push_subscriptions() {
+        let (store, _tmp) = test_store();
+        let past = "2000-01-01T00:00:00Z";
+        let future = "2099-01-01T00:00:00Z";
+
+        insert_session(&store, "expired_read", "alice", past);
+        insert_session(&store, "expired_purge", "alice", past);
+        insert_session(&store, "active_sess", "alice", future);
+
+        for (ep, hash) in [
+            ("https://push.example/1", "expired_read"),
+            ("https://push.example/2", "expired_purge"),
+            ("https://push.example/3", "missing_orphan_hash"),
+            ("https://push.example/4", "active_sess"),
+        ] {
+            store
+                .upsert_push_subscription(PushSubscriptionInsert {
+                    subject: "alice",
+                    endpoint: ep,
+                    p256dh: "p256dh",
+                    auth: "auth",
+                    session_token_hash: hash,
+                    user_agent: "test",
+                })
+                .expect("upsert");
+        }
+
+        // Reading an expired session deletes both the session and its push subscription.
+        assert!(
+            store
+                .get_valid_web_session("expired_read")
+                .unwrap()
+                .is_none()
+        );
+        let subs: Vec<String> = store
+            .list_push_subscriptions("alice")
+            .unwrap()
+            .into_iter()
+            .map(|s| s.endpoint)
+            .collect();
+        assert!(!subs.contains(&"https://push.example/1".to_string()));
+        assert_eq!(subs.len(), 3);
+
+        // Purging expired sessions deletes both expired-session and orphaned subscriptions,
+        // while keeping active-session subscriptions intact.
+        assert_eq!(store.purge_expired_web_sessions().unwrap(), 1);
+        let remaining: Vec<String> = store
+            .list_push_subscriptions("alice")
+            .unwrap()
+            .into_iter()
+            .map(|s| s.endpoint)
+            .collect();
+        assert_eq!(remaining, vec!["https://push.example/4".to_string()]);
     }
 }

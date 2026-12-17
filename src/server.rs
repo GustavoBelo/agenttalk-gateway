@@ -15,7 +15,7 @@ use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 
@@ -24,8 +24,8 @@ use crate::adapters::{AgentAdapter, TurnEvent, TurnRequest, build_adapter};
 use crate::auth::{
     ApiError, Authenticator, LoginRateLimiter, build_clear_session_cookie, build_session_cookie,
     extract_session_cookie, generate_session_token, hash_session_token, require_channel_access,
-    require_scope, require_session_ownership, validate_shared_context_channels, verify_password,
-    verify_password_dummy,
+    require_same_origin, require_scope, require_session_ownership,
+    validate_shared_context_channels, verify_password, verify_password_dummy,
 };
 use crate::config::{DelegationDepth, GatewayConfig, GeminiBackendKind, TokenPrincipal};
 use crate::policy::{authorize_turn_intent, build_adapter_prompt};
@@ -46,10 +46,15 @@ struct ActiveTurn {
     cancel: CancellationToken,
 }
 
+/// Upper bound on concurrent Argon2id password verifications so login floods cannot exhaust
+/// the blocking thread pool or RAM.
+const MAX_CONCURRENT_ARGON2: usize = 8;
+
 pub struct GatewayState {
     pub config: GatewayConfig,
     pub authenticator: Authenticator,
     pub login_limiter: LoginRateLimiter,
+    argon2_semaphore: Arc<Semaphore>,
     pub store: SessionStore,
     pub voice_meter: VoiceMeter,
     pub voice_orchestrator: EngineOrchestrator,
@@ -100,6 +105,7 @@ impl GatewayState {
             config,
             authenticator,
             login_limiter,
+            argon2_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ARGON2)),
             store,
             voice_meter,
             voice_orchestrator,
@@ -153,7 +159,18 @@ impl GatewayState {
                     "Web user is no longer configured.",
                 )
             })?;
-        if !self.config.agents.contains_key(&session.agent) {
+        if session.subject != user_cfg.subject {
+            let _ = self
+                .store
+                .delete_push_subscriptions_for_session(&token_hash);
+            let _ = self.store.delete_web_session(&token_hash);
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Session subject no longer matches configured web user.",
+            ));
+        }
+        if !self.config.agents.contains_key(&user_cfg.agent) {
             return Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
@@ -162,14 +179,15 @@ impl GatewayState {
         }
 
         let principal = TokenPrincipal {
-            client_id: format!("web:{}", session.username),
-            subject: session.subject.clone(),
-            display_name: Some(session.display_name.clone()),
+            client_id: format!("web:{}", user_cfg.username),
+            subject: user_cfg.subject.clone(),
+            display_name: Some(user_cfg.display_name.clone()),
             token: String::new(),
-            channel: session.channel.clone(),
-            agent: session.agent.clone(),
-            scopes: session.scopes.clone(),
+            channel: user_cfg.channel.clone(),
+            agent: user_cfg.agent.clone(),
+            scopes: user_cfg.scopes.clone(),
             allowed_context_sources: user_cfg.allowed_context_sources.clone(),
+            allowed_notify_subjects: vec![],
         };
         Ok((session, principal))
     }
@@ -186,6 +204,19 @@ impl GatewayState {
                 .map(|(_, principal)| principal);
         }
         self.authenticator.authenticate(None)
+    }
+
+    /// Authenticates a state-mutating request (`POST`/`DELETE`) and enforces same-origin headers
+    /// when authenticated via session cookie.
+    pub fn authenticate_mutating_request(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<TokenPrincipal, ApiError> {
+        let principal = self.authenticate_request(headers)?;
+        if auth_header(headers).is_none() {
+            require_same_origin(headers, false)?;
+        }
+        Ok(principal)
     }
 
     pub fn cancel_all(&self) {
@@ -384,6 +415,7 @@ async fn handle_web_login(
     headers: HeaderMap,
     Json(body): Json<WebLoginBody>,
 ) -> Result<Response, ApiError> {
+    require_same_origin(&headers, false)?;
     let username = body.username.trim().to_string();
     if username.is_empty() || body.password.is_empty() {
         return Err(ApiError::new(
@@ -409,6 +441,13 @@ async fn handle_web_login(
         .cloned();
 
     let password = body.password;
+    let permit = state.argon2_semaphore.acquire().await.map_err(|_| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "Authentication service unavailable.",
+        )
+    })?;
     let verified = match matched_user.as_ref() {
         Some(user) => {
             let hash = user.password_hash.clone();
@@ -421,6 +460,7 @@ async fn handle_web_login(
             false
         }
     };
+    drop(permit);
 
     let Some(user) = matched_user.filter(|_| verified) else {
         return Err(ApiError::new(
@@ -483,13 +523,21 @@ async fn handle_web_me(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let (session, _principal) = state.authenticate_cookie_session(&headers)?;
+    let (session, principal) = state.authenticate_cookie_session(&headers)?;
+    let username = principal
+        .client_id
+        .strip_prefix("web:")
+        .unwrap_or(&session.username);
+    let display_name = principal
+        .display_name
+        .as_deref()
+        .unwrap_or(&session.display_name);
     let mut resp = Json(json!({
-        "username": session.username,
-        "display_name": session.display_name,
-        "subject": session.subject,
-        "agent": session.agent,
-        "channel": session.channel,
+        "username": username,
+        "display_name": display_name,
+        "subject": principal.subject,
+        "agent": principal.agent,
+        "channel": principal.channel,
         "app_title": state.config.web.app_title,
         "documents": state.session_documents.limits_json(),
         "push_enabled": state.push.is_some(),
@@ -504,6 +552,7 @@ async fn handle_web_logout(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    require_same_origin(&headers, false)?;
     if let Some(raw_token) = extract_session_cookie(&headers) {
         let token_hash = hash_session_token(&raw_token);
         // A logged-out browser must stop receiving this user's notifications.
@@ -688,7 +737,7 @@ async fn handle_create_or_resume_session(
     headers: HeaderMap,
     body: Option<Json<SessionRequestBody>>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let principal = state.authenticate_request(&headers)?;
+    let principal = state.authenticate_mutating_request(&headers)?;
     require_scope(&principal, "session:chat", None)?;
     let req = body.map(|Json(v)| v).unwrap_or_default();
 
@@ -787,7 +836,7 @@ async fn handle_delete_session(
     Path(session_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let principal = state.authenticate_request(&headers)?;
+    let principal = state.authenticate_mutating_request(&headers)?;
     require_scope(&principal, "session:chat", None)?;
     let record = load_owned_session(&state, &principal, &session_id)?;
     if let Some(active) = state.get_active_turn(&record.session_id) {
@@ -819,7 +868,7 @@ async fn handle_interrupt(
     headers: HeaderMap,
     body: Option<Json<InterruptBody>>,
 ) -> Result<Json<Value>, ApiError> {
-    let principal = state.authenticate_request(&headers)?;
+    let principal = state.authenticate_mutating_request(&headers)?;
     require_scope(&principal, "session:interrupt", None)?;
     let record = load_owned_session(&state, &principal, &session_id)?;
     let adapter = &state.adapters[&record.agent];
@@ -920,19 +969,6 @@ fn upload_filename(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-/// Cookie auth relies on `SameSite=Lax`; this refuses cross-site sends even if that ever changes.
-/// Non-browser clients do not send the header and are unaffected.
-fn require_same_origin(headers: &HeaderMap) -> Result<(), ApiError> {
-    match headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
-        Some("same-origin") | Some("none") | None => Ok(()),
-        _ => Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "permission_denied",
-            "Document uploads must be same-origin.",
-        )),
-    }
-}
-
 /// Reads a request body up to `limit` bytes. Anything beyond is refused without being buffered,
 /// so a missing or lying `Content-Length` cannot turn into unbounded memory.
 async fn read_bounded_body(body: Body, limit: usize) -> Result<Vec<u8>, ApiError> {
@@ -966,11 +1002,8 @@ async fn handle_upload_document(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, ApiError> {
-    let principal = state.authenticate_request(&headers)?;
+    let principal = state.authenticate_mutating_request(&headers)?;
     require_scope(&principal, "session:chat", None)?;
-    if auth_header(&headers).is_none() {
-        require_same_origin(&headers)?;
-    }
     let record = load_owned_session(&state, &principal, &session_id)?;
     if record.status != "active" {
         return Err(ApiError::new(
@@ -1033,7 +1066,7 @@ async fn handle_turn(
     headers: HeaderMap,
     Json(body): Json<TurnBody>,
 ) -> Result<Response, ApiError> {
-    let principal = state.authenticate_request(&headers)?;
+    let principal = state.authenticate_mutating_request(&headers)?;
     require_scope(&principal, "session:chat", None)?;
     let record = load_owned_session(&state, &principal, &session_id)?;
     if record.status != "active" {

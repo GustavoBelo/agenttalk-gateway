@@ -81,6 +81,7 @@ fn build_gateway(tmp: &TempDir, voice: VoiceConfig) -> Arc<GatewayState> {
             .map(String::from)
             .collect::<BTreeSet<_>>(),
         allowed_context_sources: vec![],
+        allowed_notify_subjects: vec![],
     };
 
     let cfg = GatewayConfig {

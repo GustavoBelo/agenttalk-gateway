@@ -92,6 +92,7 @@ fn principal(subject: &str) -> TokenPrincipal {
             .map(|s| s.to_string())
             .collect::<BTreeSet<_>>(),
         allowed_context_sources: vec![],
+        allowed_notify_subjects: vec![],
     }
 }
 

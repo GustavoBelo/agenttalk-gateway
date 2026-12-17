@@ -748,6 +748,7 @@ pub struct TokenPrincipal {
     pub agent: String,
     pub scopes: BTreeSet<String>,
     pub allowed_context_sources: Vec<String>,
+    pub allowed_notify_subjects: Vec<String>,
 }
 
 impl TokenPrincipal {
@@ -987,6 +988,8 @@ struct RawTokenConfig {
     scopes: Vec<String>,
     #[serde(default)]
     allowed_context_sources: Vec<String>,
+    #[serde(default)]
+    allowed_notify_subjects: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2025,6 +2028,7 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<GatewayConfig, ConfigError>
             agent,
             scopes,
             allowed_context_sources: clean_list(entry.allowed_context_sources),
+            allowed_notify_subjects: clean_list(entry.allowed_notify_subjects),
         });
     }
 
