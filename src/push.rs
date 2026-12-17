@@ -1,6 +1,6 @@
 //! Web Push sender: VAPID application-server keys (RFC 8292), RFC 8291 `aes128gcm` payload
-//! encryption and an SSRF guard for subscription endpoints. The crypto is ported from the
-//! author's hermes-career-hub `push.rs` (Apache-2.0) and only uses ring, reqwest and base64,
+//! encryption and an SSRF guard for subscription endpoints. The crypto only uses ring, reqwest
+//! and base64,
 //! which the gateway already depends on.
 
 use std::fs;

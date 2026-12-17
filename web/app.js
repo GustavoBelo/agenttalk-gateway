@@ -265,6 +265,22 @@
         setEngineBadge(msg.to);
         notice('Motor alterado para ' + (ENGINE_NAMES[msg.to] || msg.to));
         break;
+      case 'coding.planned':
+        notice('Plano preparado: ' + (msg.title || '') + (msg.project ? ' (' + msg.project + ')' : '')
+          + '. Confirme dizendo a sua frase de confirmação.');
+        break;
+      case 'coding.executed':
+        notice('Tarefa enviada para execução: ' + (msg.title || '') + '.');
+        break;
+      case 'coding.expired':
+        notice('O plano "' + (msg.title || '') + '" expirou sem confirmação. Peça novamente.', true);
+        break;
+      case 'coding.plan_failed':
+        notice('Não foi possível preparar a tarefa de código.', true);
+        break;
+      case 'coding.execute_failed':
+        notice('A confirmação foi ouvida, mas o envio falhou. Peça o plano novamente.', true);
+        break;
       case 'error':
         notice(msg.message || 'Erro na sessão de voz.', true);
         break;

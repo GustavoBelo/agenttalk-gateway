@@ -18,10 +18,12 @@ use ring::digest::{SHA256, digest};
 use ring::hmac;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
+use tokio::sync::mpsc;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::config::{CodingDispatchConfig, TokenPrincipal};
 use crate::store::random_id;
+use crate::voice::LiveServerEvent;
 
 /// Longest magic phrase the matcher can recognize (the size of the largest hashed window).
 pub const MAX_PHRASE_WORDS: usize = 6;
@@ -30,6 +32,8 @@ const MAX_PROMPT_CHARS: usize = 8000;
 /// Spoken words kept for matching; enough to hold a phrase split across transcript fragments.
 const HEARD_TAIL_CHARS: usize = 600;
 const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Name of the function the voice model sees for stage 1.
+pub const CODING_PLAN_TOOL: &str = "dispatch_coding_plan";
 pub const SIGNATURE_HEADER: &str = "X-AgentTalk-Signature";
 
 /// Canonical form both `hash-phrase` and the live matcher hash: lowercase, accents folded,
@@ -157,6 +161,15 @@ impl DispatchSummary {
             "expires_in_secs": self.expires_in_secs,
         })
     }
+}
+
+/// A pending approval the user's phrase consumed; only [`SessionDispatch::execute`] can spend it.
+pub struct Approval(Pending);
+
+pub enum HearCheck {
+    Nothing,
+    Expired(DispatchSummary),
+    Approved(Approval),
 }
 
 #[derive(Debug)]
@@ -317,35 +330,37 @@ impl SessionDispatch {
         Ok(summary)
     }
 
-    /// Stage 2. Feed every finalized or incremental *user* transcript fragment here. A match
-    /// consumes the pending approval under the lock, so concurrent callers cannot execute twice.
-    pub async fn hear_user(&self, fragment: &str) -> HearOutcome {
-        let consumed = {
-            let mut state = self.state.lock().expect("coding state");
-            let Some(pending) = state.pending.as_ref() else {
-                return HearOutcome::Nothing;
-            };
-            if Instant::now() >= pending.expires_at {
-                let summary = pending.summary();
-                state.pending = None;
-                state.heard.clear();
-                return HearOutcome::Expired(summary);
-            }
-            state.heard.push_str(fragment);
-            let excess = state.heard.chars().count().saturating_sub(HEARD_TAIL_CHARS);
-            if excess > 0 {
-                state.heard = state.heard.chars().skip(excess).collect();
-            }
-            if contains_magic_phrase(&state.heard, &self.runtime.digest) {
-                state.heard.clear();
-                state.pending.take()
-            } else {
-                None
-            }
+    /// Stage 2, step one. Feed every *user* transcript fragment here, in order and without
+    /// awaiting anything in between. A match consumes the pending approval under the lock, so
+    /// concurrent callers (an engine failover, two transcript sources) cannot execute it twice.
+    pub fn check_user(&self, fragment: &str) -> HearCheck {
+        let mut state = self.state.lock().expect("coding state");
+        let Some(pending) = state.pending.as_ref() else {
+            return HearCheck::Nothing;
         };
-        let Some(pending) = consumed else {
-            return HearOutcome::Nothing;
-        };
+        if Instant::now() >= pending.expires_at {
+            let summary = pending.summary();
+            state.pending = None;
+            state.heard.clear();
+            return HearCheck::Expired(summary);
+        }
+        state.heard.push_str(fragment);
+        let excess = state.heard.chars().count().saturating_sub(HEARD_TAIL_CHARS);
+        if excess > 0 {
+            state.heard = state.heard.chars().skip(excess).collect();
+        }
+        if contains_magic_phrase(&state.heard, &self.runtime.digest) {
+            state.heard.clear();
+            if let Some(pending) = state.pending.take() {
+                return HearCheck::Approved(Approval(pending));
+            }
+        }
+        HearCheck::Nothing
+    }
+
+    /// Stage 2, step two: tells the webhook to run an approval `check_user` consumed.
+    pub async fn execute(&self, approval: Approval) -> HearOutcome {
+        let pending = approval.0;
         let summary = pending.summary();
         match self
             .post_event(&self.event_body("coding.execute", "execute", &pending))
@@ -353,6 +368,15 @@ impl SessionDispatch {
         {
             Ok(()) => HearOutcome::Executed(summary),
             Err(err) => HearOutcome::ExecuteFailed(summary, err.message),
+        }
+    }
+
+    /// `check_user` and `execute` in one call, for callers that may await the webhook inline.
+    pub async fn hear_user(&self, fragment: &str) -> HearOutcome {
+        match self.check_user(fragment) {
+            HearCheck::Nothing => HearOutcome::Nothing,
+            HearCheck::Expired(summary) => HearOutcome::Expired(summary),
+            HearCheck::Approved(approval) => self.execute(approval).await,
         }
     }
 
@@ -457,6 +481,63 @@ impl CodingDispatchRegistry {
             .expect("coding sessions")
             .remove(session_id);
     }
+}
+
+/// Routes one user transcript fragment through stage 2 and reports the result to the PWA.
+/// The consuming check runs inline (so fragments stay ordered); only the webhook call, which
+/// may take seconds, is spawned off the engine's event loop.
+pub fn dispatch_user_speech(
+    dispatch: &Arc<SessionDispatch>,
+    fragment: &str,
+    server_tx: &mpsc::Sender<LiveServerEvent>,
+) {
+    match dispatch.check_user(fragment) {
+        HearCheck::Nothing => {}
+        HearCheck::Expired(summary) => {
+            let tx = server_tx.clone();
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(LiveServerEvent::Meta(summary.event("coding.expired")))
+                    .await;
+            });
+        }
+        HearCheck::Approved(approval) => {
+            let dispatch = Arc::clone(dispatch);
+            let tx = server_tx.clone();
+            tokio::spawn(async move {
+                let event = match dispatch.execute(approval).await {
+                    HearOutcome::Executed(summary) => summary.event("coding.executed"),
+                    HearOutcome::ExecuteFailed(summary, error) => {
+                        let mut ev = summary.event("coding.execute_failed");
+                        ev["message"] = json!(error);
+                        ev
+                    }
+                    HearOutcome::Nothing | HearOutcome::Expired(_) => return,
+                };
+                let _ = tx.send(LiveServerEvent::Meta(event)).await;
+            });
+        }
+    }
+}
+
+/// Runs stage 1 for the voice model and reports it to the PWA; returns the text for the model.
+pub async fn run_plan(
+    dispatch: &SessionDispatch,
+    language: &str,
+    project: &str,
+    title: &str,
+    prompt: &str,
+    server_tx: &mpsc::Sender<LiveServerEvent>,
+) -> String {
+    let outcome = dispatch.plan(project, title, prompt).await;
+    let event = match &outcome {
+        Ok(summary) => summary.event("coding.planned"),
+        Err(err) => {
+            json!({ "type": "coding.plan_failed", "code": err.code, "message": err.message })
+        }
+    };
+    let _ = server_tx.send(LiveServerEvent::Meta(event)).await;
+    plan_result_text(language, &outcome)
 }
 
 /// Instructions appended to the voice system prompt when planning is available. They describe

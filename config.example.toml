@@ -93,6 +93,18 @@ max_pdf_pages = 40
 extract_timeout_seconds = 10
 pdftotext_bin = "pdftotext"
 
+# Voice coding dispatch (optional, off by default). The voice model can only PREPARE a coding
+# task; it runs when the user's own spoken words contain the magic phrase, checked by the gateway.
+# Create the hash with:  printf '%s\n' 'a private phrase' | agenttalk-gateway hash-phrase
+# [voice.coding_dispatch]
+# enabled = true
+# webhook_url = "https://hooks.example.com/coding"    # https, or http only to localhost
+# hmac_secret_file = "coding.secret"                  # chmod 0600; or hmac_secret_env = "NAME"
+# magic_phrase_sha256 = "<64 hex characters from hash-phrase>"
+# allowed_projects = ["api", "web"]
+# allowed_subjects = ["alice"]                        # web_users subjects
+# approval_ttl_secs = 300
+
 # Logical agents configured strictly on the server.
 # Clients only see the logical agent key (e.g. "assistant"), never raw profile names.
 
@@ -149,6 +161,15 @@ agent = "assistant"
 scopes = ["session:chat"]
 allowed_context_sources = []
 
+# Token that lets an agent post to the web inbox (POST /v1/notify). Not valid for web_users.
+# [[tokens]]
+# client_id = "notifier"
+# subject = "alice"
+# token_env = "AGENTTALK_TOKEN_NOTIFY"
+# channel = "automation"
+# agent = "assistant"
+# scopes = ["notify:send"]
+
 # Embedded Voice Live PWA & per-device cookie authentication (optional).
 [web]
 enabled = true
@@ -156,6 +177,12 @@ enabled = true
 cookie_secure = true
 session_ttl_days = 30
 app_title = "AgentTalk Voice"
+
+# Web Push for the PWA inbox. Generate keys with: agenttalk-gateway vapid-keys --out-dir ./keys
+# [web.push]
+# enabled = true
+# vapid_private_key_file = "keys/vapid.key"
+# subject = "mailto:ops@example.com"
 
 # Generate Argon2id hashes with:
 #   printf 'your-password\n' | agenttalk-gateway hash-password

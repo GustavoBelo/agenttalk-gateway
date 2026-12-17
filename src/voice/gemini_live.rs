@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{DelegationDepth, GeminiBackendKind, TokenPrincipal, VoiceEngineId};
 use crate::server::GatewayState;
+use crate::voice::coding_dispatch::{self, CODING_PLAN_TOOL};
 use crate::voice::delegation::{
     TranscriptRingBuffer, build_voice_system_prompt, execute_delegation,
 };
@@ -59,12 +60,21 @@ fn build_setup_payload(
         GeminiBackendKind::AiStudio => gemini_cfg.ai_studio.model.clone(),
     };
 
-    let system_prompt = build_voice_system_prompt(
+    let coding = state.coding_dispatch.get(&params.session_id);
+    let mut system_prompt = build_voice_system_prompt(
         &params.display_name,
         &params.language,
         params.persona.as_deref(),
         Some(speaker_name),
     );
+    if let Some(dispatch) = &coding {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&coding_dispatch::prompt_addendum(
+            &params.language,
+            dispatch.allowed_projects(),
+            false,
+        ));
+    }
 
     let mut session_resumption = json!({});
     if let Some(handle) = resumption_handle.filter(|h| !h.is_empty()) {
@@ -131,6 +141,14 @@ fn build_setup_payload(
         }]
     });
 
+    // Stage 1 only: the model can prepare a coding task but has no tool that approves one.
+    if let Some(dispatch) = &coding {
+        setup["tools"][0]["functionDeclarations"]
+            .as_array_mut()
+            .expect("function declarations")
+            .push(coding_plan_declaration(dispatch.allowed_projects()));
+    }
+
     if gemini_cfg.context_compression_trigger_tokens > 0
         && gemini_cfg.context_compression_target_tokens > 0
     {
@@ -143,6 +161,30 @@ fn build_setup_payload(
     }
 
     json!({ "setup": setup })
+}
+
+fn coding_plan_declaration(projects: &[String]) -> Value {
+    json!({
+        "name": CODING_PLAN_TOOL,
+        "description": "Prepare (not run) a coding task for one of the allowed projects. Nothing executes until the user confirms by voice; you cannot confirm for them.",
+        "behavior": "NON_BLOCKING",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "project": {
+                    "type": "STRING",
+                    "enum": projects,
+                    "description": "Which project the task belongs to."
+                },
+                "title": { "type": "STRING", "description": "Short title, a few words." },
+                "prompt": {
+                    "type": "STRING",
+                    "description": "Complete, self-contained instructions for the coding agent."
+                }
+            },
+            "required": ["project", "title", "prompt"]
+        }
+    })
 }
 
 async fn build_ws_request(
@@ -799,6 +841,10 @@ pub async fn run_gemini_live_session_with_timing(
                         {
                             transcripts.user.push_str(frag);
                             emit_partial("user", &transcripts.user, server_tx).await;
+                            // Approval is the user's own voice only: assistant text never gets here.
+                            if let Some(dispatch) = state.coding_dispatch.get(&params.session_id) {
+                                coding_dispatch::dispatch_user_speech(&dispatch, frag, server_tx);
+                            }
                         }
 
                         if let Some(frag) = sc
@@ -888,6 +934,33 @@ pub async fn run_gemini_live_session_with_timing(
                                 continue;
                             }
                             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                            if name == CODING_PLAN_TOOL {
+                                let field = |key: &str| {
+                                    args.get(key).and_then(Value::as_str).unwrap_or("").to_string()
+                                };
+                                let (project, title, prompt) =
+                                    (field("project"), field("title"), field("prompt"));
+                                active_calls.insert(call_id.clone(), CancellationToken::new());
+                                let dispatch = state.coding_dispatch.get(&params.session_id);
+                                let lang = params.language.clone();
+                                let done_tx = tool_done_tx.clone();
+                                let tx = server_tx.clone();
+                                tokio::spawn(async move {
+                                    let result_text = match dispatch {
+                                        Some(d) => {
+                                            coding_dispatch::run_plan(
+                                                &d, &lang, &project, &title, &prompt, &tx,
+                                            )
+                                            .await
+                                        }
+                                        None => "Coding dispatch is not available.".to_string(),
+                                    };
+                                    let _ = done_tx
+                                        .send(CompletedToolCall { call_id, name, result_text })
+                                        .await;
+                                });
+                                continue;
+                            }
                             let request_text = args
                                 .get("request")
                                 .and_then(Value::as_str)

@@ -31,6 +31,7 @@ use crate::config::{
     CodexLiveConfig, CodexTransport, DelegationDepth, TokenPrincipal, VoiceEngineId,
 };
 use crate::server::GatewayState;
+use crate::voice::coding_dispatch;
 use crate::voice::delegation::{
     TranscriptRingBuffer, build_voice_system_prompt, execute_delegation, is_junk_delegation,
     is_portuguese,
@@ -991,12 +992,21 @@ pub async fn run_codex_live_session_with_timing(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| principal.speaker_label());
-    let system_prompt = build_voice_system_prompt(
+    let mut system_prompt = build_voice_system_prompt(
         &params.display_name,
         &params.language,
         params.persona.as_deref(),
         Some(speaker),
     );
+    // Realtime has no custom function tools: planning rides on a marked handoff instead.
+    if let Some(dispatch) = state.coding_dispatch.get(&params.session_id) {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&coding_dispatch::prompt_addendum(
+            &params.language,
+            dispatch.allowed_projects(),
+            true,
+        ));
+    }
     let skip_instr = if is_portuguese(&params.language) {
         AGENT_INSTR_SKIP_PT
     } else {
@@ -1230,6 +1240,7 @@ pub async fn run_codex_live_session_with_timing(
                                 q.request_text,
                                 q.via_oai_dc,
                                 deleg_tx.clone(),
+                                server_tx.clone(),
                             );
                             active_deleg_cancel = Some(cancel);
                             let _ = server_tx.send(LiveServerEvent::State { state: "processing" }).await;
@@ -1355,6 +1366,11 @@ pub async fn run_codex_live_session_with_timing(
                         let role = p.get("role").and_then(Value::as_str).unwrap_or("assistant");
                         let text = p.get("text").and_then(Value::as_str).unwrap_or("").trim();
                         if !text.is_empty() {
+                            if role == "user"
+                                && let Some(dispatch) = state.coding_dispatch.get(&params.session_id)
+                            {
+                                coding_dispatch::dispatch_user_speech(&dispatch, text, server_tx);
+                            }
                             transcript_buf.lock().expect("transcript buf").push(role, text);
                             let _ = server_tx.send(LiveServerEvent::Transcript {
                                 role: role.to_string(),
@@ -1510,6 +1526,11 @@ async fn handle_oai_event(
                     .unwrap_or("")
                     .trim();
                 if !text.is_empty() && (role == "user" || role == "assistant") {
+                    if role == "user"
+                        && let Some(dispatch) = state.coding_dispatch.get(&params.session_id)
+                    {
+                        coding_dispatch::dispatch_user_speech(&dispatch, text, server_tx);
+                    }
                     transcript_buf
                         .lock()
                         .expect("transcript buf")
@@ -1676,6 +1697,7 @@ async fn handle_delegation_item(
         req_text,
         via_oai_dc,
         deleg_tx.clone(),
+        server_tx.clone(),
     );
     *active_deleg_cancel = Some(cancel);
 }
@@ -1690,6 +1712,7 @@ fn spawn_delegation_task(
     request_text: String,
     via_oai_dc: bool,
     deleg_tx: mpsc::Sender<DelegationDone>,
+    server_tx: mpsc::Sender<LiveServerEvent>,
 ) -> CancellationToken {
     let cancel = CancellationToken::new();
     let cancel_task = cancel.clone();
@@ -1702,6 +1725,31 @@ fn spawn_delegation_task(
         .recent_context_block(3, &lang);
 
     tokio::spawn(async move {
+        // A marked handoff prepares a coding task. It never reaches the backend agent and can
+        // only plan: approval is verified by the gateway from the user's own speech.
+        if request_text.trim_start().starts_with("CODING_PLAN") {
+            let response_text = match (
+                coding_dispatch::parse_plan_marker(&request_text),
+                state.coding_dispatch.get(&sid),
+            ) {
+                (Some((project, title, prompt)), Some(dispatch)) => {
+                    coding_dispatch::run_plan(
+                        &dispatch, &lang, &project, &title, &prompt, &server_tx,
+                    )
+                    .await
+                }
+                _ => "Coding dispatch is not available or the request was malformed.".to_string(),
+            };
+            let _ = deleg_tx
+                .send(DelegationDone {
+                    item_id,
+                    response_text,
+                    via_oai_dc,
+                    cancel: cancel_done,
+                })
+                .await;
+            return;
+        }
         let outcome = execute_delegation(
             state,
             &principal,

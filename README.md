@@ -127,6 +127,81 @@ extract_timeout_seconds = 10    # wall-clock cap on one extraction
 pdftotext_bin = "pdftotext"     # use an absolute path under launchd, which has no PATH
 ```
 
+### Text inbox, notifications and link cards
+
+The PWA has a second tab with the user's persistent text inbox (stored per
+`subject` in SQLite, newest 500 kept). It works with the keyboard as well as with
+the microphone: `POST /v1/web/messages` sends text to the user's agent and returns
+the reply. An agent can also write to the inbox on its own:
+
+- `POST /v1/notify` takes `{ "text", "title"?, "subject"?, "cards"? }` with
+  `Authorization: Bearer <token>`. The token needs the `notify:send` scope (valid
+  for `[[tokens]]` only, never for a browser session). `subject` defaults to the
+  token's own and may name another configured web user.
+- A card is `{ "title", "subtitle"?, "url", "kind": "waze" | "maps" | "tel" | "link" }`.
+  URLs are checked against an allowlist per kind (`https://`, `waze://`, `tel:`,
+  `geo:`); `javascript:`, `data:`, `file:` and plain `http://` are rejected.
+- `scripts/agenttalk-notify.py` is a zero-dependency helper for a Hermes agent
+  (`AGENTTALK_URL` and `AGENTTALK_TOKEN`), also importable as `notify()`.
+
+```sh
+agenttalk-notify.py "Leave now to arrive on time." \
+  --waze "Open in Waze::-23.5505,-46.6333" --tel "Call::+5511999990000"
+```
+
+Web Push (optional) notifies subscribed devices when a message arrives:
+
+```sh
+agenttalk-gateway vapid-keys --out-dir ./keys   # prints the [web.push] block
+```
+
+```toml
+[web.push]
+enabled = true
+vapid_private_key_file = "keys/vapid.key"       # mode 0600
+subject = "mailto:ops@example.com"              # contact for push services
+```
+
+Subscriptions (`POST /v1/web/push/subscriptions`) must use `https://` push-service
+hosts: loopback, private and link-local addresses are refused (and re-checked when
+a push is sent), and logging out removes the browser's subscription. The PWA also
+keeps the screen awake during a call.
+
+### Voice coding dispatch (plan, then spoken approval)
+
+Off by default. When enabled, the live voice model gets one extra capability:
+*preparing* a coding task (`dispatch_coding_plan`; on Codex realtime, a handoff
+marked `CODING_PLAN <project> | <title> | <prompt>`). The gateway signs
+(`X-AgentTalk-Signature: sha256=<HMAC-SHA256 of the body>`) and POSTs a
+`coding.plan` event to your webhook and holds the task as the session's single
+pending approval. It runs only when the **user's own transcribed speech** on a
+logged-in web voice session contains the magic phrase; the gateway then sends
+`coding.execute` for that same `dispatch_id`, once. The model has no tool for the
+second step, never receives the phrase, and assistant speech never counts.
+
+```toml
+[voice.coding_dispatch]
+enabled = true
+webhook_url = "https://hooks.example.com/coding"   # https, or http to localhost
+hmac_secret_file = "coding.secret"                 # mode 0600; or hmac_secret_env
+magic_phrase_sha256 = "<output of hash-phrase>"
+allowed_projects = ["api", "web"]
+allowed_subjects = ["alice"]
+approval_ttl_secs = 300                            # default; max 3600
+```
+
+```sh
+printf '%s\n' 'your private phrase' | agenttalk-gateway hash-phrase
+```
+
+Only the SHA-256 of the normalized phrase (lowercase, accents folded, punctuation
+ignored) is stored. The gateway hashes every window of 1 to 6 consecutive spoken
+words and compares in constant time, so "ok, go ahead, *phrase*, thanks" works
+while the phrase stays unrecoverable from the config. Use 3 to 6 plain words:
+speech-to-text must be able to spell them back the same way each time. Webhook
+payloads: `{ event, dispatch_id, project, title, prompt, subject, mode, issued_at }`.
+Verify the signature over the raw body and reject stale `issued_at` values.
+
 ## Wire Contract
 
 See [docs/gateway-contract.md](docs/gateway-contract.md) for the full HTTP/SSE
