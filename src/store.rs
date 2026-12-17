@@ -85,6 +85,20 @@ pub struct PushSubscriptionInsert<'a> {
     pub user_agent: &'a str,
 }
 
+#[derive(Debug, Clone)]
+pub struct WebMessageRecord {
+    pub id: String,
+    pub subject: String,
+    pub agent: String,
+    pub role: String,
+    pub body: String,
+    pub cards_json: String,
+    pub created_at: String,
+}
+
+/// Messages kept per subject; older ones are dropped on insert so the inbox cannot grow forever.
+pub const MAX_WEB_MESSAGES_PER_SUBJECT: i64 = 500;
+
 /// Most subscriptions one subject may hold (one per browser/device); the oldest are dropped.
 pub const MAX_PUSH_SUBSCRIPTIONS_PER_SUBJECT: usize = 10;
 
@@ -165,6 +179,17 @@ impl SessionStore {
                  ON web_sessions (expires_at);
              CREATE INDEX IF NOT EXISTS idx_web_sessions_username
                  ON web_sessions (username);
+             CREATE TABLE IF NOT EXISTS web_messages (
+                 id TEXT PRIMARY KEY,
+                 subject TEXT NOT NULL,
+                 agent TEXT NOT NULL,
+                 role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+                 body TEXT NOT NULL,
+                 cards_json TEXT NOT NULL DEFAULT '[]',
+                 created_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_web_messages_subject
+                 ON web_messages (subject);
              CREATE TABLE IF NOT EXISTS web_push_subscriptions (
                  id TEXT PRIMARY KEY,
                  subject TEXT NOT NULL,
@@ -607,5 +632,100 @@ impl SessionStore {
             "DELETE FROM web_push_subscriptions WHERE session_token_hash = ?1",
             params![token_hash],
         )
+    }
+
+    fn row_to_web_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebMessageRecord> {
+        Ok(WebMessageRecord {
+            id: row.get(0)?,
+            subject: row.get(1)?,
+            agent: row.get(2)?,
+            role: row.get(3)?,
+            body: row.get(4)?,
+            cards_json: row.get(5)?,
+            created_at: row.get(6)?,
+        })
+    }
+
+    pub fn insert_web_message(
+        &self,
+        subject: &str,
+        agent: &str,
+        role: &str,
+        body: &str,
+        cards_json: &str,
+    ) -> rusqlite::Result<WebMessageRecord> {
+        let id = random_id("msg");
+        let conn = self.conn.lock().expect("sqlite lock");
+        conn.execute(
+            "INSERT INTO web_messages (id, subject, agent, role, body, cards_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, subject, agent, role, body, cards_json, utc_now()],
+        )?;
+        conn.execute(
+            "DELETE FROM web_messages WHERE subject = ?1 AND rowid NOT IN (
+                 SELECT rowid FROM web_messages WHERE subject = ?1
+                 ORDER BY rowid DESC LIMIT ?2)",
+            params![subject, MAX_WEB_MESSAGES_PER_SUBJECT],
+        )?;
+        conn.query_row(
+            "SELECT id, subject, agent, role, body, cards_json, created_at
+             FROM web_messages WHERE id = ?1",
+            params![id],
+            Self::row_to_web_message,
+        )
+    }
+
+    /// The newest `limit` messages of `subject`, oldest first. With `after` only messages newer
+    /// than that id come back, which lets the PWA poll cheaply.
+    pub fn list_web_messages(
+        &self,
+        subject: &str,
+        limit: usize,
+        after: Option<&str>,
+    ) -> rusqlite::Result<Vec<WebMessageRecord>> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        let floor: i64 = match after {
+            Some(id) => conn
+                .query_row(
+                    "SELECT rowid FROM web_messages WHERE id = ?1 AND subject = ?2",
+                    params![id, subject],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0),
+            None => 0,
+        };
+        let mut stmt = conn.prepare(
+            "SELECT id, subject, agent, role, body, cards_json, created_at
+             FROM web_messages WHERE subject = ?1 AND rowid > ?2
+             ORDER BY rowid DESC LIMIT ?3",
+        )?;
+        let mut rows = stmt
+            .query_map(
+                params![subject, floor, limit as i64],
+                Self::row_to_web_message,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    /// The active session the text inbox reuses, so the agent keeps the thread of the conversation.
+    pub fn find_active_session_by_title(
+        &self,
+        subject: &str,
+        channel: &str,
+        agent: &str,
+        title: &str,
+    ) -> rusqlite::Result<Option<SessionRecord>> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        conn.query_row(
+            "SELECT * FROM sessions
+             WHERE subject = ?1 AND channel = ?2 AND agent = ?3 AND title = ?4 AND status = 'active'
+             ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+            params![subject, channel, agent, title],
+            Self::row_to_session,
+        )
+        .optional()
     }
 }

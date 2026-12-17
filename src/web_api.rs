@@ -1,18 +1,24 @@
-//! Cookie-authenticated endpoints that only the PWA uses: Web Push subscriptions.
+//! Endpoints behind the PWA: Web Push subscriptions, the persistent text inbox and the
+//! bearer-token `/v1/notify` that lets an agent drop a message (with cards) into it.
 
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use futures_util::future::join_all;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::auth::{ApiError, extract_session_cookie, hash_session_token};
-use crate::push::{validate_push_endpoint, validate_subscription_keys};
-use crate::server::GatewayState;
-use crate::store::PushSubscriptionInsert;
+use crate::adapters::TurnRequest;
+use crate::auth::{ApiError, extract_session_cookie, hash_session_token, require_scope};
+use crate::cards::{LinkCard, validate_cards};
+use crate::config::DelegationDepth;
+use crate::policy::{authorize_turn_intent, build_adapter_prompt};
+use crate::push::{PushSendOutcome, validate_push_endpoint, validate_subscription_keys};
+use crate::server::{GatewayState, execute_json_turn};
+use crate::store::{PushSubscriptionInsert, WebMessageRecord, random_id};
 
 const MAX_ENDPOINT_LEN: usize = 2048;
 
@@ -130,4 +136,277 @@ pub async fn handle_push_unsubscribe(
         ));
     }
     Ok(no_store(Json(json!({ "ok": true })).into_response()))
+}
+
+// ---- text inbox ---------------------------------------------------------------------------
+
+/// Title of the session that backs the text inbox, so the agent keeps one running thread.
+const TEXT_SESSION_TITLE: &str = "web-text";
+const MAX_MESSAGE_CHARS: usize = 8000;
+const DEFAULT_LIST_LIMIT: usize = 50;
+const MAX_LIST_LIMIT: usize = 200;
+const PUSH_BODY_CHARS: usize = 140;
+
+fn message_json(m: &WebMessageRecord) -> Value {
+    let cards: Value = serde_json::from_str(&m.cards_json).unwrap_or_else(|_| json!([]));
+    json!({
+        "id": m.id,
+        "agent": m.agent,
+        "role": m.role,
+        "body": m.body,
+        "cards": cards,
+        "created_at": m.created_at,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListQuery {
+    limit: Option<usize>,
+    after: Option<String>,
+}
+
+pub async fn handle_messages_list(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<ListQuery>,
+) -> Result<Response, ApiError> {
+    let (session, _principal) = state.authenticate_cookie_session(&headers)?;
+    let limit = q
+        .limit
+        .unwrap_or(DEFAULT_LIST_LIMIT)
+        .clamp(1, MAX_LIST_LIMIT);
+    let messages = state
+        .store
+        .list_web_messages(&session.subject, limit, q.after.as_deref())
+        .map_err(store_error)?;
+    let list: Vec<Value> = messages.iter().map(message_json).collect();
+    Ok(no_store(Json(json!({ "messages": list })).into_response()))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SendMessageBody {
+    text: String,
+}
+
+fn bad_request(msg: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "bad_request", msg)
+}
+
+/// Sends a text message to the logged-in user's agent and stores both sides in the inbox, so
+/// the PWA works with the keyboard as well as with the microphone.
+pub async fn handle_messages_send(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Json(body): Json<SendMessageBody>,
+) -> Result<Response, ApiError> {
+    let (session, principal) = state.authenticate_cookie_session(&headers)?;
+    require_scope(&principal, "session:chat", None)?;
+    let text = body.text.trim().to_string();
+    if text.is_empty() || text.chars().count() > MAX_MESSAGE_CHARS {
+        return Err(bad_request(format!(
+            "'text' must be 1-{MAX_MESSAGE_CHARS} characters."
+        )));
+    }
+    let sensitivity = authorize_turn_intent(&principal, &text, "auto")?;
+
+    let record = match state
+        .store
+        .find_active_session_by_title(
+            &principal.subject,
+            &principal.channel,
+            &principal.agent,
+            TEXT_SESSION_TITLE,
+        )
+        .map_err(store_error)?
+    {
+        Some(r) => r,
+        None => state
+            .store
+            .create_session(
+                &principal.subject,
+                &principal.channel,
+                &principal.agent,
+                TEXT_SESSION_TITLE,
+                &[],
+            )
+            .map_err(store_error)?,
+    };
+
+    let agent_cfg = &state.config.agents[&record.agent];
+    let prompt = build_adapter_prompt(&text, sensitivity, agent_cfg.read_only_guardrail, &[]);
+    let turn_id = random_id("turn");
+    let cancel = state.acquire_turn(&record.session_id, turn_id.clone())?;
+    let adapter = Arc::clone(&state.adapters[&record.agent]);
+    let request = TurnRequest {
+        turn_id,
+        session_id: record.session_id.clone(),
+        channel: record.channel.clone(),
+        prompt,
+        raw_user_text: text.clone(),
+        sensitivity,
+        backend_session_id: record.backend_session_id.clone(),
+        timeout_seconds: state.config.server.turn_timeout_seconds,
+        depth: DelegationDepth::Quick,
+    };
+
+    let user_msg = state
+        .store
+        .insert_web_message(&session.subject, &record.agent, "user", &text, "[]")
+        .map_err(store_error)?;
+    let Json(turn) = execute_json_turn(
+        state.clone(),
+        principal,
+        record.clone(),
+        adapter,
+        request,
+        cancel,
+    )
+    .await?;
+    let reply_text = turn["text"].as_str().unwrap_or_default().trim().to_string();
+    let reply_text = if reply_text.is_empty() {
+        "(sem resposta)".to_string()
+    } else {
+        reply_text
+    };
+    let reply = state
+        .store
+        .insert_web_message(
+            &session.subject,
+            &record.agent,
+            "assistant",
+            &reply_text,
+            "[]",
+        )
+        .map_err(store_error)?;
+    Ok(no_store(
+        Json(json!({ "user": message_json(&user_msg), "reply": message_json(&reply) }))
+            .into_response(),
+    ))
+}
+
+// ---- /v1/notify ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct NotifyBody {
+    text: String,
+    /// Notification title; defaults to the web app title.
+    title: Option<String>,
+    #[serde(default)]
+    cards: Vec<LinkCard>,
+    /// Another web user's subject. Only subjects configured as web users are accepted.
+    subject: Option<String>,
+}
+
+fn push_payload(title: &str, text: &str, msg_id: &str) -> Vec<u8> {
+    let mut preview: String = text.chars().take(PUSH_BODY_CHARS).collect();
+    if text.chars().count() > PUSH_BODY_CHARS {
+        preview.push('…');
+    }
+    serde_json::to_vec(&json!({
+        "title": title,
+        "body": preview,
+        "message_id": msg_id,
+        "url": "/?tab=messages",
+    }))
+    .unwrap_or_default()
+}
+
+/// Pushes to every subscription of `subject`; subscriptions the push service dropped are removed.
+async fn deliver_push(state: &Arc<GatewayState>, subject: &str, payload: &[u8]) -> Value {
+    let Some(sender) = state.push.as_ref() else {
+        return json!({ "enabled": false, "attempted": 0, "delivered": 0, "expired": 0, "failed": 0 });
+    };
+    let subs = state
+        .store
+        .list_push_subscriptions(subject)
+        .unwrap_or_default();
+    let outcomes = join_all(
+        subs.iter()
+            .map(|s| sender.send(&s.endpoint, &s.p256dh, &s.auth, payload)),
+    )
+    .await;
+    let (mut delivered, mut expired, mut failed) = (0, 0, 0);
+    for (sub, outcome) in subs.iter().zip(outcomes) {
+        match outcome {
+            PushSendOutcome::Delivered(_) => delivered += 1,
+            PushSendOutcome::Expired(_) => {
+                expired += 1;
+                let _ = state
+                    .store
+                    .delete_push_subscription_by_endpoint(&sub.endpoint);
+            }
+            PushSendOutcome::RetryableFailure(_) | PushSendOutcome::PermanentFailure(_) => {
+                failed += 1
+            }
+        }
+    }
+    json!({
+        "enabled": true,
+        "attempted": subs.len(),
+        "delivered": delivered,
+        "expired": expired,
+        "failed": failed,
+    })
+}
+
+/// Lets an automation (a Hermes agent) drop an assistant message, with optional deep-link cards,
+/// into a user's inbox and ping their devices. Bearer tokens only: a browser session cannot
+/// impersonate the agent.
+pub async fn handle_notify(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Json(body): Json<NotifyBody>,
+) -> Result<Response, ApiError> {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let principal = state.authenticator.authenticate(auth)?;
+    require_scope(&principal, "notify:send", None)?;
+
+    let text = body.text.trim().to_string();
+    if text.is_empty() || text.chars().count() > MAX_MESSAGE_CHARS {
+        return Err(bad_request(format!(
+            "'text' must be 1-{MAX_MESSAGE_CHARS} characters."
+        )));
+    }
+    let subject = match body
+        .subject
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => principal.subject.clone(),
+        Some(s) if s == principal.subject => principal.subject.clone(),
+        Some(s) => state
+            .config
+            .web_users
+            .iter()
+            .find(|u| u.subject == s)
+            .map(|u| u.subject.clone())
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "permission_denied",
+                    "Unknown notification subject.",
+                )
+            })?,
+    };
+    let cards = validate_cards(body.cards, state.config.web.push.allow_private_endpoints)
+        .map_err(bad_request)?;
+    let cards_json = serde_json::to_string(&cards).unwrap_or_else(|_| "[]".into());
+
+    let msg = state
+        .store
+        .insert_web_message(&subject, &principal.agent, "assistant", &text, &cards_json)
+        .map_err(store_error)?;
+    let title = body
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| t.chars().take(80).collect::<String>())
+        .unwrap_or_else(|| state.config.web.app_title.clone());
+    let payload = push_payload(&title, &text, &msg.id);
+    let push = deliver_push(&state, &subject, &payload).await;
+    Ok(Json(json!({ "message": message_json(&msg), "push": push })).into_response())
 }

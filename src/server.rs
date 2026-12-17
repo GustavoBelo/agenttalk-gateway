@@ -223,7 +223,7 @@ impl GatewayState {
         Ok(cancel)
     }
 
-    fn acquire_turn(
+    pub(crate) fn acquire_turn(
         &self,
         session_id: &str,
         turn_id: String,
@@ -281,6 +281,11 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/v1/web/login", post(handle_web_login))
         .route("/v1/web/me", get(handle_web_me))
         .route("/v1/web/logout", post(handle_web_logout))
+        .route(
+            "/v1/web/messages",
+            get(crate::web_api::handle_messages_list).post(crate::web_api::handle_messages_send),
+        )
+        .route("/v1/notify", post(crate::web_api::handle_notify))
         .route(
             "/v1/web/push/vapid-public-key",
             get(crate::web_api::handle_vapid_public_key),
@@ -1109,7 +1114,7 @@ async fn handle_turn(
     }
 }
 
-async fn execute_json_turn(
+pub(crate) async fn execute_json_turn(
     state: Arc<GatewayState>,
     principal: TokenPrincipal,
     record: SessionRecord,

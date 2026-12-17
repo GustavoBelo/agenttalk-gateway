@@ -2,6 +2,7 @@
 
 pub mod adapters;
 pub mod auth;
+pub mod cards;
 pub mod config;
 pub mod policy;
 pub mod push;
