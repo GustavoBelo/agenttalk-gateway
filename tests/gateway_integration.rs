@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -15,16 +15,16 @@ use tokio_util::sync::CancellationToken;
 use agenttalk_gateway::adapters::hermes::HermesAdapter;
 use agenttalk_gateway::adapters::{AgentAdapter, TurnEvent, TurnRequest};
 use agenttalk_gateway::auth::{
-    require_channel_access, require_session_ownership, validate_shared_context_channels,
-    Authenticator,
+    Authenticator, require_channel_access, require_session_ownership,
+    validate_shared_context_channels,
 };
 use agenttalk_gateway::config::{
     AdapterKind, AgentConfig, GatewayConfig, HermesTransport, ServerConfig, TokenPrincipal,
 };
 use agenttalk_gateway::policy::{
-    authorize_turn_intent, build_adapter_prompt, is_personal_query, Sensitivity,
+    Sensitivity, authorize_turn_intent, build_adapter_prompt, is_personal_query,
 };
-use agenttalk_gateway::server::{build_router, GatewayState};
+use agenttalk_gateway::server::{GatewayState, build_router};
 
 fn scopes(items: &[&str]) -> BTreeSet<String> {
     items.iter().map(|s| (*s).to_string()).collect()
@@ -148,8 +148,16 @@ fn auth_policy_and_channel_isolation() {
     };
     let auth = Authenticator::new(vec![owner.clone(), guest.clone()]);
 
-    assert_eq!(auth.authenticate(Some("Bearer tok-voice")).unwrap().client_id, "voice-1");
-    assert_eq!(auth.authenticate(None).unwrap_err().status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        auth.authenticate(Some("Bearer tok-voice"))
+            .unwrap()
+            .client_id,
+        "voice-1"
+    );
+    assert_eq!(
+        auth.authenticate(None).unwrap_err().status,
+        StatusCode::UNAUTHORIZED
+    );
     assert_eq!(
         auth.authenticate(Some("Bearer wrong")).unwrap_err().status,
         StatusCode::UNAUTHORIZED
@@ -164,17 +172,25 @@ fn auth_policy_and_channel_isolation() {
         authorize_turn_intent(&owner, "O que tem na minha agenda hoje?", "auto").unwrap(),
         Sensitivity::Personal
     );
-    let denied = authorize_turn_intent(&guest, "O que tem na minha agenda hoje?", "auto").unwrap_err();
+    let denied =
+        authorize_turn_intent(&guest, "O que tem na minha agenda hoje?", "auto").unwrap_err();
     assert_eq!(denied.status, StatusCode::FORBIDDEN);
     assert_eq!(denied.required_scope, Some("personal:read"));
 
-    assert_eq!(require_channel_access(&owner, None).unwrap(), "voice-desktop");
     assert_eq!(
-        require_channel_access(&owner, Some("telegram")).unwrap_err().status,
+        require_channel_access(&owner, None).unwrap(),
+        "voice-desktop"
+    );
+    assert_eq!(
+        require_channel_access(&owner, Some("telegram"))
+            .unwrap_err()
+            .status,
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        require_session_ownership(&guest, "user-a", "voice-desktop").unwrap_err().status,
+        require_session_ownership(&guest, "user-a", "voice-desktop")
+            .unwrap_err()
+            .status,
         StatusCode::FORBIDDEN
     );
 
@@ -183,11 +199,15 @@ fn auth_policy_and_channel_isolation() {
         vec!["cli".to_string()]
     );
     assert_eq!(
-        validate_shared_context_channels(&owner, &["telegram".into()]).unwrap_err().status,
+        validate_shared_context_channels(&owner, &["telegram".into()])
+            .unwrap_err()
+            .status,
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        validate_shared_context_channels(&guest, &["cli".into()]).unwrap_err().required_scope,
+        validate_shared_context_channels(&guest, &["cli".into()])
+            .unwrap_err()
+            .required_scope,
         Some("context:share")
     );
 
@@ -287,7 +307,12 @@ async fn http_contract_open_resume_personal_refusal_sse_and_interrupt() {
         .json()
         .await
         .unwrap();
-    assert!(t2["text"].as_str().unwrap().contains("[resumed:1] Continuando"));
+    assert!(
+        t2["text"]
+            .as_str()
+            .unwrap()
+            .contains("[resumed:1] Continuando")
+    );
 
     // Turn 3: personal read-only query succeeds with personal:read
     let t3: Value = client
@@ -347,7 +372,10 @@ async fn http_contract_open_resume_personal_refusal_sse_and_interrupt() {
         .await
         .unwrap();
     let _ = client
-        .post(format!("{base}/v1/sessions/{}/turns", cli_sess["session_id"].as_str().unwrap()))
+        .post(format!(
+            "{base}/v1/sessions/{}/turns",
+            cli_sess["session_id"].as_str().unwrap()
+        ))
         .bearer_auth("tok-cli")
         .json(&json!({ "text": "Nota CLI" }))
         .send()
@@ -609,7 +637,10 @@ printf '{"type":"result","session_id":"hs_abc","exit_code":0,"text":"Olá mundo"
         cancel_clone.cancel();
     });
     let started = Instant::now();
-    let intr_res = local_adapter.run_turn(slow_req, cancel, None).await.unwrap();
+    let intr_res = local_adapter
+        .run_turn(slow_req, cancel, None)
+        .await
+        .unwrap();
     assert!(intr_res.interrupted);
     assert_eq!(intr_res.status, "interrupted");
     assert!(started.elapsed() < Duration::from_secs(2));

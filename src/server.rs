@@ -12,20 +12,20 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 
-use crate::adapters::{build_adapter, AgentAdapter, TurnEvent, TurnRequest};
+use crate::VERSION;
+use crate::adapters::{AgentAdapter, TurnEvent, TurnRequest, build_adapter};
 use crate::auth::{
-    require_channel_access, require_scope, require_session_ownership,
-    validate_shared_context_channels, ApiError, Authenticator,
+    ApiError, Authenticator, require_channel_access, require_scope, require_session_ownership,
+    validate_shared_context_channels,
 };
 use crate::config::{GatewayConfig, TokenPrincipal};
 use crate::policy::{authorize_turn_intent, build_adapter_prompt};
-use crate::store::{random_id, SessionRecord, SessionStore, TurnInsert};
-use crate::VERSION;
+use crate::store::{SessionRecord, SessionStore, TurnInsert, random_id};
 
 #[derive(Clone)]
 struct ActiveTurn {
@@ -74,7 +74,11 @@ impl GatewayState {
         guard.get(session_id).cloned()
     }
 
-    fn acquire_turn(&self, session_id: &str, turn_id: String) -> Result<CancellationToken, ApiError> {
+    fn acquire_turn(
+        &self,
+        session_id: &str,
+        turn_id: String,
+    ) -> Result<CancellationToken, ApiError> {
         let mut guard = self.active_turns.lock().expect("active turns lock");
         if guard.contains_key(session_id) {
             return Err(ApiError::new(
@@ -144,7 +148,10 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             get(handle_get_session).delete(handle_delete_session),
         )
         .route("/v1/sessions/{session_id}/turns", post(handle_turn))
-        .route("/v1/sessions/{session_id}/interrupt", post(handle_interrupt))
+        .route(
+            "/v1/sessions/{session_id}/interrupt",
+            post(handle_interrupt),
+        )
         .fallback(handle_not_found)
         .with_state(state)
 }
@@ -167,7 +174,13 @@ fn load_owned_session(
     let record = state
         .store
         .get_session(session_id)
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "store_error", e.to_string()))?
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                e.to_string(),
+            )
+        })?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "Session not found."))?;
     require_session_ownership(principal, &record.subject, &record.channel)?;
     Ok(record)
@@ -274,7 +287,11 @@ async fn handle_create_or_resume_session(
                 .store
                 .update_shared_context_channels(&existing.session_id, &shared_channels)
                 .map_err(|e| {
-                    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "store_error", e.to_string())
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "store_error",
+                        e.to_string(),
+                    )
                 })?;
         }
         return Ok((
@@ -299,7 +316,13 @@ async fn handle_create_or_resume_session(
             &title,
             &shared_channels,
         )
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "store_error", e.to_string()))?;
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                e.to_string(),
+            )
+        })?;
 
     Ok((
         StatusCode::CREATED,
@@ -329,10 +352,13 @@ async fn handle_delete_session(
     if let Some(active) = state.get_active_turn(&record.session_id) {
         active.cancel.cancel();
     }
-    state
-        .store
-        .close_session(&record.session_id)
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "store_error", e.to_string()))?;
+    state.store.close_session(&record.session_id).map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "store_error",
+            e.to_string(),
+        )
+    })?;
     Ok(Json(json!({
         "session_id": record.session_id,
         "status": "closed",
@@ -450,7 +476,8 @@ async fn handle_turn(
     let shared_excerpts = if record.shared_context_channels.is_empty() {
         Vec::new()
     } else {
-        let allowed = validate_shared_context_channels(&principal, &record.shared_context_channels)?;
+        let allowed =
+            validate_shared_context_channels(&principal, &record.shared_context_channels)?;
         state
             .store
             .get_authorized_context_excerpts(
@@ -460,7 +487,11 @@ async fn handle_turn(
                 3,
             )
             .map_err(|e| {
-                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "store_error", e.to_string())
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "store_error",
+                    e.to_string(),
+                )
             })?
     };
 
@@ -488,7 +519,10 @@ async fn handle_turn(
     };
 
     if wants_stream {
-        Ok(execute_streaming_turn(state, principal, record, adapter, request, cancel).into_response())
+        Ok(
+            execute_streaming_turn(state, principal, record, adapter, request, cancel)
+                .into_response(),
+        )
     } else {
         let json_resp =
             execute_json_turn(state, principal, record, adapter, request, cancel).await?;
@@ -508,7 +542,8 @@ async fn execute_json_turn(
     let result = adapter.run_turn(request.clone(), cancel, None).await;
     state.release_turn(&record.session_id, &request.turn_id);
 
-    let result = result.map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "adapter_error", e.0))?;
+    let result =
+        result.map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "adapter_error", e.0))?;
     let duration_ms = started.elapsed().as_millis() as u64;
 
     if let Some(ref bsid) = result.backend_session_id {
@@ -578,7 +613,11 @@ fn execute_streaming_turn(
                 if let Value::Object(ref mut map) = payload {
                     map.insert("turn_id".into(), json!(forward_turn_id));
                 }
-                if forward_tx.send(sse_event(ev.event_type, &payload)).await.is_err() {
+                if forward_tx
+                    .send(sse_event(ev.event_type, &payload))
+                    .await
+                    .is_err()
+                {
                     forward_cancel.cancel();
                     break;
                 }

@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
 
 use agenttalk_gateway::config::load_config;
-use agenttalk_gateway::server::{build_router, GatewayState};
+use agenttalk_gateway::server::{GatewayState, build_router};
 
 #[derive(Debug, Parser)]
 #[command(

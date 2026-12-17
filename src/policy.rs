@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use regex::Regex;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::auth::{require_scope, ApiError};
+use crate::auth::{ApiError, require_scope};
 use crate::config::TokenPrincipal;
 
 pub const READ_ONLY_PERSONAL_GUARDRAIL: &str = "\
@@ -61,7 +61,9 @@ fn normalize(text: &str) -> String {
 
 pub fn is_personal_query(text: &str) -> bool {
     let normalized = normalize(text);
-    personal_patterns().iter().any(|re| re.is_match(&normalized))
+    personal_patterns()
+        .iter()
+        .any(|re| re.is_match(&normalized))
 }
 
 pub fn authorize_turn_intent(
@@ -109,8 +111,9 @@ pub fn build_adapter_prompt(
         });
     }
     if !shared_context_entries.is_empty() {
-        let mut lines =
-            vec!["[Authorized Shared Context — read-only excerpts from approved channels]".to_string()];
+        let mut lines = vec![
+            "[Authorized Shared Context — read-only excerpts from approved channels]".to_string(),
+        ];
         for (source_channel, summary) in shared_context_entries {
             lines.push(format!("- ({source_channel}): {summary}"));
         }

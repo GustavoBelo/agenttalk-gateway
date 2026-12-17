@@ -284,13 +284,7 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<GatewayConfig, ConfigError>
                 },
                 general_toolsets: clean_list(entry.general_toolsets.unwrap_or_default()),
                 personal_read_toolsets: clean_list(entry.personal_read_toolsets.unwrap_or_else(
-                    || {
-                        vec![
-                            "memory".into(),
-                            "session_search".into(),
-                            "skills".into(),
-                        ]
-                    },
+                    || vec!["memory".into(), "session_search".into(), "skills".into()],
                 )),
                 read_only_guardrail: entry.read_only_guardrail.unwrap_or(true),
                 reasoning: entry.reasoning.unwrap_or_default().trim().to_string(),
@@ -339,7 +333,12 @@ pub fn load_config(path: impl AsRef<Path>) -> Result<GatewayConfig, ConfigError>
             )));
         }
 
-        let token_val = if let Some(env_name) = entry.token_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let token_val = if let Some(env_name) = entry
+            .token_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let val = env::var(env_name).unwrap_or_default().trim().to_string();
             if val.is_empty() {
                 return Err(ConfigError::Validation(format!(

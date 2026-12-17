@@ -2,10 +2,10 @@
 
 use std::collections::BTreeSet;
 
+use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
 use crate::config::TokenPrincipal;
@@ -72,7 +72,10 @@ impl Authenticator {
         Self { principals }
     }
 
-    pub fn authenticate(&self, authorization_header: Option<&str>) -> Result<TokenPrincipal, ApiError> {
+    pub fn authenticate(
+        &self,
+        authorization_header: Option<&str>,
+    ) -> Result<TokenPrincipal, ApiError> {
         let header = authorization_header.ok_or_else(|| {
             ApiError::new(
                 StatusCode::UNAUTHORIZED,

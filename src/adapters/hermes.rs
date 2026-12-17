@@ -5,7 +5,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -394,7 +394,11 @@ impl HermesAdapter {
             text,
             backend_session_id: returned_sid,
             interrupted,
-            status: if interrupted { "interrupted" } else { "completed" },
+            status: if interrupted {
+                "interrupted"
+            } else {
+                "completed"
+            },
         })
     }
 }
@@ -420,8 +424,9 @@ impl AgentAdapter for HermesAdapter {
 
 fn shell_quote(s: &str) -> String {
     if !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b','))
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b',')
+        })
     {
         return s.to_string();
     }

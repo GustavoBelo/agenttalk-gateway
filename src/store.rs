@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use chrono::Utc;
 use rand::RngCore;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 
 #[derive(Debug, Clone)]
 pub struct SessionRecord {
@@ -131,14 +131,24 @@ impl SessionStore {
     ) -> rusqlite::Result<SessionRecord> {
         let now = utc_now();
         let session_id = random_id("sess");
-        let shared_json = serde_json::to_string(shared_context_channels).unwrap_or_else(|_| "[]".into());
+        let shared_json =
+            serde_json::to_string(shared_context_channels).unwrap_or_else(|_| "[]".into());
         let conn = self.conn.lock().expect("sqlite lock");
         conn.execute(
             "INSERT INTO sessions (
                 session_id, subject, channel, agent, backend_session_id,
                 status, title, shared_context_channels, turn_count, created_at, updated_at
              ) VALUES (?1, ?2, ?3, ?4, NULL, 'active', ?5, ?6, 0, ?7, ?8)",
-            params![session_id, subject, channel, agent, title, shared_json, now, now],
+            params![
+                session_id,
+                subject,
+                channel,
+                agent,
+                title,
+                shared_json,
+                now,
+                now
+            ],
         )?;
         conn.query_row(
             "SELECT * FROM sessions WHERE session_id = ?1",
@@ -268,7 +278,8 @@ impl SessionStore {
              LIMIT ?{limit_idx}"
         );
 
-        let mut dyn_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(source_channels.len() + 2);
+        let mut dyn_params: Vec<Box<dyn rusqlite::ToSql>> =
+            Vec::with_capacity(source_channels.len() + 2);
         dyn_params.push(Box::new(subject.to_string()));
         for ch in source_channels {
             dyn_params.push(Box::new(ch.clone()));
