@@ -519,6 +519,9 @@ pub struct VoiceConfig {
     pub engine_order: Vec<VoiceEngineId>,
     pub default_language: String,
     pub max_delegation_reply_chars: usize,
+    /// A stuck backend turn must not hold the call: past this limit the turn is dropped and
+    /// the backend agent interrupted, so the next request runs instead of queueing behind it.
+    pub delegation_timeout_seconds: f64,
     pub gemini: GeminiVoiceConfig,
     pub codex_live: CodexLiveConfig,
     pub documents: DocumentConfig,
@@ -578,6 +581,7 @@ impl Default for VoiceConfig {
             ],
             default_language: "pt-BR".into(),
             max_delegation_reply_chars: 3500,
+            delegation_timeout_seconds: 60.0,
             gemini: GeminiVoiceConfig::default(),
             codex_live: CodexLiveConfig::default(),
             documents: DocumentConfig::default(),
@@ -828,6 +832,7 @@ struct RawVoiceConfig {
     engine_order: Option<Vec<String>>,
     default_language: Option<String>,
     max_delegation_reply_chars: Option<usize>,
+    delegation_timeout_seconds: Option<f64>,
     gemini: Option<RawGeminiVoiceConfig>,
     codex_live: Option<RawCodexLiveConfig>,
     documents: Option<RawDocumentConfig>,
@@ -1120,6 +1125,14 @@ fn parse_voice_config(
             ));
         }
         cfg.max_delegation_reply_chars = max_chars;
+    }
+    if let Some(secs) = raw.delegation_timeout_seconds {
+        if !secs.is_finite() || !(5.0..=900.0).contains(&secs) {
+            return Err(ConfigError::Validation(
+                "voice.delegation_timeout_seconds must be between 5 and 900".into(),
+            ));
+        }
+        cfg.delegation_timeout_seconds = secs;
     }
 
     if let Some(rg) = raw.gemini {

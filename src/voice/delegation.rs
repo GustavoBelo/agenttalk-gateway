@@ -687,7 +687,7 @@ pub async fn execute_delegation(
         raw_user_text: trimmed.to_string(),
         sensitivity,
         backend_session_id: record.backend_session_id.clone(),
-        timeout_seconds: state.config.server.turn_timeout_seconds,
+        timeout_seconds: state.config.voice.delegation_timeout_seconds,
         depth,
     };
 
@@ -737,6 +737,14 @@ pub async fn execute_delegation(
                 }
             }
         }
+        Err(err) if err.0.contains("timed out") => DelegationOutcome::Failed {
+            message: if is_portuguese(language) {
+                "Demorou demais, então cancelei esse pedido. Diga se quer que eu tente de novo."
+                    .into()
+            } else {
+                "That took too long, so I cancelled it. Say if you want me to try again.".into()
+            },
+        },
         Err(err) => DelegationOutcome::Failed {
             message: if is_portuguese(language) {
                 format!("O agente falhou ao processar o pedido: {}", err.0)

@@ -325,10 +325,7 @@ impl HermesAdapter {
         };
         let url = format!("{}{prefix}/v1/chat/completions", self.config.base_url);
 
-        let mut req = self
-            .http
-            .post(&url)
-            .timeout(Duration::from_secs_f64(request.timeout_seconds));
+        let mut req = self.http.post(&url);
 
         let api_key = if !self.config.api_key.is_empty() {
             self.config.api_key.clone()
@@ -344,43 +341,37 @@ impl HermesAdapter {
             req = req.header("X-Hermes-Session-Id", sid);
         }
 
+        // Streaming on purpose: Hermes interrupts the agent when a streaming client disconnects,
+        // but keeps a non-streaming run going to the end, and its session queues every later
+        // request behind that run. Dropping the stream on cancel or timeout is what stops it.
         let mut body = json!({
             "messages": [{ "role": "user", "content": request.prompt }],
-            "stream": false,
+            "stream": true,
         });
         let model = self.config.model_for(request.depth);
         if !model.is_empty() {
             body["model"] = json!(model);
         }
 
-        let resp = req
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| AdapterError(format!("Hermes HTTP connection failed: {e}")))?;
-
-        let status = resp.status();
-        let returned_sid = resp
-            .headers()
-            .get("X-Hermes-Session-Id")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
-            .or(request.backend_session_id);
-
-        if !status.is_success() {
-            return Err(AdapterError(format!("Hermes HTTP {status}")));
-        }
-
-        let payload: Value = resp
-            .json()
-            .await
-            .map_err(|e| AdapterError(format!("Unexpected Hermes HTTP response format: {e}")))?;
-        let text = payload
-            .pointer("/choices/0/message/content")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+        let exchange = read_streamed_reply(req.json(&body), request.backend_session_id.clone());
+        let outcome = tokio::select! {
+            res = exchange => res?,
+            _ = cancel.cancelled() => {
+                return Ok(TurnResult {
+                    text: String::new(),
+                    backend_session_id: request.backend_session_id,
+                    interrupted: true,
+                    status: "interrupted",
+                });
+            }
+            _ = tokio::time::sleep(Duration::from_secs_f64(request.timeout_seconds)) => {
+                return Err(AdapterError(format!(
+                    "Hermes turn timed out after {:.0}s.",
+                    request.timeout_seconds
+                )));
+            }
+        };
+        let (text, returned_sid) = outcome;
 
         if let Some(tx) = &events_tx
             && !text.is_empty()
@@ -393,18 +384,73 @@ impl HermesAdapter {
                 .await;
         }
 
-        let interrupted = cancel.is_cancelled();
         Ok(TurnResult {
             text,
             backend_session_id: returned_sid,
-            interrupted,
-            status: if interrupted {
-                "interrupted"
-            } else {
-                "completed"
-            },
+            interrupted: false,
+            status: "completed",
         })
     }
+}
+
+/// Sends the request and gathers the streamed `chat.completion.chunk` deltas into the reply.
+async fn read_streamed_reply(
+    req: reqwest::RequestBuilder,
+    sent_sid: Option<String>,
+) -> Result<(String, Option<String>), AdapterError> {
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| AdapterError(format!("Hermes HTTP connection failed: {e}")))?;
+
+    let status = resp.status();
+    let returned_sid = resp
+        .headers()
+        .get("X-Hermes-Session-Id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or(sent_sid);
+    if !status.is_success() {
+        return Err(AdapterError(format!("Hermes HTTP {status}")));
+    }
+
+    let mut pending: Vec<u8> = Vec::new();
+    let mut text = String::new();
+    'read: while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| AdapterError(format!("Hermes HTTP stream failed: {e}")))?
+    {
+        pending.extend_from_slice(&chunk);
+        while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = pending.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line);
+            let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else {
+                continue;
+            };
+            if data == "[DONE]" {
+                break 'read;
+            }
+            let Ok(frame) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            if let Some(err) = frame.get("error") {
+                let detail = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| err.to_string());
+                return Err(AdapterError(format!("Hermes HTTP error: {detail}")));
+            }
+            if let Some(delta) = frame
+                .pointer("/choices/0/delta/content")
+                .and_then(Value::as_str)
+            {
+                text.push_str(delta);
+            }
+        }
+    }
+    Ok((text.trim().to_string(), returned_sid))
 }
 
 #[async_trait]
