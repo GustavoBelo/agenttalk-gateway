@@ -11,7 +11,7 @@
     ready: 'Pronto',
     connecting: 'Conectando...',
     listening: 'Ouvindo',
-    thinking: 'Pensando...',
+    thinking: 'Trabalhando...',
     speaking: 'Falando',
     'mic-blocked': 'Microfone bloqueado',
     'sound-blocked': 'Som bloqueado',
@@ -52,8 +52,23 @@
   let documents = [];
   let docBusy = false;
 
+  // While the backend works the line is quiet, so a ticking clock shows the call is alive.
+  let thinkingTimer = null;
   function setState(state) {
+    const wasThinking = els.orb.dataset.state === 'thinking';
     els.orb.dataset.state = state;
+    if (state === 'thinking') {
+      if (wasThinking && thinkingTimer) return;
+      const started = Date.now();
+      const tick = () => {
+        const secs = Math.floor((Date.now() - started) / 1000);
+        els.status.textContent = secs < 2 ? 'Trabalhando...' : 'Trabalhando... ' + secs + ' s';
+      };
+      tick();
+      thinkingTimer = setInterval(tick, 1000);
+      return;
+    }
+    if (thinkingTimer) { clearInterval(thinkingTimer); thinkingTimer = null; }
     els.status.textContent = STATUS[state] || state;
   }
 

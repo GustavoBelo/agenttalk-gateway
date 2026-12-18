@@ -753,6 +753,104 @@ async fn gemini_live_tool_call_cancellation_kills_slow_adapter_without_stale_res
     gw_task.abort();
 }
 
+#[tokio::test]
+async fn gemini_live_keeps_processing_state_until_delegation_answers() {
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+
+    let mock_gemini = tokio::spawn(async move {
+        let (stream, _) = mock_listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (mut tx, mut rx) = ws.split();
+        let _ = rx.next().await; // setup
+        let send = |v: Value| WsMessage::Text(v.to_string().into());
+        tx.send(send(json!({ "setupComplete": {} }))).await.unwrap();
+        tx.send(send(json!({
+            "toolCall": { "functionCalls": [{
+                "id": "call_slow",
+                "name": "delegate_to_hermes",
+                "args": { "request": "Long running task", "intent": "general" }
+            }]}
+        })))
+        .await
+        .unwrap();
+        // The spoken acknowledgement ends while the delegation is still running.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tx.send(send(json!({ "serverContent": { "turnComplete": true } })))
+            .await
+            .unwrap();
+        // Once the result is in, the answer turn ends and the call is idle again.
+        while let Some(Ok(msg)) = rx.next().await {
+            if let WsMessage::Text(t) = msg
+                && serde_json::from_str::<Value>(&t)
+                    .unwrap()
+                    .get("toolResponse")
+                    .is_some()
+            {
+                break;
+            }
+        }
+        tx.send(send(json!({ "serverContent": { "turnComplete": true } })))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let voice = VoiceConfig {
+        gemini: GeminiVoiceConfig {
+            enabled: true,
+            backend_order: vec![GeminiBackendKind::AiStudio],
+            ai_studio: AiStudioBackendConfig {
+                enabled: true,
+                api_key: "mock-key".into(),
+                endpoint: format!("ws://{mock_addr}"),
+                ..AiStudioBackendConfig::default()
+            },
+            ..GeminiVoiceConfig::default()
+        },
+        ..VoiceConfig::default()
+    };
+    let state = build_test_gateway(&tmp, voice, 300);
+    let sess = state
+        .store
+        .create_session("owner", "voice-desktop", "assistant", "states", &[])
+        .unwrap();
+    let app = build_router(Arc::clone(&state));
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let gw_task = tokio::spawn(async move {
+        axum::serve(gw_listener, app).await.unwrap();
+    });
+
+    let ws_url = format!("ws://{gw_addr}/v1/sessions/{}/live", sess.session_id);
+    let mut client = connect_client_ws(&ws_url, "tok-owner").await;
+    let mut states = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(msg)) = client.next().await {
+            if let WsMessage::Text(t) = msg {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == "state" {
+                    states.push(v["state"].as_str().unwrap_or_default().to_string());
+                    if states.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    // Ready, delegation started, acknowledgement over (still working), answer over.
+    assert_eq!(
+        states,
+        ["listening", "processing", "processing", "listening"]
+    );
+
+    let _ = client.close(None).await;
+    mock_gemini.abort();
+    gw_task.abort();
+}
+
 /// Live Gemini smoke test: skips cleanly when no credentials are configured in the environment.
 #[tokio::test]
 #[ignore = "live network smoke test; run explicitly when Google credentials are configured"]

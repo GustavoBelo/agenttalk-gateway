@@ -45,7 +45,7 @@ pub fn voice_live_turn_note(language: &str) -> &'static str {
 }
 
 /// Builds the concise system prompt for the thin real-time voice front-end model.
-/// Keeps it compact (~1.2-2.2k chars) so the voice model delegates real work to the backend agent.
+/// Keeps it compact (~2-3k chars) so the voice model delegates real work to the backend agent.
 pub fn build_voice_system_prompt(
     display_name: &str,
     language: &str,
@@ -77,19 +77,44 @@ pub fn build_voice_system_prompt(
         sections.push(format!("TONE & PERSONA:\n{clipped}"));
     }
 
-    let lang_directive = if is_portuguese(language) {
+    let pt = is_portuguese(language);
+    let lang_directive = if pt {
         "LANGUAGE: Speak in the user's language (default Brazilian Portuguese / pt-BR). \
-         Never mix languages. Sound concise and natural for spoken audio."
+         Never mix languages."
     } else {
-        "LANGUAGE: Speak in the user's language without mixing languages. \
-         Sound concise and natural for spoken audio."
+        "LANGUAGE: Speak in the user's language without mixing languages."
     };
     sections.push(lang_directive.to_string());
 
-    let ack_example = if is_portuguese(language) {
-        "Deixa eu checar isso agora..."
+    // Fluidity lives here, not in each persona: a silent or flat voice reads as a dropped call.
+    let (fillers, think_aloud) = if pt {
+        (
+            "'hmm', 'ah, entendi', 'nossa', 'então...', 'olha', 'deixa eu ver'",
+            "'hmm, deixa eu pensar... acho que...'",
+        )
     } else {
-        "Sure, let me check that..."
+        (
+            "'hmm', 'oh, got it', 'wow', 'so...', 'let me see'",
+            "'hmm, let me think... I'd say...'",
+        )
+    };
+    sections.push(format!(
+        "SPEAKING STYLE:\nTalk like a person on a phone call, not a narrator: short, varied \
+         sentences with natural interjections ({fillers}), a short laugh when something is \
+         genuinely funny, and a brief think-aloud before an answer that needs a moment \
+         ({think_aloud}). Keep it light: at most one filler or laugh per reply."
+    ));
+
+    let (ack_example, still_example) = if pt {
+        (
+            "Hmm, deixa eu ver isso pra você...",
+            "Ainda tô vendo aqui, só mais um pouquinho...",
+        )
+    } else {
+        (
+            "Hmm, let me look into that...",
+            "Still on it, just a moment...",
+        )
     };
 
     sections.push(format!(
@@ -100,8 +125,10 @@ pub fn build_voice_system_prompt(
          something already answered (e.g. 'ok', 'beleza', 'valeu', 'alô', 'tá me ouvindo?'). \
          Answer those briefly yourself.\n\
          - If a request is ambiguous, ask ONE short clarifying question before delegating.\n\
-         - While a delegated request is running: say ONE brief phrase ('{ack_example}') and wait \
-         silently without inventing results or re-delegating.\n\
+         - When you delegate, say a short natural acknowledgement out loud at once \
+         ('{ack_example}') so the user never hears dead air. While it runs, stay present: if \
+         the user talks, answer briefly and say you are still on it ('{still_example}'). Never \
+         invent results or re-delegate the same request.\n\
          - When the backend result arrives, read or summarize the key facts naturally in 1-3 short \
          spoken sentences without markdown, bullet lists, or raw URLs."
     ));
