@@ -163,16 +163,30 @@
   });
 
   // ---- playback -----------------------------------------------------------------------------
+  let echoGuardUntil = 0;
+  // Minimum RMS (0..1) required for mic audio to pass while the assistant is speaking on speaker,
+  // preventing speaker bleed from triggering false server-side VAD interruptions on iOS Safari.
+  const ECHO_GATE_RMS = 0.085;
+  const ECHO_HANGOVER_MS = 260;
+
+  function setAudioSession(type) {
+    if (navigator.audioSession) {
+      try { navigator.audioSession.type = type; } catch (_) { /* unsupported */ }
+    }
+  }
+
   function flushPlayback() {
     for (const s of sources) {
       try { s.onended = null; s.stop(); } catch (_) { /* already stopped */ }
     }
     sources = new Set();
     playHead = 0;
+    echoGuardUntil = 0;
   }
 
   function playPcm(buf) {
     if (!ctx || soundMuted || buf.byteLength < 2) return;
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
     const pcm = new Int16Array(buf, 0, Math.floor(buf.byteLength / 2));
     const audio = ctx.createBuffer(1, pcm.length, playRate);
     const ch = audio.getChannelData(0);
@@ -180,23 +194,51 @@
     const src = ctx.createBufferSource();
     src.buffer = audio;
     src.connect(gain);
-    const start = Math.max(ctx.currentTime + 0.02, playHead);
+    // 120 ms initial jitter buffer absorbs mobile/tailnet bursts without gaps.
+    const start = playHead > ctx.currentTime + 0.01 ? playHead : ctx.currentTime + 0.12;
     src.start(start);
     playHead = start + audio.duration;
+    const endMs = performance.now() + Math.max(0, (playHead - ctx.currentTime) * 1000) + ECHO_HANGOVER_MS;
+    if (endMs > echoGuardUntil) echoGuardUntil = endMs;
     sources.add(src);
     src.onended = () => sources.delete(src);
+  }
+
+  function pcmRms(buf) {
+    const view = new Int16Array(buf, 0, Math.floor(buf.byteLength / 2));
+    if (!view.length) return 0;
+    let sum = 0;
+    for (let i = 0; i < view.length; i++) {
+      const s = view[i] / 32768;
+      sum += s * s;
+    }
+    return Math.sqrt(sum / view.length);
   }
 
   // ---- microphone ---------------------------------------------------------------------------
   function sendFrame(buf) {
     if (micMuted || !ws || ws.readyState !== WebSocket.OPEN) return;
+    if ((sources.size > 0 || performance.now() < echoGuardUntil) && pcmRms(buf) < ECHO_GATE_RMS) {
+      return;
+    }
     ws.send(buf);
   }
 
   async function startMic() {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
-    });
+    setAudioSession('auto');
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: { ideal: true },
+          noiseSuppression: { ideal: true },
+          autoGainControl: { ideal: true },
+          channelCount: 1,
+        },
+      });
+    } catch (_) {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    }
+    setAudioSession('play-and-record');
     stream.getAudioTracks().forEach((t) => { t.enabled = !micMuted; });
     micSource = ctx.createMediaStreamSource(stream);
     if (ctx.audioWorklet) {
@@ -238,6 +280,7 @@
     if (micSource) { try { micSource.disconnect(); } catch (_) { /* gone */ } }
     if (stream) stream.getTracks().forEach((t) => t.stop());
     micNode = micSource = stream = null;
+    setAudioSession('auto');
   }
 
   // ---- session ------------------------------------------------------------------------------
