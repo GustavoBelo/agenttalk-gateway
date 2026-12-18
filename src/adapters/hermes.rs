@@ -416,6 +416,7 @@ async fn read_streamed_reply(
 
     let mut pending: Vec<u8> = Vec::new();
     let mut text = String::new();
+    let mut event: Option<String> = None;
     'read: while let Some(chunk) = resp
         .chunk()
         .await
@@ -425,9 +426,27 @@ async fn read_streamed_reply(
         while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = pending.drain(..=pos).collect();
             let line = String::from_utf8_lossy(&line);
-            let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else {
+            let line = line.trim();
+            if line.is_empty() {
+                event = None;
+                continue;
+            }
+            if let Some(name) = line.strip_prefix("event:") {
+                event = Some(name.trim().to_string());
+                continue;
+            }
+            let Some(data) = line.strip_prefix("data:").map(str::trim) else {
                 continue;
             };
+            // Text streamed before a tool call is the agent narrating its next step; the
+            // non-streaming reply carried only the final message, so keep just that.
+            if event.as_deref() == Some("hermes.tool.progress") {
+                text.clear();
+                continue;
+            }
+            if event.is_some() {
+                continue;
+            }
             if data == "[DONE]" {
                 break 'read;
             }

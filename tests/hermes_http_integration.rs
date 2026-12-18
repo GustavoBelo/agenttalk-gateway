@@ -89,15 +89,17 @@ fn delta(text: &str) -> String {
 }
 
 #[tokio::test]
-async fn joins_streamed_deltas_and_keeps_the_session_id() {
+async fn keeps_only_the_final_message_and_the_session_id() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let (body_tx, body_rx) = oneshot::channel();
     tokio::spawn(async move {
         let (mut sock, _) = listener.accept().await.unwrap();
         let _ = body_tx.send(read_request(&mut sock).await);
+        let tool = "event: hermes.tool.progress\ndata: {\"tool\": \"terminal\", \"status\": \"running\"}\n\n";
         let reply = format!(
-            "{SSE_HEAD}{}{}data: [DONE]\n\n",
+            "{SSE_HEAD}{}{tool}{}{}data: [DONE]\n\n",
+            delta("Vou consultar a previsão."),
             delta("Vai chover "),
             delta("na terça.")
         );
