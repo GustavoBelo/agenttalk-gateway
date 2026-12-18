@@ -154,7 +154,7 @@ const DEFAULT_LIST_LIMIT: usize = 50;
 const MAX_LIST_LIMIT: usize = 200;
 const PUSH_BODY_CHARS: usize = 140;
 
-fn message_json(m: &WebMessageRecord) -> Value {
+pub fn message_json(m: &WebMessageRecord) -> Value {
     let cards: Value = serde_json::from_str(&m.cards_json).unwrap_or_else(|_| json!([]));
     json!({
         "id": m.id,

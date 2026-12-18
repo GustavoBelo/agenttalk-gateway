@@ -9,6 +9,7 @@ pub mod gcp_auth;
 pub mod gemini_live;
 pub mod meter;
 pub mod orchestrator;
+pub mod show_link;
 
 use serde_json::{Value, json};
 

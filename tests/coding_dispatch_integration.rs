@@ -377,6 +377,7 @@ async fn plan_is_signed_and_only_the_spoken_phrase_executes_it_once() {
         declared_tools(&gemini),
         [
             "delegate_to_hermes",
+            "show_link",
             "dispatch_coding_plan",
             "check_coding_dispatch_status",
         ]
@@ -533,7 +534,7 @@ async fn other_subjects_and_bearer_clients_get_no_dispatch_tool() {
     let gw = spawn_gateway(gemini.addr, &hook.url, 300).await;
     let mut bob = connect_voice(&gw, Who::Web("bob", "bob-pass")).await;
     wait_event(&mut bob, "live.ready").await;
-    assert_eq!(declared_tools(&gemini), ["delegate_to_hermes"]);
+    assert_eq!(declared_tools(&gemini), ["delegate_to_hermes", "show_link"]);
     assert!(
         !gemini.setups.lock().unwrap()[0]
             .to_string()
@@ -545,7 +546,7 @@ async fn other_subjects_and_bearer_clients_get_no_dispatch_tool() {
     let gw = spawn_gateway(gemini.addr, &hook.url, 300).await;
     let mut bearer = connect_voice(&gw, Who::Bearer("tok-bearer")).await;
     wait_event(&mut bearer, "live.ready").await;
-    assert_eq!(declared_tools(&gemini), ["delegate_to_hermes"]);
+    assert_eq!(declared_tools(&gemini), ["delegate_to_hermes", "show_link"]);
 
     // Even a forged call and the right phrase from them do nothing.
     plan_call(&gemini, "api");
