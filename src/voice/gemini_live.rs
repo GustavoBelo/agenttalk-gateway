@@ -1019,6 +1019,7 @@ pub async fn run_gemini_live_session_with_timing(
                             }
                             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
                             if name == CODING_STATUS_TOOL {
+                                active_calls.insert(call_id.clone(), CancellationToken::new());
                                 let result_text = match state.coding_dispatch.get(&params.session_id)
                                 {
                                     Some(d) => d.status_text(&params.language),
