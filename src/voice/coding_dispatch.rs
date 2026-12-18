@@ -293,15 +293,39 @@ impl SessionDispatch {
         })
     }
 
-    /// Stage 1. Validates the request, tells the webhook, and parks it as the pending approval
-    /// (replacing any earlier one). The webhook is told before anything is parked, so a failed
-    /// plan never leaves an approval waiting.
+    /// Stage 1. Validates the request, tells the webhook, and parks it as the pending approval.
+    /// Rejects creating a new plan while an unexpired plan is still awaiting the user's spoken
+    /// confirmation phrase, preventing the voice model from overwriting the pending approval or
+    /// clearing the transcript tail when the user speaks the confirmation phrase.
     pub async fn plan(
         &self,
         project: &str,
         title: &str,
         prompt: &str,
     ) -> Result<DispatchSummary, DispatchError> {
+        {
+            let mut state = self.state.lock().expect("coding state");
+            if let Some(existing) = state.pending.as_ref() {
+                if Instant::now() < existing.expires_at {
+                    return Err(DispatchError::new(
+                        "plan_already_pending",
+                        format!(
+                            "Plan \"{}\" ({}) is already waiting for the user's spoken confirmation \
+                             phrase. Do NOT call {CODING_PLAN_TOOL} again to confirm or execute; \
+                             wait for the user's phrase or call {CODING_STATUS_TOOL}.",
+                            existing.title, existing.project
+                        ),
+                    ));
+                }
+                let expired = existing.summary();
+                state.last_outcome = Some(LastOutcome::Expired {
+                    title: expired.title,
+                    project: expired.project,
+                });
+                state.pending = None;
+                state.heard.clear();
+            }
+        }
         let project = project.trim();
         let canonical = self
             .runtime
@@ -774,13 +798,25 @@ pub async fn run_plan(
     server_tx: &mpsc::Sender<LiveServerEvent>,
 ) -> String {
     let outcome = dispatch.plan(project, title, prompt).await;
-    let event = match &outcome {
-        Ok(summary) => summary.event("coding.planned"),
-        Err(err) => {
-            json!({ "type": "coding.plan_failed", "code": err.code, "message": err.message })
+    match &outcome {
+        Ok(summary) => {
+            let _ = server_tx
+                .send(LiveServerEvent::Meta(summary.event("coding.planned")))
+                .await;
         }
-    };
-    let _ = server_tx.send(LiveServerEvent::Meta(event)).await;
+        Err(err) if err.code == "plan_already_pending" => {
+            // Keep the existing pending plan visible in the PWA instead of flashing an error.
+        }
+        Err(err) => {
+            let _ = server_tx
+                .send(LiveServerEvent::Meta(json!({
+                    "type": "coding.plan_failed",
+                    "code": err.code,
+                    "message": err.message,
+                })))
+                .await;
+        }
+    }
     plan_result_text(language, &outcome)
 }
 
@@ -806,6 +842,8 @@ pub fn prompt_addendum(language: &str, projects: &[String], via_marker: bool) ->
              Isso apenas PREPARA o trabalho: nada é executado até o usuário confirmar por voz \
              com a frase de confirmação pessoal dele. Depois de preparar, diga o título e peça \
              a confirmação. Você não conhece essa frase: nunca a peça, adivinhe ou repita. \
+             NUNCA chame {CODING_PLAN_TOOL} de novo quando o usuário estiver confirmando ou \
+             repetindo a frase de confirmação: essa ferramenta serve só para criar um plano novo. \
              Se o usuário perguntar sobre a frase de confirmação ou sobre o disparo para o T3 Code, \
              NÃO delegue ao agente backend: explique diretamente que o gateway valida a frase \
              configurada automaticamente por hash após você preparar um plano com {CODING_PLAN_TOOL}, \
@@ -820,7 +858,9 @@ pub fn prompt_addendum(language: &str, projects: &[String], via_marker: bool) ->
              ({list}), {how} with the project, a short title and complete instructions. This only \
              PREPARES the work: nothing runs until the user confirms by voice with their personal \
              confirmation phrase. After preparing, state the title and ask for confirmation. You \
-             do not know that phrase: never ask for, guess or repeat it. If the user asks about \
+             do not know that phrase: never ask for, guess or repeat it. NEVER call \
+             {CODING_PLAN_TOOL} again when the user is confirming or repeating their confirmation \
+             phrase: that tool only creates a new plan. If the user asks about \
              the confirmation phrase or T3 Code dispatch, do NOT delegate to the backend agent: \
              explain directly that the gateway validates the configured phrase by hash after a \
              plan is prepared with {CODING_PLAN_TOOL}, and that normal personal actions (calendar, \
