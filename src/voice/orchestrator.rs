@@ -28,6 +28,9 @@ pub const COOLDOWN_CODEX: &str = "gpt-live-subscription";
 /// How long a dropped call's recent transcript is kept for the client to reconnect to it.
 const TRANSCRIPT_KEEP: Duration = Duration::from_secs(30 * 60);
 
+/// Kept well inside the window in which Gemini accepts a resumption handle.
+const GEMINI_HANDLE_KEEP: Duration = Duration::from_secs(60 * 60);
+
 type SharedTranscript = Arc<Mutex<TranscriptRingBuffer>>;
 
 pub struct EngineOrchestrator {
@@ -35,6 +38,9 @@ pub struct EngineOrchestrator {
     /// Per voice session, so a client that reconnects after a network drop picks the
     /// conversation up where it was instead of starting the model from scratch.
     transcripts: Mutex<HashMap<String, (SharedTranscript, Instant)>>,
+    /// Latest Gemini resumption handle per voice session and backend: a reconnecting client
+    /// resumes the very same model session, with its full context.
+    gemini_handles: Mutex<HashMap<String, (String, Instant)>>,
 }
 
 impl Default for EngineOrchestrator {
@@ -48,7 +54,21 @@ impl EngineOrchestrator {
         Self {
             cooldowns: Mutex::new(HashMap::new()),
             transcripts: Mutex::new(HashMap::new()),
+            gemini_handles: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// A handle still young enough to resume (Gemini keeps them for a while after a drop).
+    pub fn gemini_resumption(&self, key: &str) -> Option<String> {
+        let mut guard = self.gemini_handles.lock().expect("handles lock");
+        let now = Instant::now();
+        guard.retain(|_, (_, at)| now.duration_since(*at) < GEMINI_HANDLE_KEEP);
+        guard.get(key).map(|(h, _)| h.clone())
+    }
+
+    pub fn store_gemini_resumption(&self, key: &str, handle: &str) {
+        let mut guard = self.gemini_handles.lock().expect("handles lock");
+        guard.insert(key.to_string(), (handle.to_string(), Instant::now()));
     }
 
     /// The session's transcript buffer, shared by every connection to that session.

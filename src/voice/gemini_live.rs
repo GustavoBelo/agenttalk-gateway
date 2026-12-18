@@ -533,7 +533,11 @@ pub async fn run_gemini_live_session_with_timing(
     transcript_buf: Arc<Mutex<TranscriptRingBuffer>>,
     timing: GeminiLiveTiming,
 ) -> EngineExitReason {
-    let mut resumption_handle: Option<String> = None;
+    // A client reconnecting to a call that dropped resumes its Gemini session when it can.
+    let handle_key = format!("{}:{:?}", params.session_id, params.backend);
+    let mut resumption_handle = state.voice_orchestrator.gemini_resumption(&handle_key);
+    // Set until a session set up with the stored handle completes: a stale one is dropped.
+    let mut unproven_handle = resumption_handle.is_some();
     let mut reconnected_once = false;
     let mut rapid_reconnects: u32 = 0;
     let mut ready_emitted = false;
@@ -842,6 +846,7 @@ pub async fn run_gemini_live_session_with_timing(
                     // resumption window survive any number of cycles.
                     if val.get("setupComplete").is_some() {
                         reconnected_once = false;
+                        unproven_handle = false;
                         if !ready_emitted {
                             ready_emitted = true;
                             let budget = backend_budget(&state, params.backend);
@@ -876,6 +881,7 @@ pub async fn run_gemini_live_session_with_timing(
                             && !handle.is_empty()
                         {
                             resumption_handle = Some(handle.to_string());
+                            state.voice_orchestrator.store_gemini_resumption(&handle_key, handle);
                         }
                     }
 
@@ -1249,6 +1255,22 @@ pub async fn run_gemini_live_session_with_timing(
                 state.coding_dispatch.get(&params.session_id).as_deref(),
             )
             .await;
+
+        // The stored handle was refused (expired, or from another setup): start a fresh session,
+        // which the transcript buffer still briefs on the conversation so far.
+        if unproven_handle
+            && !fallback_exit
+                .as_ref()
+                .is_some_and(|(reason, _)| reason.contains("budget") || reason.contains("credit"))
+        {
+            eprintln!(
+                "voice: gemini stored resumption handle refused; starting fresh session={}",
+                params.session_id
+            );
+            unproven_handle = false;
+            resumption_handle = None;
+            continue;
+        }
 
         if let Some((reason, cooldown_secs)) = fallback_exit {
             cancel_active_calls(&mut active_calls);

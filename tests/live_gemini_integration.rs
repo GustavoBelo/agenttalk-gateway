@@ -941,6 +941,107 @@ async fn gemini_live_reconnect_to_the_same_session_resumes_the_conversation() {
     gw_task.abort();
 }
 
+#[tokio::test]
+async fn gemini_live_reconnect_resumes_the_stored_handle_and_drops_a_refused_one() {
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let setups = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen = Arc::clone(&setups);
+
+    // conn 0: a normal call that hands out a resumption handle.
+    // conn 1: the client came back; Gemini refuses the handle (closes before setupComplete).
+    // conn 2: the gateway retries fresh, briefed by the transcript.
+    let mock_gemini = tokio::spawn(async move {
+        for conn in 0..3 {
+            let (stream, _) = mock_listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+            if let Some(Ok(WsMessage::Text(t))) = rx.next().await {
+                seen.lock().unwrap().push(serde_json::from_str(&t).unwrap());
+            }
+            let send = |v: Value| WsMessage::Text(v.to_string().into());
+            if conn == 1 {
+                let _ = tx.send(WsMessage::Close(None)).await;
+                continue;
+            }
+            tx.send(send(json!({ "setupComplete": {} }))).await.unwrap();
+            if conn == 0 {
+                for frame in [
+                    json!({ "sessionResumptionUpdate": { "newHandle": "h-1", "resumable": true } }),
+                    json!({ "serverContent": { "inputTranscription": { "text": "Me lembra de regar as plantas" } } }),
+                    json!({ "serverContent": { "outputTranscription": { "text": "Combinado." } } }),
+                    json!({ "serverContent": { "turnComplete": true } }),
+                ] {
+                    tx.send(send(frame)).await.unwrap();
+                }
+            }
+            while let Some(Ok(_)) = rx.next().await {}
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let voice = VoiceConfig {
+        gemini: GeminiVoiceConfig {
+            enabled: true,
+            backend_order: vec![GeminiBackendKind::AiStudio],
+            ai_studio: AiStudioBackendConfig {
+                enabled: true,
+                api_key: "mock-key".into(),
+                endpoint: format!("ws://{mock_addr}"),
+                ..AiStudioBackendConfig::default()
+            },
+            ..GeminiVoiceConfig::default()
+        },
+        ..VoiceConfig::default()
+    };
+    let state = build_test_gateway(&tmp, voice, 0);
+    let sess = state
+        .store
+        .create_session("owner", "voice-desktop", "assistant", "handle", &[])
+        .unwrap();
+    let app = build_router(Arc::clone(&state));
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let gw_task = tokio::spawn(async move {
+        axum::serve(gw_listener, app).await.unwrap();
+    });
+    let ws_url = format!("ws://{gw_addr}/v1/sessions/{}/live", sess.session_id);
+
+    let mut client = connect_client_ws(&ws_url, "tok-owner").await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(msg)) = client.next().await {
+            if let WsMessage::Text(t) = msg
+                && t.contains("\"final\":true")
+                && t.contains("assistant")
+            {
+                break;
+            }
+        }
+    })
+    .await;
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut client = connect_client_ws(&ws_url, "tok-owner").await;
+    let ready = tokio::time::timeout(Duration::from_secs(3), client.next())
+        .await
+        .expect("live.ready after the refused handle");
+    assert!(ready.is_some());
+    let got = setups.lock().unwrap().clone();
+    assert_eq!(got.len(), 3, "{got:?}");
+    let resumption = |i: usize| got[i]["setup"]["sessionResumption"].clone();
+    let prompt = |i: usize| got[i]["setup"]["systemInstruction"].to_string();
+    assert_eq!(resumption(0), json!({}));
+    assert_eq!(resumption(1), json!({ "handle": "h-1" }));
+    assert!(!prompt(1).contains("RETOMADA"));
+    assert_eq!(resumption(2), json!({}));
+    assert!(prompt(2).contains("RETOMADA") && prompt(2).contains("regar as plantas"));
+
+    let _ = client.close(None).await;
+    mock_gemini.abort();
+    gw_task.abort();
+}
+
 /// Live Gemini smoke test: skips cleanly when no credentials are configured in the environment.
 #[tokio::test]
 #[ignore = "live network smoke test; run explicitly when Google credentials are configured"]
