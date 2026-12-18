@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{DelegationDepth, GeminiBackendKind, TokenPrincipal, VoiceEngineId};
 use crate::server::GatewayState;
-use crate::voice::coding_dispatch::{self, CODING_PLAN_TOOL, SessionDispatch};
+use crate::voice::coding_dispatch::{self, CODING_PLAN_TOOL, CODING_STATUS_TOOL, SessionDispatch};
 use crate::voice::delegation::{
     TranscriptRingBuffer, build_voice_system_prompt, execute_delegation,
 };
@@ -141,12 +141,14 @@ fn build_setup_payload(
         }]
     });
 
-    // Stage 1 only: the model can prepare a coding task but has no tool that approves one.
+    // Stage 1 + read-only status: the model can prepare a coding task and check whether the
+    // gateway approved/sent it, but has no tool that approves one.
     if let Some(dispatch) = &coding {
-        setup["tools"][0]["functionDeclarations"]
+        let decls = setup["tools"][0]["functionDeclarations"]
             .as_array_mut()
-            .expect("function declarations")
-            .push(coding_plan_declaration(dispatch.allowed_projects()));
+            .expect("function declarations");
+        decls.push(coding_plan_declaration(dispatch.allowed_projects()));
+        decls.push(coding_status_declaration());
     }
 
     if gemini_cfg.context_compression_trigger_tokens > 0
@@ -183,6 +185,18 @@ fn coding_plan_declaration(projects: &[String]) -> Value {
                 }
             },
             "required": ["project", "title", "prompt"]
+        }
+    })
+}
+
+fn coding_status_declaration() -> Value {
+    json!({
+        "name": CODING_STATUS_TOOL,
+        "description": "Read-only check of whether the current voice session's coding plan is still waiting for confirmation, was approved and sent to T3 Code, failed, or expired. Call this whenever the user asks if the task was approved or sent.",
+        "behavior": "NON_BLOCKING",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {}
         }
     })
 }
@@ -1014,6 +1028,28 @@ pub async fn run_gemini_live_session_with_timing(
                                 continue;
                             }
                             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                            if name == CODING_STATUS_TOOL {
+                                let result_text = match state.coding_dispatch.get(&params.session_id)
+                                {
+                                    Some(d) => d.status_text(&params.language),
+                                    None => {
+                                        if crate::voice::delegation::is_portuguese(&params.language)
+                                        {
+                                            "O disparo de código não está ativo nesta sessão.".into()
+                                        } else {
+                                            "Coding dispatch is not enabled for this session.".into()
+                                        }
+                                    }
+                                };
+                                let _ = tool_done_tx
+                                    .send(CompletedToolCall {
+                                        call_id,
+                                        name,
+                                        result_text,
+                                    })
+                                    .await;
+                                continue;
+                            }
                             if name == CODING_PLAN_TOOL {
                                 let field = |key: &str| {
                                     args.get(key).and_then(Value::as_str).unwrap_or("").to_string()

@@ -297,10 +297,14 @@ async fn plan_is_signed_and_only_the_spoken_phrase_executes_it_once() {
     let mut client = connect_voice(&gw, Who::Web("alice", "alice-pass")).await;
     wait_event(&mut client, "live.ready").await;
 
-    // The model is offered the plan tool and nothing that approves, and never sees the phrase.
+    // The model is offered the plan and read-only status tools (nothing that approves), and never sees the phrase.
     assert_eq!(
         declared_tools(&gemini),
-        ["delegate_to_hermes", "dispatch_coding_plan"]
+        [
+            "delegate_to_hermes",
+            "dispatch_coding_plan",
+            "check_coding_dispatch_status",
+        ]
     );
     let setup_text = gemini.setups.lock().unwrap()[0].to_string();
     assert!(!setup_text.contains(&phrase_sha256_hex(PHRASE)));

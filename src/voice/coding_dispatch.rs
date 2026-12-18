@@ -35,6 +35,8 @@ const HEARD_TAIL_CHARS: usize = 600;
 const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Name of the function the voice model sees for stage 1.
 pub const CODING_PLAN_TOOL: &str = "dispatch_coding_plan";
+/// Read-only tool the voice model can call to check whether a coding task was approved/executed.
+pub const CODING_STATUS_TOOL: &str = "check_coding_dispatch_status";
 pub const SIGNATURE_HEADER: &str = "X-AgentTalk-Signature";
 
 /// Canonical form both `hash-phrase` and the live matcher hash: lowercase, accents folded,
@@ -203,11 +205,34 @@ impl Pending {
     }
 }
 
+#[derive(Debug, Clone)]
+enum LastOutcome {
+    Executing {
+        title: String,
+        project: String,
+    },
+    Executed {
+        title: String,
+        project: String,
+    },
+    ExecuteFailed {
+        title: String,
+        project: String,
+        error: String,
+    },
+    Expired {
+        title: String,
+        project: String,
+    },
+}
+
 #[derive(Default)]
 struct SessionState {
     pending: Option<Pending>,
     /// Raw tail of what the user said since the plan was registered.
     heard: String,
+    /// Last completed/in-flight outcome so the voice model can always report status accurately.
+    last_outcome: Option<LastOutcome>,
 }
 
 /// Process-wide pieces shared by every session.
@@ -341,6 +366,10 @@ impl SessionDispatch {
         };
         if Instant::now() >= pending.expires_at {
             let summary = pending.summary();
+            state.last_outcome = Some(LastOutcome::Expired {
+                title: summary.title.clone(),
+                project: summary.project.clone(),
+            });
             state.pending = None;
             state.heard.clear();
             return HearCheck::Expired(summary);
@@ -353,6 +382,10 @@ impl SessionDispatch {
         if contains_magic_phrase(&state.heard, &self.runtime.digest) {
             state.heard.clear();
             if let Some(pending) = state.pending.take() {
+                state.last_outcome = Some(LastOutcome::Executing {
+                    title: pending.title.clone(),
+                    project: pending.project.clone(),
+                });
                 return HearCheck::Approved(Approval(pending));
             }
         }
@@ -372,13 +405,27 @@ impl SessionDispatch {
     pub async fn execute(&self, approval: Approval) -> HearOutcome {
         let pending = approval.0;
         let summary = pending.summary();
-        match self
+        let outcome = match self
             .post_event(&self.event_body("coding.execute", "execute", &pending))
             .await
         {
             Ok(()) => HearOutcome::Executed(summary),
             Err(err) => HearOutcome::ExecuteFailed(summary, err.message),
-        }
+        };
+        let mut state = self.state.lock().expect("coding state");
+        state.last_outcome = match &outcome {
+            HearOutcome::Executed(s) => Some(LastOutcome::Executed {
+                title: s.title.clone(),
+                project: s.project.clone(),
+            }),
+            HearOutcome::ExecuteFailed(s, err) => Some(LastOutcome::ExecuteFailed {
+                title: s.title.clone(),
+                project: s.project.clone(),
+                error: err.clone(),
+            }),
+            HearOutcome::Nothing | HearOutcome::Expired(_) => state.last_outcome.clone(),
+        };
+        outcome
     }
 
     /// `check_user` and `execute` in one call, for callers that may await the webhook inline.
@@ -399,9 +446,119 @@ impl SessionDispatch {
             .is_some_and(|p| Instant::now() >= p.expires_at)
         {
             state.heard.clear();
-            return state.pending.take().map(|p| p.summary());
+            let summary = state.pending.take().map(|p| p.summary());
+            if let Some(ref s) = summary {
+                state.last_outcome = Some(LastOutcome::Expired {
+                    title: s.title.clone(),
+                    project: s.project.clone(),
+                });
+            }
+            return summary;
         }
         None
+    }
+
+    /// Read-only summary of the current or most recent coding dispatch state in this session.
+    pub fn status_text(&self, language: &str) -> String {
+        let pt = crate::voice::delegation::is_portuguese(language);
+        let mut state = self.state.lock().expect("coding state");
+        if let Some(pending) = state.pending.as_ref() {
+            let now = Instant::now();
+            if now >= pending.expires_at {
+                let s = pending.summary();
+                state.last_outcome = Some(LastOutcome::Expired {
+                    title: s.title.clone(),
+                    project: s.project.clone(),
+                });
+                state.pending = None;
+                state.heard.clear();
+            } else {
+                let rem_mins = pending
+                    .expires_at
+                    .saturating_duration_since(now)
+                    .as_secs()
+                    .div_ceil(60)
+                    .max(1);
+                return if pt {
+                    format!(
+                        "O plano \"{}\" ({}) está preparado e ainda aguarda a frase de \
+                         confirmação (expira em cerca de {} min). Ainda não foi executado.",
+                        pending.title, pending.project, rem_mins
+                    )
+                } else {
+                    format!(
+                        "Plan \"{}\" ({}) is prepared and still waiting for the confirmation \
+                         phrase (expires in about {} min). Not executed yet.",
+                        pending.title, pending.project, rem_mins
+                    )
+                };
+            }
+        }
+        match &state.last_outcome {
+            Some(LastOutcome::Executing { title, project }) => {
+                if pt {
+                    format!(
+                        "A tarefa \"{title}\" ({project}) foi aprovada pela frase de confirmação \
+                         e está sendo enviada ao T3 Code agora."
+                    )
+                } else {
+                    format!(
+                        "Task \"{title}\" ({project}) was approved by the confirmation phrase \
+                         and is being sent to T3 Code now."
+                    )
+                }
+            }
+            Some(LastOutcome::Executed { title, project }) => {
+                if pt {
+                    format!(
+                        "Sim: a tarefa \"{title}\" ({project}) JÁ FOI APROVADA pela frase de \
+                         confirmação e ENVIADA com sucesso para execução no T3 Code."
+                    )
+                } else {
+                    format!(
+                        "Yes: task \"{title}\" ({project}) WAS APPROVED by the confirmation \
+                         phrase and SENT to T3 Code for execution."
+                    )
+                }
+            }
+            Some(LastOutcome::ExecuteFailed {
+                title,
+                project,
+                error,
+            }) => {
+                if pt {
+                    format!(
+                        "A aprovação da tarefa \"{title}\" ({project}) foi reconhecida, mas o \
+                         envio ao T3 Code FALHOU: {error}."
+                    )
+                } else {
+                    format!(
+                        "Approval for task \"{title}\" ({project}) matched, but sending it to \
+                         T3 Code FAILED: {error}."
+                    )
+                }
+            }
+            Some(LastOutcome::Expired { title, project }) => {
+                if pt {
+                    format!(
+                        "O plano \"{title}\" ({project}) expirou antes da confirmação e não foi \
+                         executado."
+                    )
+                } else {
+                    format!(
+                        "Plan \"{title}\" ({project}) expired before confirmation and was not \
+                         executed."
+                    )
+                }
+            }
+            None => {
+                if pt {
+                    "Não há nenhum plano de código pendente ou enviado nesta sessão.".into()
+                } else {
+                    "There is no pending or executed coding plan in this session.".into()
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -653,7 +810,9 @@ pub fn prompt_addendum(language: &str, projects: &[String], via_marker: bool) ->
              NÃO delegue ao agente backend: explique diretamente que o gateway valida a frase \
              configurada automaticamente por hash após você preparar um plano com {CODING_PLAN_TOOL}, \
              e que ações pessoais normais (agenda, lembretes, compras) já usam o login autenticado \
-             do app e não precisam de frase falada."
+             do app e não precisam de frase falada. Se o usuário perguntar se o plano foi aprovado, \
+             enviado ou executado, SEMPRE chame {CODING_STATUS_TOOL} para consultar o estado real \
+             no gateway e responda com certeza (nunca diga que não consegue saber)."
         )
     } else {
         format!(
@@ -665,7 +824,10 @@ pub fn prompt_addendum(language: &str, projects: &[String], via_marker: bool) ->
              the confirmation phrase or T3 Code dispatch, do NOT delegate to the backend agent: \
              explain directly that the gateway validates the configured phrase by hash after a \
              plan is prepared with {CODING_PLAN_TOOL}, and that normal personal actions (calendar, \
-             reminders, shopping list) already use the authenticated app login and need no spoken phrase."
+             reminders, shopping list) already use the authenticated app login and need no spoken \
+             phrase. Whenever the user asks whether the plan was approved, sent, or executed, \
+             ALWAYS call {CODING_STATUS_TOOL} to check the real gateway state and answer with \
+             certainty (never claim you cannot know)."
         )
     }
 }
