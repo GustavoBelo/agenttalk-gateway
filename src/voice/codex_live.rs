@@ -1749,6 +1749,22 @@ async fn handle_delegation_item(
         req_text
     };
 
+    // Read-only status check (the realtime model has no custom tools, so it asks by marker).
+    // Instant, so answered ahead of the busy check rather than queued behind a backend turn.
+    if req_text.trim() == coding_dispatch::CODING_STATUS_MARKER {
+        let reply = match state.coding_dispatch.get(&params.session_id) {
+            Some(dispatch) => dispatch.status_text(&params.language),
+            None if is_portuguese(&params.language) => {
+                "O disparo de código não está ativo nesta sessão.".to_string()
+            }
+            None => "Coding dispatch is not enabled for this session.".to_string(),
+        };
+        let _ =
+            send_delegation_response(server, helper_opt, thread_id, &item_id, &reply, via_oai_dc)
+                .await;
+        return;
+    }
+
     // Answered inline, ahead of the busy check: a card must not wait behind a backend turn.
     if show_link::is_marker(&req_text) {
         let reply = match show_link::parse_marker(&req_text) {
@@ -1842,25 +1858,6 @@ fn spawn_delegation_task(
     tokio::spawn(async move {
         // A marked handoff prepares a coding task. It never reaches the backend agent and can
         // only plan: approval is verified by the gateway from the user's own speech.
-        // Read-only status check: the realtime model has no custom tools, so it asks by marker.
-        if request_text.trim() == coding_dispatch::CODING_STATUS_MARKER {
-            let response_text = match state.coding_dispatch.get(&sid) {
-                Some(dispatch) => dispatch.status_text(&lang),
-                None if is_portuguese(&lang) => {
-                    "O disparo de código não está ativo nesta sessão.".to_string()
-                }
-                None => "Coding dispatch is not enabled for this session.".to_string(),
-            };
-            let _ = deleg_tx
-                .send(DelegationDone {
-                    item_id,
-                    response_text,
-                    via_oai_dc,
-                    cancel: cancel_done,
-                })
-                .await;
-            return;
-        }
         if request_text.trim_start().starts_with("CODING_PLAN") {
             let response_text = match (
                 coding_dispatch::parse_plan_marker(&request_text),
