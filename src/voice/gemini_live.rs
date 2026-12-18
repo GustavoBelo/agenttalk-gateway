@@ -1026,6 +1026,13 @@ pub async fn run_gemini_live_session_with_timing(
                                 continue;
                             }
                             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                            // Arguments stay out of the log: a plan prompt can carry private detail.
+                            if name == CODING_STATUS_TOOL || name == CODING_PLAN_TOOL {
+                                eprintln!(
+                                    "voice: gemini coding tool call {name} id={call_id} session={}",
+                                    params.session_id
+                                );
+                            }
                             if name == CODING_STATUS_TOOL {
                                 coding_calls.insert(call_id.clone());
                                 let result_text = match state.coding_dispatch.get(&params.session_id)
