@@ -399,6 +399,8 @@ pub struct GeminiVoiceConfig {
     pub context_compression_trigger_tokens: u32,
     pub context_compression_target_tokens: u32,
     pub safety_margin_multiplier: f64,
+    /// Native-audio models adapt tone to the user's emotional cues (`enableAffectiveDialog`).
+    pub affective_dialog: bool,
     pub pricing: GeminiPricingConfig,
     pub vertex: VertexBackendConfig,
     pub ai_studio: AiStudioBackendConfig,
@@ -413,6 +415,7 @@ impl Default for GeminiVoiceConfig {
             context_compression_trigger_tokens: 10_000,
             context_compression_target_tokens: 4_000,
             safety_margin_multiplier: 1.15,
+            affective_dialog: false,
             pricing: GeminiPricingConfig::default(),
             vertex: VertexBackendConfig::default(),
             ai_studio: AiStudioBackendConfig::default(),
@@ -905,6 +908,7 @@ struct RawGeminiVoiceConfig {
     context_compression_trigger_tokens: Option<u32>,
     context_compression_target_tokens: Option<u32>,
     safety_margin_multiplier: Option<f64>,
+    affective_dialog: Option<bool>,
     pricing: Option<RawGeminiPricingConfig>,
     vertex: Option<RawVertexBackendConfig>,
     ai_studio: Option<RawAiStudioBackendConfig>,
@@ -1154,6 +1158,9 @@ fn parse_voice_config(
         }
         if let Some(v) = rg.context_compression_target_tokens {
             g.context_compression_target_tokens = v;
+        }
+        if let Some(v) = rg.affective_dialog {
+            g.affective_dialog = v;
         }
         if let Some(mult) = rg.safety_margin_multiplier {
             if !mult.is_finite() || mult < 1.0 {

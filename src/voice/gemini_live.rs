@@ -181,6 +181,10 @@ fn build_setup_payload(
         decls.push(coding_status_declaration());
     }
 
+    if gemini_cfg.affective_dialog {
+        setup["generationConfig"]["enableAffectiveDialog"] = json!(true);
+    }
+
     if gemini_cfg.context_compression_trigger_tokens > 0
         && gemini_cfg.context_compression_target_tokens > 0
     {

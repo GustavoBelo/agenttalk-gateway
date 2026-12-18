@@ -893,6 +893,7 @@ async fn gemini_live_reconnect_to_the_same_session_resumes_the_conversation() {
                 endpoint: format!("ws://{mock_addr}"),
                 ..AiStudioBackendConfig::default()
             },
+            affective_dialog: true,
             ..GeminiVoiceConfig::default()
         },
         ..VoiceConfig::default()
@@ -932,6 +933,11 @@ async fn gemini_live_reconnect_to_the_same_session_resumes_the_conversation() {
     let setups_now = setups.lock().unwrap().clone();
     assert_eq!(setups_now.len(), 2);
     assert!(!setups_now[0].contains("RETOMADA"));
+    let setup: Value = serde_json::from_str(&setups_now[0]).unwrap();
+    assert_eq!(
+        setup["setup"]["generationConfig"]["enableAffectiveDialog"],
+        true
+    );
     assert!(setups_now[1].contains("RETOMADA"), "{}", setups_now[1]);
     assert!(setups_now[1].contains("comprar pão"));
     assert!(setups_now[1].contains("anotei o pão"));

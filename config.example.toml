@@ -23,6 +23,8 @@ voice = "Charon"
 context_compression_trigger_tokens = 10000
 context_compression_target_tokens = 4000
 safety_margin_multiplier = 1.15
+# Let native-audio models adapt their tone to the user's emotional cues.
+affective_dialog = false
 
 [voice.gemini.pricing]
 audio_input_per_1m_usd = 3.00
