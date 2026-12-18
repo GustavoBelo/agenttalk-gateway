@@ -1155,8 +1155,27 @@ async fn handle_turn(
     };
 
     let agent_cfg = &state.config.agents[&record.agent];
+    let effective_text = if principal.token.is_empty() && principal.client_id.starts_with("web:") {
+        let display = principal
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let label = match display {
+            Some(name) if !name.eq_ignore_ascii_case(&principal.subject) => {
+                format!("{name} (subject: {})", principal.subject)
+            }
+            Some(name) => name.to_string(),
+            None => principal.subject.clone(),
+        };
+        format!(
+            "[Falante autenticado: {label}. Sessão PWA autenticada por login pessoal.]\n\n{user_text}"
+        )
+    } else {
+        user_text.clone()
+    };
     let prompt = build_adapter_prompt(
-        &user_text,
+        &effective_text,
         sensitivity,
         agent_cfg.read_only_guardrail,
         &shared_excerpts,

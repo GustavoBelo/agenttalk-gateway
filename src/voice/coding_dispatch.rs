@@ -591,7 +591,12 @@ pub fn prompt_addendum(language: &str, projects: &[String], via_marker: bool) ->
              projetos ({list}), {how} com o projeto, um título curto e instruções completas. \
              Isso apenas PREPARA o trabalho: nada é executado até o usuário confirmar por voz \
              com a frase de confirmação pessoal dele. Depois de preparar, diga o título e peça \
-             a confirmação. Você não conhece essa frase: nunca a peça, adivinhe ou repita."
+             a confirmação. Você não conhece essa frase: nunca a peça, adivinhe ou repita. \
+             Se o usuário perguntar sobre a frase de confirmação ou sobre o disparo para o T3 Code, \
+             NÃO delegue ao agente backend: explique diretamente que o gateway valida a frase \
+             configurada automaticamente por hash após você preparar um plano com {CODING_PLAN_TOOL}, \
+             e que ações pessoais normais (agenda, lembretes, compras) já usam o login autenticado \
+             do app e não precisam de frase falada."
         )
     } else {
         format!(
@@ -599,7 +604,11 @@ pub fn prompt_addendum(language: &str, projects: &[String], via_marker: bool) ->
              ({list}), {how} with the project, a short title and complete instructions. This only \
              PREPARES the work: nothing runs until the user confirms by voice with their personal \
              confirmation phrase. After preparing, state the title and ask for confirmation. You \
-             do not know that phrase: never ask for, guess or repeat it."
+             do not know that phrase: never ask for, guess or repeat it. If the user asks about \
+             the confirmation phrase or T3 Code dispatch, do NOT delegate to the backend agent: \
+             explain directly that the gateway validates the configured phrase by hash after a \
+             plan is prepared with {CODING_PLAN_TOOL}, and that normal personal actions (calendar, \
+             reminders, shopping list) already use the authenticated app login and need no spoken phrase."
         )
     }
 }
