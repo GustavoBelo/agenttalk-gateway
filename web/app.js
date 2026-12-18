@@ -25,7 +25,8 @@
     'mic-label', 'icon-mic', 'icon-mic-off', 'sound', 'sound-label', 'icon-sound', 'icon-sound-off',
     'connect', 'engine', 'engine-warning', 'doc-add', 'doc-label', 'doc-input', 'doc-status',
     'tab-voice', 'tab-messages', 'unread', 'panel-voice', 'panel-messages', 'push-toggle',
-    'push-status', 'msg-list', 'msg-empty', 'msg-form', 'msg-input', 'msg-send']) {
+    'push-status', 'msg-list', 'msg-empty', 'msg-form', 'msg-input', 'msg-send',
+    'usage-card', 'usage-gemini', 'bar-gpt-5h', 'pct-gpt-5h', 'bar-gpt-week', 'pct-gpt-week']) {
     els[id] = $(id);
   }
 
@@ -83,6 +84,7 @@
     setState('ready');
     startInbox();
     initPush();
+    refreshUsage();
     const wanted = new URLSearchParams(location.search).get('tab');
     if (wanted === 'messages') showTab('messages');
     if (wanted) history.replaceState(null, '', '/');
@@ -439,7 +441,10 @@
 
   function hangUp() {
     cleanup();
-    if (me) setState('ready');
+    if (me) {
+      setState('ready');
+      refreshUsage();
+    }
   }
 
   els.connect.addEventListener('click', () => (connected || ws ? hangUp() : connect()));
@@ -462,12 +467,54 @@
     els['engine-warning'].hidden = !text;
   }
 
-  async function checkEngine() {
-    engineWarning('');
-    if (els.engine.value !== 'gpt-live-subscription') return;
+  function fmtUsd(val) {
+    const n = Number(val || 0);
+    return 'US$ ' + n.toFixed(2).replace('.', ',');
+  }
+
+  function setUsageBar(fillEl, pctEl, pct) {
+    const hasVal = typeof pct === 'number' && Number.isFinite(pct);
+    const clamped = hasVal ? Math.max(0, Math.min(100, Math.round(pct))) : 0;
+    fillEl.style.width = clamped + '%';
+    fillEl.classList.toggle('warn', hasVal && clamped >= 60 && clamped < 85);
+    fillEl.classList.toggle('high', hasVal && clamped >= 85);
+    if (fillEl.parentElement) fillEl.parentElement.setAttribute('aria-valuenow', String(clamped));
+    pctEl.textContent = hasVal ? (clamped + '%') : '--';
+  }
+
+  function renderUsage(statusBody) {
+    if (!statusBody || !statusBody.engines || !els['usage-card']) return;
+    const gem = statusBody.engines['gemini-live'];
+    const gpt = statusBody.engines['gpt-live-subscription'];
+    if (gem && els['usage-gemini']) {
+      const avail = typeof gem.total_remaining_usd === 'number'
+        ? gem.total_remaining_usd
+        : ((gem.backends && gem.backends.vertex && gem.backends.vertex.spend && gem.backends.vertex.spend.remaining_usd) || 0);
+      const monthSpent = typeof gem.monthly_spent_usd === 'number' ? gem.monthly_spent_usd : 0;
+      const period = gem.monthly_period_key ? (' (' + gem.monthly_period_key + ')') : '';
+      els['usage-gemini'].textContent = 'Disp. ' + fmtUsd(avail) + ' · Mês' + period + ': ' + fmtUsd(monthSpent);
+    }
+    const rl = gpt && gpt.rate_limits;
+    setUsageBar(els['bar-gpt-5h'], els['pct-gpt-5h'], rl ? rl.primary_used_pct : null);
+    setUsageBar(els['bar-gpt-week'], els['pct-gpt-week'], rl ? rl.secondary_used_pct : null);
+    els['usage-card'].hidden = false;
+  }
+
+  async function refreshUsage() {
+    if (!me) return;
     try {
       const r = await api('/v1/voice/status');
-      if (!r.ok || !r.body || els.engine.value !== 'gpt-live-subscription') return;
+      if (r.ok && r.body) renderUsage(r.body);
+    } catch (_) { /* non-blocking */ }
+  }
+
+  async function checkEngine() {
+    engineWarning('');
+    try {
+      const r = await api('/v1/voice/status');
+      if (!r.ok || !r.body) return;
+      renderUsage(r.body);
+      if (els.engine.value !== 'gpt-live-subscription') return;
       const info = r.body.engines && r.body.engines['gpt-live-subscription'];
       const wait = Number((r.body.cooldowns_secs || {})['gpt-live-subscription'] || 0);
       if (!info || !info.enabled || !info.configured) {

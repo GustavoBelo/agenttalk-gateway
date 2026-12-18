@@ -658,6 +658,27 @@ async fn handle_voice_status(
             )
         })?;
 
+    let gemini_monthly_spent_usd =
+        state
+            .voice_meter
+            .gemini_monthly_spent_usd_at(now)
+            .map_err(|e| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "store_error",
+                    e.to_string(),
+                )
+            })?;
+    let gemini_monthly_period_key = crate::voice::meter::month_utc_key(now);
+    let mut gemini_total_remaining_usd = 0.0;
+    if voice_cfg.gemini.vertex.enabled && voice_cfg.gemini.vertex.is_configured() {
+        gemini_total_remaining_usd += vertex_spend.remaining_usd;
+    }
+    if voice_cfg.gemini.ai_studio.enabled && voice_cfg.gemini.ai_studio.is_configured() {
+        gemini_total_remaining_usd += ai_studio_spend.remaining_usd;
+    }
+    let gemini_total_remaining_usd = (gemini_total_remaining_usd * 10_000.0).round() / 10_000.0;
+
     let codex_usage = state.voice_meter.codex_voice_usage_at(now).map_err(|e| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -665,9 +686,24 @@ async fn handle_voice_status(
             e.to_string(),
         )
     })?;
-    let codex_rate_limits = state.voice_meter.cached_codex_rate_limits();
     let codex_configured =
         voice_cfg.codex_live.enabled && !voice_cfg.codex_live.codex_bin.is_empty();
+    let mut codex_rate_limits = state.voice_meter.cached_codex_rate_limits();
+    let stale_limits = match &codex_rate_limits {
+        None => true,
+        Some(snap) => snap
+            .fetched_at_epoch_secs
+            .map(|ts| now.timestamp() - ts > 120)
+            .unwrap_or(true),
+    };
+    if codex_configured
+        && stale_limits
+        && let Some(fresh) =
+            crate::voice::codex_live::probe_codex_rate_limits(&voice_cfg.codex_live).await
+    {
+        state.voice_meter.update_codex_rate_limits(fresh.clone());
+        codex_rate_limits = Some(fresh);
+    }
     let cooldowns = state.voice_orchestrator.active_cooldowns_secs();
 
     Ok(Json(json!({
@@ -681,6 +717,9 @@ async fn handle_voice_status(
                 "enabled": voice_cfg.gemini.enabled,
                 "backend_order": voice_cfg.gemini.backend_order.iter().map(|b| b.as_str()).collect::<Vec<_>>(),
                 "selected_backend": selected_gemini.as_ref().map(|(b, _)| b.as_str()),
+                "monthly_period_key": gemini_monthly_period_key,
+                "monthly_spent_usd": gemini_monthly_spent_usd,
+                "total_remaining_usd": gemini_total_remaining_usd,
                 "backends": {
                     "vertex": {
                         "enabled": voice_cfg.gemini.vertex.enabled,

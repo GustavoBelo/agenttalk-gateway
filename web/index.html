@@ -87,6 +87,29 @@
       <input id="doc-input" type="file" accept=".txt,.md,.markdown,.pdf" hidden>
       <p id="doc-status" class="notice doc-status" role="status" aria-live="polite" hidden></p>
     </div>
+
+    <section id="usage-card" class="usage-card" aria-label="Consumo de voz" hidden>
+      <div class="usage-row">
+        <span class="usage-label">Gemini Live</span>
+        <span id="usage-gemini" class="usage-meta">Carregando...</span>
+      </div>
+      <div class="usage-bars">
+        <div class="usage-bar-row">
+          <span class="usage-label">GPT 5h</span>
+          <div class="bar-track" role="progressbar" aria-label="Uso GPT janela 5 horas" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div id="bar-gpt-5h" class="bar-fill"></div>
+          </div>
+          <span id="pct-gpt-5h" class="usage-pct">--</span>
+        </div>
+        <div class="usage-bar-row">
+          <span class="usage-label">GPT sem.</span>
+          <div class="bar-track" role="progressbar" aria-label="Uso GPT semanal" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div id="bar-gpt-week" class="bar-fill"></div>
+          </div>
+          <span id="pct-gpt-week" class="usage-pct">--</span>
+        </div>
+      </div>
+    </section>
   </section>
   </div>
 

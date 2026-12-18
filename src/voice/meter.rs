@@ -361,6 +361,20 @@ impl VoiceMeter {
         Self::query_backend_spend_locked(&conn, backend, budget, now)
     }
 
+    /// Total estimated Gemini Live spend across all backends in the UTC month of `now` (resets monthly).
+    pub fn gemini_monthly_spent_usd_at(&self, now: DateTime<Utc>) -> rusqlite::Result<f64> {
+        let conn = self.conn.lock().expect("voice meter sqlite lock");
+        let mk = month_utc_key(now);
+        let sum: f64 = conn.query_row(
+            "SELECT COALESCE(SUM(estimated_cost_usd), 0.0)
+             FROM gemini_usage_ledger
+             WHERE month_utc = ?1",
+            params![mk],
+            |row| row.get(0),
+        )?;
+        Ok(round_usd(sum))
+    }
+
     fn query_backend_spend_locked(
         conn: &Connection,
         backend: GeminiBackendKind,

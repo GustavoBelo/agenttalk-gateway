@@ -865,6 +865,27 @@ struct QueuedDelegation {
 
 /// Runs a `gpt-live-subscription` session via `codex app-server` (WebRTC bridge default or WebSocket).
 /// Persists audio/wall duration into `codex_voice_usage` periodically and on exit.
+/// Best-effort bounded probe of Codex subscription rate limits (`account/rateLimits/read`)
+/// used by `/v1/voice/status` when no live Codex session has populated the cache yet.
+pub async fn probe_codex_rate_limits(cfg: &CodexLiveConfig) -> Option<CodexRateLimitSnapshot> {
+    if !cfg.enabled || cfg.codex_bin.is_empty() {
+        return None;
+    }
+    let fut = async {
+        let mut server = CodexAppServer::spawn(cfg).await.ok()?;
+        let res = server
+            .request("account/rateLimits/read", json!({}), Duration::from_secs(3))
+            .await
+            .ok();
+        server.shutdown(None).await;
+        res.map(|val| parse_rate_limits_response(&val))
+    };
+    tokio::time::timeout(Duration::from_secs(4), fut)
+        .await
+        .ok()
+        .flatten()
+}
+
 pub async fn run_codex_live_session(
     state: Arc<GatewayState>,
     principal: TokenPrincipal,
@@ -1024,6 +1045,9 @@ pub async fn run_codex_live_session_with_timing(
         "delegationAckFiller": codex_cfg.delegation_ack_filler,
         "includeStartupContext": false,
     });
+    if !params.voice_name.is_empty() {
+        start_params["voice"] = json!(params.voice_name);
+    }
 
     let initial_items = transcript_buf
         .lock()

@@ -142,3 +142,19 @@ input, select {
 .msg-form { display: flex; gap: 8px; padding: 10px 0 20px; }
 .msg-form input { flex: 1; min-width: 0; }
 .msg-form .primary { min-height: 48px; }
+
+/* Usage & quota summary */
+.usage-card {
+  width: 100%; background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+  padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; font-size: .82rem;
+}
+.usage-row { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.usage-label { color: var(--muted); font-weight: 600; min-width: 66px; }
+.usage-meta { color: var(--text); text-align: right; font-variant-numeric: tabular-nums; }
+.usage-bars { display: flex; flex-direction: column; gap: 6px; }
+.usage-bar-row { display: flex; align-items: center; gap: 8px; }
+.bar-track { flex: 1; height: 8px; background: color-mix(in srgb, var(--line) 70%, transparent); border-radius: 999px; overflow: hidden; }
+.bar-fill { height: 100%; width: 0%; background: var(--ok); border-radius: 999px; transition: width .25s ease; }
+.bar-fill.warn { background: #f59e0b; }
+.bar-fill.high { background: var(--danger); }
+.usage-pct { color: var(--text); min-width: 36px; text-align: right; font-variant-numeric: tabular-nums; }
