@@ -47,12 +47,25 @@ impl ShowLinkArgs {
     }
 }
 
+/// The marker line, wherever the model put it: models add a lead-in, backticks or lowercase.
+fn marker_rest(text: &str) -> Option<&str> {
+    text.lines().find_map(|line| {
+        let line = line.trim().trim_matches('`').trim();
+        let head = line.get(..SHOW_LINK_MARKER.len())?;
+        let rest = &line[SHOW_LINK_MARKER.len()..];
+        (head.eq_ignore_ascii_case(SHOW_LINK_MARKER) && rest.starts_with(char::is_whitespace))
+            .then_some(rest)
+    })
+}
+
+/// Whether a Codex handoff is a link-card request (well-formed or not).
+pub fn is_marker(text: &str) -> bool {
+    marker_rest(text).is_some()
+}
+
 /// Parses `SHOW_LINK <kind> | <title> | <url-or-place> | <text>` (kind and text may be empty).
 pub fn parse_marker(text: &str) -> Option<ShowLinkArgs> {
-    let rest = text.trim().strip_prefix(SHOW_LINK_MARKER)?;
-    if !rest.starts_with(char::is_whitespace) {
-        return None;
-    }
+    let rest = marker_rest(text)?;
     let mut parts = rest.splitn(4, '|').map(str::trim);
     let kind = parts.next()?.to_string();
     let title = parts.next()?.to_string();
@@ -355,5 +368,11 @@ mod tests {
         assert_eq!(a.text.as_deref(), Some("Rota pra casa"));
         assert!(parse_marker("SHOW_LINKX a | b | c").is_none());
         assert!(parse_marker("SHOW_LINK link | only title").is_none());
+        let a = parse_marker("Claro.\n`show_link maps | Casa | Rua A |`").unwrap();
+        assert_eq!(a.kind.as_deref(), Some("maps"));
+        assert_eq!(a.title, "Casa");
+        assert_eq!(a.text, None);
+        assert!(is_marker("SHOW_LINK only"));
+        assert!(!is_marker("mostra o SHOW_LINKS"));
     }
 }

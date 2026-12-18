@@ -676,6 +676,7 @@
   const CARD_ACTIONS = { waze: 'Abrir no Waze', maps: 'Abrir no Maps', tel: 'Ligar', link: 'Abrir link' };
   const seenMessages = new Set();
   let lastMessageId = null;
+  const liveShown = new Set(); // ids already seen on the voice tab: not unread
   let pollTimer = null;
   let sending = false;
 
@@ -716,7 +717,7 @@
   }
 
   // A card the voice model pushed during the call: shown on the voice tab right away and added
-  // to the Mensagens list (the gateway already stored it, so a later poll will not duplicate it).
+  // to the Mensagens list by an immediate poll (the gateway already stored it).
   function showLiveCard(msg) {
     if (!msg || typeof msg !== 'object') return;
     const box = els['live-cards'];
@@ -726,11 +727,10 @@
       while (box.children.length > 3) box.removeChild(box.firstChild);
       box.hidden = false;
     }
+    // The list itself is filled only by the poll, so its order and `after` cursor stay intact.
     if (msg.id) {
-      const unread = unreadCount;
-      addMessages([msg]);
-      unreadCount = unread;
-      renderUnread();
+      liveShown.add(msg.id);
+      pollInbox();
     }
   }
 
@@ -769,7 +769,7 @@
       seenMessages.add(msg.id);
       lastMessageId = msg.id;
       els['msg-list'].appendChild(renderMessage(msg));
-      if (msg.role === 'assistant') fresh++;
+      if (msg.role === 'assistant' && !liveShown.delete(msg.id)) fresh++;
     }
     els['msg-empty'].hidden = seenMessages.size > 0;
     if (activeTab === 'messages') scrollMessages();

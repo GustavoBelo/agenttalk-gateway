@@ -546,7 +546,7 @@ async fn other_subjects_and_bearer_clients_get_no_dispatch_tool() {
     let gw = spawn_gateway(gemini.addr, &hook.url, 300).await;
     let mut bearer = connect_voice(&gw, Who::Bearer("tok-bearer")).await;
     wait_event(&mut bearer, "live.ready").await;
-    assert_eq!(declared_tools(&gemini), ["delegate_to_hermes", "show_link"]);
+    assert_eq!(declared_tools(&gemini), ["delegate_to_hermes"]);
 
     // Even a forged call and the right phrase from them do nothing.
     plan_call(&gemini, "api");

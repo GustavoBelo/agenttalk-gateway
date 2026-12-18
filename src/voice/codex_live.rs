@@ -1021,8 +1021,10 @@ pub async fn run_codex_live_session_with_timing(
         Some(speaker),
     );
     // Realtime has no custom function tools: planning rides on a marked handoff instead.
-    system_prompt.push_str("\n\n");
-    system_prompt.push_str(&show_link::prompt_addendum(&params.language, true));
+    if coding_dispatch::CodingDispatchRegistry::is_web_session(&principal) {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&show_link::prompt_addendum(&params.language, true));
+    }
     if let Some(dispatch) = state.coding_dispatch.get(&params.session_id) {
         system_prompt.push_str("\n\n");
         system_prompt.push_str(&coding_dispatch::prompt_addendum(
@@ -1741,6 +1743,23 @@ async fn handle_delegation_item(
         req_text
     };
 
+    // Answered inline, ahead of the busy check: a card must not wait behind a backend turn.
+    if show_link::is_marker(&req_text) {
+        let reply = match show_link::parse_marker(&req_text) {
+            Some(args) => {
+                show_link::run_show_link(state, principal, &params.language, &args, server_tx).await
+            }
+            None if is_portuguese(&params.language) => {
+                "Erro: formato do cartão inválido.".to_string()
+            }
+            None => "Error: malformed link card request.".to_string(),
+        };
+        let _ =
+            send_delegation_response(server, helper_opt, thread_id, &item_id, &reply, via_oai_dc)
+                .await;
+        return;
+    }
+
     if is_junk_delegation(&req_text) {
         let reply = if is_portuguese(&params.language) {
             "O usuário estava apenas conversando, não pedindo uma tarefa. Responda de forma breve e natural; não há nada a executar."
@@ -1825,27 +1844,6 @@ fn spawn_delegation_task(
                     "O disparo de código não está ativo nesta sessão.".to_string()
                 }
                 None => "Coding dispatch is not enabled for this session.".to_string(),
-            };
-            let _ = deleg_tx
-                .send(DelegationDone {
-                    item_id,
-                    response_text,
-                    via_oai_dc,
-                    cancel: cancel_done,
-                })
-                .await;
-            return;
-        }
-        if request_text
-            .trim_start()
-            .starts_with(show_link::SHOW_LINK_MARKER)
-        {
-            let response_text = match show_link::parse_marker(&request_text) {
-                Some(args) => {
-                    show_link::run_show_link(&state, &principal, &lang, &args, &server_tx).await
-                }
-                None if is_portuguese(&lang) => "Erro: formato do cartão inválido.".to_string(),
-                None => "Error: malformed link card request.".to_string(),
             };
             let _ = deleg_tx
                 .send(DelegationDone {

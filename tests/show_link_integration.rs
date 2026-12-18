@@ -434,6 +434,10 @@ for line in sys.stdin:
     t = cmd.get("type")
     if t == "answer":
         emit({{"type": "ready"}})
+        # A slow backend delegation is still running when the card is asked for.
+        emit({{"type": "oai_event", "event": {{"type": "delegation.created", "item": {{
+            "id": "item_slow", "type": "delegation",
+            "content": [{{"type": "input_text", "text": "Pesquise com calma a história do Parque Ibirapuera"}}]}}}}}})
         emit({{"type": "oai_event", "event": {{"type": "delegation.created", "item": {{
             "id": "item_link", "type": "delegation",
             "content": [{{"type": "input_text", "text": "SHOW_LINK waze | Casa | Rua das Flores 10 | Rota para casa"}}]}}}}}})
@@ -451,6 +455,7 @@ for line in sys.stdin:
     let mut agents = std::collections::BTreeMap::new();
     let mut agent = common::agent();
     agent.voice.allow_cloud_personal = true;
+    agent.mock_delay_ms = 4_000;
     agents.insert("assistant".into(), agent);
     let principal = TokenPrincipal {
         client_id: "web:alice".into(),
@@ -551,13 +556,12 @@ for line in sys.stdin:
     .await
     .expect("both handoffs answered");
     assert!(answers.contains("mostrado na tela"), "{answers}");
+    assert!(!answers.contains("em andamento"), "{answers}");
     assert!(answers.contains("recusado"), "{answers}");
 
     let stored = state.store.list_web_messages("alice", 10, None).unwrap();
     assert_eq!(stored.len(), 1);
     assert!(stored[0].cards_json.contains("waze.com/ul"));
-    let after = state.store.get_session(&sess.session_id).unwrap().unwrap();
-    assert_eq!(after.turn_count, 0);
 
     client_tx.send(LiveClientEvent::Close).await.unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(5), runner).await;
