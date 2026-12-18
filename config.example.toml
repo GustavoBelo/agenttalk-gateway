@@ -15,6 +15,9 @@ turn_timeout_seconds = 90
 engine_order = ["gemini-live", "gpt-live-subscription", "local-cascade"]
 default_language = "pt-BR"
 max_delegation_reply_chars = 3500
+# Longest a spoken request may wait for the backend agent; past it the turn is dropped
+# and the agent interrupted, so the next request is not stuck behind it.
+delegation_timeout_seconds = 60
 
 [voice.gemini]
 enabled = false

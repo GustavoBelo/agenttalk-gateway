@@ -119,11 +119,15 @@ pub fn build_voice_system_prompt(
 
     sections.push(format!(
         "VOICE DELEGATION POLICY (live call):\n\
-         - Delegate to {name} ONLY when the user asks for real work, actions, checks, lookups in \
-         memory/files/calendar/tasks/repositories, or facts requiring backend reasoning or tools.\n\
-         - Do NOT delegate greetings, small talk, short acknowledgements, filler, or repeats of \
-         something already answered (e.g. 'ok', 'beleza', 'valeu', 'alô', 'tá me ouvindo?'). \
-         Answer those briefly yourself.\n\
+         - Delegate to {name} ONLY when the answer needs the household's own data or tools: \
+         calendar, reminders, tasks, memory, files, messages, smart home, the weather forecast, \
+         news or anything current, or an action in the world; and multi-step planning, long \
+         analysis or writing.\n\
+         - Answer simple things yourself, right away, without calling any tool: greetings and \
+         how-are-you ('oi, tudo bem?', 'como você está?'), small talk, opinions, jokes, general \
+         knowledge and curiosities, history, definitions, simple math, and short acknowledgements \
+         or repeats ('ok', 'beleza', 'valeu', 'alô', 'tá me ouvindo?'). Delegating these only \
+         adds delay.\n\
          - If a request is ambiguous, ask ONE short clarifying question before delegating.\n\
          - When you delegate, say a short natural acknowledgement out loud at once \
          ('{ack_example}') so the user never hears dead air. While it runs, stay present: if \
@@ -687,7 +691,7 @@ pub async fn execute_delegation(
         raw_user_text: trimmed.to_string(),
         sensitivity,
         backend_session_id: record.backend_session_id.clone(),
-        timeout_seconds: state.config.server.turn_timeout_seconds,
+        timeout_seconds: state.config.voice.delegation_timeout_seconds,
         depth,
     };
 
@@ -737,6 +741,14 @@ pub async fn execute_delegation(
                 }
             }
         }
+        Err(err) if err.0.starts_with("Hermes turn timed out after") => DelegationOutcome::Failed {
+            message: if is_portuguese(language) {
+                "Demorou demais, então cancelei esse pedido. Diga se quer que eu tente de novo."
+                    .into()
+            } else {
+                "That took too long, so I cancelled it. Say if you want me to try again.".into()
+            },
+        },
         Err(err) => DelegationOutcome::Failed {
             message: if is_portuguese(language) {
                 format!("O agente falhou ao processar o pedido: {}", err.0)

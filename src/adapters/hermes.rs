@@ -325,10 +325,7 @@ impl HermesAdapter {
         };
         let url = format!("{}{prefix}/v1/chat/completions", self.config.base_url);
 
-        let mut req = self
-            .http
-            .post(&url)
-            .timeout(Duration::from_secs_f64(request.timeout_seconds));
+        let mut req = self.http.post(&url);
 
         let api_key = if !self.config.api_key.is_empty() {
             self.config.api_key.clone()
@@ -344,43 +341,45 @@ impl HermesAdapter {
             req = req.header("X-Hermes-Session-Id", sid);
         }
 
+        // Streaming on purpose: Hermes interrupts the agent when a streaming client disconnects,
+        // but keeps a non-streaming run going to the end, and its session queues every later
+        // request behind that run. Dropping the stream on cancel or timeout is what stops it.
         let mut body = json!({
             "messages": [{ "role": "user", "content": request.prompt }],
-            "stream": false,
+            "stream": true,
         });
         let model = self.config.model_for(request.depth);
         if !model.is_empty() {
             body["model"] = json!(model);
         }
 
-        let resp = req
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| AdapterError(format!("Hermes HTTP connection failed: {e}")))?;
-
-        let status = resp.status();
-        let returned_sid = resp
-            .headers()
-            .get("X-Hermes-Session-Id")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
+        // Filled as soon as the headers arrive, so a cancel still keeps a new session's id.
+        let header_sid = std::sync::Mutex::new(None::<String>);
+        let exchange = read_streamed_reply(req.json(&body), &header_sid);
+        let outcome = tokio::select! {
+            res = exchange => res?,
+            _ = cancel.cancelled() => {
+                let sid = header_sid.lock().ok().and_then(|g| g.clone());
+                return Ok(TurnResult {
+                    text: String::new(),
+                    backend_session_id: sid.or(request.backend_session_id),
+                    interrupted: true,
+                    status: "interrupted",
+                });
+            }
+            _ = tokio::time::sleep(Duration::from_secs_f64(request.timeout_seconds)) => {
+                return Err(AdapterError(format!(
+                    "Hermes turn timed out after {:.0}s.",
+                    request.timeout_seconds
+                )));
+            }
+        };
+        let text = outcome;
+        let returned_sid = header_sid
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
             .or(request.backend_session_id);
-
-        if !status.is_success() {
-            return Err(AdapterError(format!("Hermes HTTP {status}")));
-        }
-
-        let payload: Value = resp
-            .json()
-            .await
-            .map_err(|e| AdapterError(format!("Unexpected Hermes HTTP response format: {e}")))?;
-        let text = payload
-            .pointer("/choices/0/message/content")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_string();
 
         if let Some(tx) = &events_tx
             && !text.is_empty()
@@ -393,24 +392,127 @@ impl HermesAdapter {
                 .await;
         }
 
-        let interrupted = cancel.is_cancelled();
         Ok(TurnResult {
             text,
             backend_session_id: returned_sid,
-            interrupted,
-            status: if interrupted {
-                "interrupted"
-            } else {
-                "completed"
-            },
+            interrupted: false,
+            status: "completed",
         })
     }
+}
+
+/// Sends the request and gathers the streamed `chat.completion.chunk` deltas into the reply.
+async fn read_streamed_reply(
+    req: reqwest::RequestBuilder,
+    header_sid: &std::sync::Mutex<Option<String>>,
+) -> Result<String, AdapterError> {
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| AdapterError(format!("Hermes HTTP connection failed: {e}")))?;
+
+    let status = resp.status();
+    if let Some(sid) = resp
+        .headers()
+        .get("X-Hermes-Session-Id")
+        .and_then(|v| v.to_str().ok())
+        && let Ok(mut slot) = header_sid.lock()
+    {
+        *slot = Some(sid.to_string());
+    }
+    if !status.is_success() {
+        return Err(AdapterError(format!("Hermes HTTP {status}")));
+    }
+
+    let mut pending: Vec<u8> = Vec::new();
+    let mut text = String::new();
+    let mut event: Option<String> = None;
+    let mut finished = false;
+    let mut eof = false;
+    'read: loop {
+        if !eof {
+            match resp
+                .chunk()
+                .await
+                .map_err(|e| AdapterError(format!("Hermes HTTP stream failed: {e}")))?
+            {
+                Some(chunk) => pending.extend_from_slice(&chunk),
+                None => {
+                    eof = true;
+                    pending.push(b'\n');
+                }
+            }
+        }
+        while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = pending.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line);
+            let line = line.trim();
+            if line.is_empty() {
+                event = None;
+                continue;
+            }
+            if let Some(name) = line.strip_prefix("event:") {
+                event = Some(name.trim().to_string());
+                continue;
+            }
+            let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+                continue;
+            };
+            // Text streamed before a tool call is the agent narrating its next step; the
+            // non-streaming reply carried only the final message, so keep just that.
+            if event.as_deref() == Some("hermes.tool.progress") {
+                text.clear();
+                continue;
+            }
+            if event.is_some() {
+                continue;
+            }
+            if data == "[DONE]" {
+                finished = true;
+                break 'read;
+            }
+            let Ok(frame) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            if let Some(err) = frame.get("error").filter(|v| !v.is_null()) {
+                let detail = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| err.to_string());
+                return Err(AdapterError(format!("Hermes HTTP error: {detail}")));
+            }
+            if let Some(delta) = frame
+                .pointer("/choices/0/delta/content")
+                .and_then(Value::as_str)
+            {
+                text.push_str(delta);
+            }
+            if frame
+                .pointer("/choices/0/finish_reason")
+                .is_some_and(|r| !r.is_null())
+            {
+                finished = true;
+            }
+        }
+        if eof {
+            break;
+        }
+    }
+    // A stream cut short would otherwise pass off a half answer, or nothing, as complete.
+    if !finished {
+        return Err(AdapterError(
+            "Hermes stream ended before the reply was complete.".into(),
+        ));
+    }
+    Ok(text.trim().to_string())
 }
 
 #[async_trait]
 impl AgentAdapter for HermesAdapter {
     fn supports_interrupt(&self) -> bool {
-        self.config.transport == HermesTransport::Cli
+        // Both transports stop the backend run: CLI kills the process, HTTP drops the stream.
+        true
     }
 
     async fn run_turn(

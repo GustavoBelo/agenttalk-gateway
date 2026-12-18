@@ -86,6 +86,9 @@ fn voice_system_prompt_contains_policy_and_identity() {
     assert!(prompt.contains("VOICE DELEGATION POLICY"));
     assert!(prompt.contains("Calm and direct."));
     assert!(prompt.contains("authenticated speaker in this voice session is Alice"));
+    // Chit-chat and general knowledge answered by the backend cost a round trip of dead air.
+    assert!(prompt.contains("'como você está?'"));
+    assert!(prompt.contains("general knowledge and curiosities"));
     assert!(prompt.len() < 2500);
 }
 
