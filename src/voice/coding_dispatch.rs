@@ -508,33 +508,90 @@ impl CodingDispatchRegistry {
 pub fn dispatch_user_speech(
     dispatch: &Arc<SessionDispatch>,
     fragment: &str,
+    language: &str,
     server_tx: &mpsc::Sender<LiveServerEvent>,
+    model_notify_tx: Option<&mpsc::Sender<String>>,
 ) -> bool {
+    let pt = crate::voice::delegation::is_portuguese(language);
     match dispatch.check_user(fragment) {
         HearCheck::Nothing => false,
         HearCheck::Expired(summary) => {
             let tx = server_tx.clone();
+            let notify = model_notify_tx.cloned();
+            let notice = if pt {
+                format!(
+                    "[Atualização do gateway: O prazo de aprovação do plano \"{}\" ({}) expirou \
+                     antes da confirmação. Avise o usuário brevemente que precisa preparar \
+                     novamente se ainda quiser executar.]",
+                    summary.title, summary.project
+                )
+            } else {
+                format!(
+                    "[Gateway update: Approval for coding plan \"{}\" ({}) expired before \
+                     confirmation. Briefly let the user know you need to prepare it again.]",
+                    summary.title, summary.project
+                )
+            };
             tokio::spawn(async move {
                 let _ = tx
                     .send(LiveServerEvent::Meta(summary.event("coding.expired")))
                     .await;
+                if let Some(ntx) = notify {
+                    let _ = ntx.send(notice).await;
+                }
             });
             false
         }
         HearCheck::Approved(approval) => {
             let dispatch = Arc::clone(dispatch);
             let tx = server_tx.clone();
+            let notify = model_notify_tx.cloned();
             tokio::spawn(async move {
-                let event = match dispatch.execute(approval).await {
-                    HearOutcome::Executed(summary) => summary.event("coding.executed"),
+                let (event, notice) = match dispatch.execute(approval).await {
+                    HearOutcome::Executed(summary) => {
+                        let msg = if pt {
+                            format!(
+                                "[Atualização do gateway: A tarefa de código \"{}\" ({}) FOI \
+                                 APROVADA pela frase de confirmação e ENVIADA com sucesso para \
+                                 execução no T3 Code. Confirme brevemente em voz alta ao usuário \
+                                 que já foi enviada.]",
+                                summary.title, summary.project
+                            )
+                        } else {
+                            format!(
+                                "[Gateway update: Coding task \"{}\" ({}) WAS APPROVED by the \
+                                 confirmation phrase and SENT to T3 Code for execution. Briefly \
+                                 confirm aloud to the user that it has been sent.]",
+                                summary.title, summary.project
+                            )
+                        };
+                        (summary.event("coding.executed"), msg)
+                    }
                     HearOutcome::ExecuteFailed(summary, error) => {
+                        let msg = if pt {
+                            format!(
+                                "[Atualização do gateway: A aprovação foi reconhecida, mas FALHOU \
+                                 o envio da tarefa \"{}\" ({}) para o T3 Code: {}. Avise o \
+                                 usuário brevemente em voz alta.]",
+                                summary.title, summary.project, error
+                            )
+                        } else {
+                            format!(
+                                "[Gateway update: Approval matched, but sending task \"{}\" ({}) \
+                                 to T3 Code FAILED: {}. Briefly inform the user aloud.]",
+                                summary.title, summary.project, error
+                            )
+                        };
                         let mut ev = summary.event("coding.execute_failed");
                         ev["message"] = json!(error);
-                        ev
+                        (ev, msg)
                     }
                     HearOutcome::Nothing | HearOutcome::Expired(_) => return,
                 };
                 let _ = tx.send(LiveServerEvent::Meta(event)).await;
+                if let Some(ntx) = notify {
+                    let _ = ntx.send(notice).await;
+                }
             });
             true
         }

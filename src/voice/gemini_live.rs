@@ -576,9 +576,22 @@ pub async fn run_gemini_live_session_with_timing(
         let mut pending_stop: Option<(Instant, &'static str)> = None;
         let mut trigger_reconnect = false;
         let mut fallback_exit: Option<(String, u64)> = None;
+        let (coding_notice_tx, mut coding_notice_rx) = mpsc::channel::<String>(8);
 
         loop {
             tokio::select! {
+                Some(notice) = coding_notice_rx.recv() => {
+                    let msg = json!({
+                        "clientContent": {
+                            "turns": [{
+                                "role": "user",
+                                "parts": [{ "text": notice }]
+                            }],
+                            "turnComplete": true
+                        }
+                    });
+                    let _ = ws_write.send(WsMessage::Text(msg.to_string().into())).await;
+                }
                 maybe_client = client_rx.recv() => {
                     match maybe_client {
                         None | Some(LiveClientEvent::Close) => {
@@ -886,7 +899,13 @@ pub async fn run_gemini_live_session_with_timing(
                             emit_partial("user", &transcripts.user, server_tx).await;
                             // Approval is the user's own voice only: assistant text never gets here.
                             if let Some(dispatch) = state.coding_dispatch.get(&params.session_id)
-                                && coding_dispatch::dispatch_user_speech(&dispatch, frag, server_tx)
+                                && coding_dispatch::dispatch_user_speech(
+                                    &dispatch,
+                                    frag,
+                                    &params.language,
+                                    server_tx,
+                                    Some(&coding_notice_tx),
+                                )
                             {
                                 transcripts.user_approved_coding = true;
                             }

@@ -1161,9 +1161,45 @@ pub async fn run_codex_live_session_with_timing(
     let mut active_deleg_cancel: Option<CancellationToken> = None;
     let mut queued_deleg: Option<QueuedDelegation> = None;
     let (deleg_tx, mut deleg_rx) = mpsc::channel::<DelegationDone>(8);
+    let (coding_notice_tx, mut coding_notice_rx) = mpsc::channel::<String>(8);
 
     let exit_reason = loop {
         tokio::select! {
+            Some(notice) = coding_notice_rx.recv() => {
+                if let Some(helper) = helper_opt.as_mut() {
+                    let _ = helper
+                        .send_json(json!({
+                            "type": "oai_send",
+                            "event": {
+                                "type": "conversation.item.create",
+                                "item": {
+                                    "type": "message",
+                                    "role": "user",
+                                    "content": [{ "type": "input_text", "text": notice }]
+                                }
+                            }
+                        }))
+                        .await;
+                    let _ = helper
+                        .send_json(json!({
+                            "type": "oai_send",
+                            "event": { "type": "response.create" }
+                        }))
+                        .await;
+                } else {
+                    let _ = server
+                        .request(
+                            "thread/realtime/appendText",
+                            json!({
+                                "threadId": active_thread_id,
+                                "role": "developer",
+                                "text": notice,
+                            }),
+                            Duration::from_secs(10),
+                        )
+                        .await;
+                }
+            }
             maybe_client = client_rx.recv() => {
                 match maybe_client {
                     None | Some(LiveClientEvent::Close) => {
@@ -1355,6 +1391,7 @@ pub async fn run_codex_live_session_with_timing(
                                 &mut active_deleg_cancel,
                                 &mut queued_deleg,
                                 &deleg_tx,
+                                &coding_notice_tx,
                             ).await
                         {
                             break exit;
@@ -1398,8 +1435,13 @@ pub async fn run_codex_live_session_with_timing(
                                 && let Some(dispatch) = state.coding_dispatch.get(&params.session_id)
                             {
                                 dispatch.end_user_turn();
-                                approved =
-                                    coding_dispatch::dispatch_user_speech(&dispatch, text, server_tx);
+                                approved = coding_dispatch::dispatch_user_speech(
+                                    &dispatch,
+                                    text,
+                                    &params.language,
+                                    server_tx,
+                                    Some(&coding_notice_tx),
+                                );
                                 dispatch.end_user_turn();
                             }
                             if !approved {
@@ -1539,6 +1581,7 @@ async fn handle_oai_event(
     active_deleg_cancel: &mut Option<CancellationToken>,
     queued_deleg: &mut Option<QueuedDelegation>,
     deleg_tx: &mpsc::Sender<DelegationDone>,
+    coding_notice_tx: &mpsc::Sender<String>,
 ) -> Option<EngineExitReason> {
     let ev_type = oai.get("type").and_then(Value::as_str).unwrap_or("");
     match ev_type {
@@ -1564,8 +1607,13 @@ async fn handle_oai_event(
                         && let Some(dispatch) = state.coding_dispatch.get(&params.session_id)
                     {
                         dispatch.end_user_turn();
-                        approved =
-                            coding_dispatch::dispatch_user_speech(&dispatch, text, server_tx);
+                        approved = coding_dispatch::dispatch_user_speech(
+                            &dispatch,
+                            text,
+                            &params.language,
+                            server_tx,
+                            Some(coding_notice_tx),
+                        );
                         dispatch.end_user_turn();
                     }
                     if !approved {
