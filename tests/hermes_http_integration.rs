@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 fn http_agent(base_url: String) -> AgentConfig {
     AgentConfig {
-        name: "emily".into(),
+        name: "assistant".into(),
         adapter: AdapterKind::Hermes,
         transport: HermesTransport::Http,
         profile: "default".into(),
@@ -176,4 +176,61 @@ async fn timeout_drops_the_stream_and_reports_it() {
         .await
         .expect("backend saw the disconnect")
         .unwrap();
+}
+
+#[tokio::test]
+async fn cancel_on_a_new_session_keeps_the_assigned_session_id() {
+    let (base, _gone_rx) = stalled_backend().await;
+    let adapter = HermesAdapter::new(http_agent(base));
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        trigger.cancel();
+    });
+    let mut req = turn(30.0);
+    req.backend_session_id = None;
+    let res = adapter.run_turn(req, cancel, None).await.expect("turn");
+    assert!(res.interrupted);
+    assert_eq!(res.backend_session_id.as_deref(), Some("hs_new"));
+}
+
+/// Serves `body` after the SSE headers, then closes the connection.
+async fn backend_sending(body: String) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_request(&mut sock).await;
+        sock.write_all(format!("{SSE_HEAD}{body}").as_bytes())
+            .await
+            .unwrap();
+    });
+    base
+}
+
+#[tokio::test]
+async fn a_stream_cut_before_the_final_chunk_is_an_error() {
+    let base = backend_sending(delta("Metade da resp")).await;
+    let adapter = HermesAdapter::new(http_agent(base));
+    let err = adapter
+        .run_turn(turn(10.0), CancellationToken::new(), None)
+        .await
+        .expect_err("incomplete stream");
+    assert!(err.0.contains("ended before"), "{}", err.0);
+}
+
+#[tokio::test]
+async fn a_null_error_field_and_a_final_chunk_without_done_complete_the_turn() {
+    let chunk = serde_json::json!({"choices": [{"index": 0, "delta": {"content": "Pronto."}}], "error": null});
+    let finish =
+        serde_json::json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]});
+    let base = backend_sending(format!("data: {chunk}\n\ndata: {finish}")).await;
+    let adapter = HermesAdapter::new(http_agent(base));
+    let res = adapter
+        .run_turn(turn(10.0), CancellationToken::new(), None)
+        .await
+        .expect("turn");
+    assert_eq!(res.text, "Pronto.");
+    assert_eq!(res.status, "completed");
 }

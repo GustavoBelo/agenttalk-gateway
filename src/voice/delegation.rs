@@ -121,8 +121,9 @@ pub fn build_voice_system_prompt(
         "VOICE DELEGATION POLICY (live call):\n\
          - Delegate to {name} ONLY when the answer needs the household's own data or tools: \
          calendar, reminders, tasks, memory, files, messages, smart home, the weather forecast, \
-         news or anything current, or an action in the world.\n\
-         - Answer everything else yourself, right away, without calling any tool: greetings and \
+         news or anything current, or an action in the world; and multi-step planning, long \
+         analysis or writing.\n\
+         - Answer simple things yourself, right away, without calling any tool: greetings and \
          how-are-you ('oi, tudo bem?', 'como você está?'), small talk, opinions, jokes, general \
          knowledge and curiosities, history, definitions, simple math, and short acknowledgements \
          or repeats ('ok', 'beleza', 'valeu', 'alô', 'tá me ouvindo?'). Delegating these only \
@@ -740,7 +741,7 @@ pub async fn execute_delegation(
                 }
             }
         }
-        Err(err) if err.0.contains("timed out") => DelegationOutcome::Failed {
+        Err(err) if err.0.starts_with("Hermes turn timed out after") => DelegationOutcome::Failed {
             message: if is_portuguese(language) {
                 "Demorou demais, então cancelei esse pedido. Diga se quer que eu tente de novo."
                     .into()

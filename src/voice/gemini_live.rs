@@ -128,7 +128,7 @@ fn build_setup_payload(
         "tools": [{
             "functionDeclarations": [{
                 "name": "delegate_to_hermes",
-                "description": "Delegate to the backend agent only what needs the household's own data or tools: calendar, reminders, tasks, memory, files, weather, current information, or an action. Never for greetings, small talk, general knowledge, curiosities or simple math: answer those yourself. Choose depth \"deep\" only for multi-step planning, long analysis or hard reasoning; use \"quick\" (the default) for lookups, simple actions and CRUD such as adding an item to an inventory.",
+                "description": "Delegate to the backend agent only what needs the household's own data or tools: calendar, reminders, tasks, memory, files, weather, current information, an action, or multi-step planning, long analysis or writing. Never for greetings, small talk, general knowledge, curiosities or simple math: answer those yourself. Choose depth \"deep\" only for multi-step planning, long analysis or hard reasoning; use \"quick\" (the default) for lookups, simple actions and CRUD such as adding an item to an inventory.",
                 "behavior": "NON_BLOCKING",
                 "parameters": {
                     "type": "OBJECT",
