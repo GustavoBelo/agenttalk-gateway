@@ -322,10 +322,12 @@
         notice('O plano "' + (msg.title || '') + '" expirou sem confirmação. Peça novamente.', true);
         break;
       case 'coding.plan_failed':
-        notice('Não foi possível preparar a tarefa de código.', true);
+        notice('Não foi possível preparar a tarefa de código'
+          + (msg.code ? ' (' + msg.code + ')' : '') + '.', true);
         break;
       case 'coding.execute_failed':
-        notice('A confirmação foi ouvida, mas o envio falhou. Peça o plano novamente.', true);
+        notice('A confirmação foi ouvida, mas o envio de "' + (msg.title || '') + '" falhou'
+          + (msg.message ? ': ' + msg.message : '') + '. Peça o plano novamente.', true);
         break;
       case 'error':
         notice(msg.message || 'Erro na sessão de voz.', true);

@@ -2,7 +2,7 @@
 //! Supports both Vertex AI (OAuth2 ADC / Service Account, trial spend cap + expiry)
 //! and Google AI Studio (API key, monthly spend cap) behind one voice engine.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -189,15 +189,14 @@ fn coding_plan_declaration(projects: &[String]) -> Value {
     })
 }
 
+/// Blocking on purpose: the answer is instant, and a blocking call makes the model wait for it
+/// instead of guessing aloud (or saying it cannot know) before the result lands. It takes no
+/// arguments, so it declares no `parameters`: an OBJECT schema with empty `properties` is
+/// rejected by some Gemini API versions.
 fn coding_status_declaration() -> Value {
     json!({
         "name": CODING_STATUS_TOOL,
-        "description": "Read-only check of whether the current voice session's coding plan is still waiting for confirmation, was approved and sent to T3 Code, failed, or expired. Call this whenever the user asks if the task was approved or sent.",
-        "behavior": "NON_BLOCKING",
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {}
-        }
+        "description": "Read-only check of whether the current voice session's coding plan is still waiting for confirmation, was approved and sent to T3 Code, failed, or expired. Call this whenever the user asks if the task was approved, sent or still waiting, then tell them the result aloud.",
     })
 }
 
@@ -509,6 +508,11 @@ pub async fn run_gemini_live_session_with_timing(
     let mut rapid_reconnects: u32 = 0;
     let mut ready_emitted = false;
     let mut active_calls: HashMap<String, CancellationToken> = HashMap::new();
+    // Coding tool calls whose response is still owed to Gemini. Unlike delegations they are not
+    // dropped on barge-in: the plan has already reached the webhook and the status check is
+    // blocking, so a lost response leaves the model unaware or waiting forever. Only Gemini's own
+    // `toolCallCancellation` withdraws them.
+    let mut coding_calls: HashSet<String> = HashSet::new();
     let (tool_done_tx, mut tool_done_rx) = mpsc::channel::<CompletedToolCall>(16);
     let mut transcripts = TurnTranscript::default();
 
@@ -652,16 +656,20 @@ pub async fn run_gemini_live_session_with_timing(
                 maybe_tool = tool_done_rx.recv() => {
                     if let Some(done) = maybe_tool {
                         // Only deliver response if the tool call was not cancelled by barge-in.
-                        if active_calls.remove(&done.call_id).is_some() {
+                        let owed = active_calls.remove(&done.call_id).is_some()
+                            | coding_calls.remove(&done.call_id);
+                        if owed {
+                            let mut response = json!({
+                                "id": done.call_id,
+                                "name": done.name,
+                                "response": { "result": done.result_text },
+                            });
+                            // `scheduling` only applies to NON_BLOCKING functions.
+                            if done.name != CODING_STATUS_TOOL {
+                                response["scheduling"] = json!("WHEN_IDLE");
+                            }
                             let resp = json!({
-                                "toolResponse": {
-                                    "functionResponses": [{
-                                        "id": done.call_id,
-                                        "name": done.name,
-                                        "response": { "result": done.result_text },
-                                        "scheduling": "WHEN_IDLE"
-                                    }]
-                                }
+                                "toolResponse": { "functionResponses": [response] }
                             });
                             if ws_write.send(WsMessage::Text(resp.to_string().into())).await.is_err() {
                                 trigger_reconnect = true;
@@ -1019,7 +1027,7 @@ pub async fn run_gemini_live_session_with_timing(
                             }
                             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
                             if name == CODING_STATUS_TOOL {
-                                active_calls.insert(call_id.clone(), CancellationToken::new());
+                                coding_calls.insert(call_id.clone());
                                 let result_text = match state.coding_dispatch.get(&params.session_id)
                                 {
                                     Some(d) => d.status_text(&params.language),
@@ -1047,7 +1055,7 @@ pub async fn run_gemini_live_session_with_timing(
                                 };
                                 let (project, title, prompt) =
                                     (field("project"), field("title"), field("prompt"));
-                                active_calls.insert(call_id.clone(), CancellationToken::new());
+                                coding_calls.insert(call_id.clone());
                                 let dispatch = state.coding_dispatch.get(&params.session_id);
                                 let lang = params.language.clone();
                                 let done_tx = tool_done_tx.clone();
@@ -1145,9 +1153,9 @@ pub async fn run_gemini_live_session_with_timing(
                         .and_then(Value::as_array)
                     {
                         for id_val in ids {
-                            if let Some(id) = id_val.as_str()
-                                && let Some(tok) = active_calls.remove(id)
-                            {
+                            let Some(id) = id_val.as_str() else { continue };
+                            coding_calls.remove(id);
+                            if let Some(tok) = active_calls.remove(id) {
                                 tok.cancel();
                             }
                         }

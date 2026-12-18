@@ -33,10 +33,18 @@ const MAX_PROMPT_CHARS: usize = 8000;
 /// Spoken words kept for matching; enough to hold a phrase split across transcript fragments.
 const HEARD_TAIL_CHARS: usize = 600;
 const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
+/// After the phrase approves a plan, new plans are refused for this long: the model tends to
+/// react to the spoken confirmation by calling the plan tool again, which would re-send the same
+/// work as a fresh plan.
+const PLAN_COOLDOWN_AFTER_APPROVAL: Duration = Duration::from_secs(30);
+/// Plan rejections that leave the session's current plan intact; the PWA shows no error for them.
+pub const SOFT_PLAN_REJECTIONS: [&str; 2] = ["plan_already_pending", "plan_just_approved"];
 /// Name of the function the voice model sees for stage 1.
 pub const CODING_PLAN_TOOL: &str = "dispatch_coding_plan";
 /// Read-only tool the voice model can call to check whether a coding task was approved/executed.
 pub const CODING_STATUS_TOOL: &str = "check_coding_dispatch_status";
+/// Codex handoff text that asks for the same read-only status (realtime has no custom tools).
+pub const CODING_STATUS_MARKER: &str = "CODING_STATUS";
 pub const SIGNATURE_HEADER: &str = "X-AgentTalk-Signature";
 
 /// Canonical form both `hash-phrase` and the live matcher hash: lowercase, accents folded,
@@ -231,8 +239,49 @@ struct SessionState {
     pending: Option<Pending>,
     /// Raw tail of what the user said since the plan was registered.
     heard: String,
+    /// The same fragments joined with a space. Speech-to-text sometimes sends whole words without
+    /// their leading space, which fuses them in `heard`; sub-word fragments are only whole in
+    /// `heard`. Matching either keeps both transcript styles working.
+    heard_spaced: String,
+    /// A `plan` call is between its guard and its webhook answer; a second one must not race it.
+    planning: bool,
+    /// When the phrase last consumed an approval, for [`PLAN_COOLDOWN_AFTER_APPROVAL`].
+    approved_at: Option<Instant>,
     /// Last completed/in-flight outcome so the voice model can always report status accurately.
     last_outcome: Option<LastOutcome>,
+}
+
+impl SessionState {
+    fn clear_heard(&mut self) {
+        self.heard.clear();
+        self.heard_spaced.clear();
+    }
+
+    fn hear(&mut self, fragment: &str) {
+        self.heard.push_str(fragment);
+        self.heard_spaced.push(' ');
+        self.heard_spaced.push_str(fragment);
+        keep_tail(&mut self.heard);
+        keep_tail(&mut self.heard_spaced);
+    }
+}
+
+fn keep_tail(text: &mut String) {
+    let excess = text.chars().count().saturating_sub(HEARD_TAIL_CHARS);
+    if excess > 0 {
+        *text = text.chars().skip(excess).collect();
+    }
+}
+
+/// Clears [`SessionState::planning`] however `plan` returns, including a cancelled future.
+struct PlanningSlot<'a>(&'a Mutex<SessionState>);
+
+impl Drop for PlanningSlot<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.lock() {
+            state.planning = false;
+        }
+    }
 }
 
 /// Process-wide pieces shared by every session.
@@ -303,8 +352,37 @@ impl SessionDispatch {
         title: &str,
         prompt: &str,
     ) -> Result<DispatchSummary, DispatchError> {
-        {
+        let _slot = {
             let mut state = self.state.lock().expect("coding state");
+            if state.planning {
+                return Err(DispatchError::new(
+                    "plan_already_pending",
+                    format!(
+                        "Another plan is being prepared right now. Do NOT call {CODING_PLAN_TOOL} \
+                         again; wait for its result or call {CODING_STATUS_TOOL}."
+                    ),
+                ));
+            }
+            let just_approved = matches!(state.last_outcome, Some(LastOutcome::Executing { .. }))
+                || state
+                    .approved_at
+                    .is_some_and(|at| at.elapsed() < PLAN_COOLDOWN_AFTER_APPROVAL);
+            if just_approved
+                && let Some(
+                    LastOutcome::Executing { title, project }
+                    | LastOutcome::Executed { title, project }
+                    | LastOutcome::ExecuteFailed { title, project, .. },
+                ) = state.last_outcome.as_ref()
+            {
+                return Err(DispatchError::new(
+                    "plan_just_approved",
+                    format!(
+                        "Plan \"{title}\" ({project}) was just approved by the user's confirmation \
+                         phrase. Do NOT call {CODING_PLAN_TOOL} again for it; call \
+                         {CODING_STATUS_TOOL} to report whether it was sent."
+                    ),
+                ));
+            }
             if let Some(existing) = state.pending.as_ref() {
                 if Instant::now() < existing.expires_at {
                     return Err(DispatchError::new(
@@ -323,9 +401,11 @@ impl SessionDispatch {
                     project: expired.project,
                 });
                 state.pending = None;
-                state.heard.clear();
+                state.clear_heard();
             }
-        }
+            state.planning = true;
+            PlanningSlot(&self.state)
+        };
         let project = project.trim();
         let canonical = self
             .runtime
@@ -376,7 +456,7 @@ impl SessionDispatch {
         let mut state = self.state.lock().expect("coding state");
         state.pending = Some(pending);
         // Only speech after the plan can approve it.
-        state.heard.clear();
+        state.clear_heard();
         Ok(summary)
     }
 
@@ -395,17 +475,17 @@ impl SessionDispatch {
                 project: summary.project.clone(),
             });
             state.pending = None;
-            state.heard.clear();
+            state.clear_heard();
             return HearCheck::Expired(summary);
         }
-        state.heard.push_str(fragment);
-        let excess = state.heard.chars().count().saturating_sub(HEARD_TAIL_CHARS);
-        if excess > 0 {
-            state.heard = state.heard.chars().skip(excess).collect();
-        }
-        if contains_magic_phrase(&state.heard, &self.runtime.digest) {
-            state.heard.clear();
+        state.hear(fragment);
+        // Both are always hashed (no short-circuit) to keep the comparison time flat.
+        let raw = contains_magic_phrase(&state.heard, &self.runtime.digest);
+        let spaced = contains_magic_phrase(&state.heard_spaced, &self.runtime.digest);
+        if raw | spaced {
+            state.clear_heard();
             if let Some(pending) = state.pending.take() {
+                state.approved_at = Some(Instant::now());
                 state.last_outcome = Some(LastOutcome::Executing {
                     title: pending.title.clone(),
                     project: pending.project.clone(),
@@ -469,7 +549,7 @@ impl SessionDispatch {
             .as_ref()
             .is_some_and(|p| Instant::now() >= p.expires_at)
         {
-            state.heard.clear();
+            state.clear_heard();
             let summary = state.pending.take().map(|p| p.summary());
             if let Some(ref s) = summary {
                 state.last_outcome = Some(LastOutcome::Expired {
@@ -495,7 +575,7 @@ impl SessionDispatch {
                     project: s.project.clone(),
                 });
                 state.pending = None;
-                state.heard.clear();
+                state.clear_heard();
             } else {
                 let rem_mins = pending
                     .expires_at
@@ -804,8 +884,8 @@ pub async fn run_plan(
                 .send(LiveServerEvent::Meta(summary.event("coding.planned")))
                 .await;
         }
-        Err(err) if err.code == "plan_already_pending" => {
-            // Keep the existing pending plan visible in the PWA instead of flashing an error.
+        Err(err) if SOFT_PLAN_REJECTIONS.contains(&err.code) => {
+            // Keep the existing plan's notice visible in the PWA instead of flashing an error.
         }
         Err(err) => {
             let _ = server_tx
@@ -825,6 +905,12 @@ pub async fn run_plan(
 pub fn prompt_addendum(language: &str, projects: &[String], via_marker: bool) -> String {
     let pt = crate::voice::delegation::is_portuguese(language);
     let list = projects.join(", ");
+    let status = match (via_marker, pt) {
+        (false, true) => format!("chame a ferramenta {CODING_STATUS_TOOL}"),
+        (false, false) => format!("call the {CODING_STATUS_TOOL} tool"),
+        (true, true) => format!("delegue exatamente `{CODING_STATUS_MARKER}`"),
+        (true, false) => format!("hand off exactly `{CODING_STATUS_MARKER}`"),
+    };
     let how = match (via_marker, pt) {
         (false, true) => "Chame a ferramenta dispatch_coding_plan",
         (false, false) => "Call the dispatch_coding_plan tool",
@@ -849,8 +935,8 @@ pub fn prompt_addendum(language: &str, projects: &[String], via_marker: bool) ->
              configurada automaticamente por hash após você preparar um plano com {CODING_PLAN_TOOL}, \
              e que ações pessoais normais (agenda, lembretes, compras) já usam o login autenticado \
              do app e não precisam de frase falada. Se o usuário perguntar se o plano foi aprovado, \
-             enviado ou executado, SEMPRE chame {CODING_STATUS_TOOL} para consultar o estado real \
-             no gateway e responda com certeza (nunca diga que não consegue saber)."
+             enviado ou executado, SEMPRE {status} para consultar o estado real no gateway e \
+             responda em voz alta com certeza o que ela disser (nunca diga que não consegue saber)."
         )
     } else {
         format!(
@@ -866,7 +952,7 @@ pub fn prompt_addendum(language: &str, projects: &[String], via_marker: bool) ->
              plan is prepared with {CODING_PLAN_TOOL}, and that normal personal actions (calendar, \
              reminders, shopping list) already use the authenticated app login and need no spoken \
              phrase. Whenever the user asks whether the plan was approved, sent, or executed, \
-             ALWAYS call {CODING_STATUS_TOOL} to check the real gateway state and answer with \
+             ALWAYS {status} to check the real gateway state and say its answer aloud with \
              certainty (never claim you cannot know)."
         )
     }
@@ -892,6 +978,19 @@ pub fn plan_result_text(
             s.title,
             s.project,
             s.expires_in_secs.div_ceil(60)
+        ),
+        (Err(e), true) if e.code == "plan_already_pending" => format!(
+            "Já existe um plano preparado aguardando a frase de confirmação do usuário; nenhum \
+             plano novo foi criado. NÃO chame {CODING_PLAN_TOOL} de novo para confirmar: espere o \
+             usuário dizer a frase, ou chame {CODING_STATUS_TOOL} se ele perguntar o estado. \
+             Detalhe: {}",
+            e.message
+        ),
+        (Err(e), true) if e.code == "plan_just_approved" => format!(
+            "O plano acabou de ser aprovado pela frase de confirmação do usuário; nenhum plano \
+             novo foi criado. NÃO chame {CODING_PLAN_TOOL} de novo: chame {CODING_STATUS_TOOL} \
+             para dizer ao usuário se a tarefa foi enviada. Detalhe: {}",
+            e.message
         ),
         (Err(e), true) => format!("Não foi possível preparar o plano: {}", e.message),
         (Err(e), false) => format!("Could not prepare the plan: {}", e.message),
@@ -1030,6 +1129,46 @@ mod tests {
             dispatch.check_user("lua azul de cobre"),
             HearCheck::Approved(_)
         ));
+    }
+
+    #[test]
+    fn spaceless_word_fragments_and_sub_word_fragments_both_approve() {
+        let (reg, principal) = test_registry();
+        let pending = || Pending {
+            dispatch_id: "disp_1".into(),
+            project: "api".into(),
+            title: "Fix".into(),
+            prompt: "Do it".into(),
+            ttl_secs: 300,
+            expires_at: Instant::now() + Duration::from_secs(300),
+        };
+        reg.begin("sess_1", &principal).expect("dispatch enabled");
+        let dispatch = reg.get("sess_1").expect("dispatch present");
+
+        dispatch.state.lock().unwrap().pending = Some(pending());
+        for word in ["Lua", "azul", "de"] {
+            assert!(matches!(dispatch.check_user(word), HearCheck::Nothing));
+        }
+        assert!(matches!(
+            dispatch.check_user("cobre."),
+            HearCheck::Approved(_)
+        ));
+
+        dispatch.state.lock().unwrap().pending = Some(pending());
+        for piece in [" lu", "a az", "ul de co"] {
+            assert!(matches!(dispatch.check_user(piece), HearCheck::Nothing));
+        }
+        assert!(matches!(dispatch.check_user("bre"), HearCheck::Approved(_)));
+    }
+
+    #[test]
+    fn codex_addendum_asks_for_status_by_marker_not_by_tool() {
+        let projects = vec!["api".to_string()];
+        let codex = prompt_addendum("pt-BR", &projects, true);
+        assert!(codex.contains(&format!("`{CODING_STATUS_MARKER}`")));
+        assert!(!codex.contains(&format!("chame a ferramenta {CODING_STATUS_TOOL}")));
+        let gemini = prompt_addendum("en", &projects, false);
+        assert!(gemini.contains(&format!("call the {CODING_STATUS_TOOL} tool")));
     }
 
     #[test]

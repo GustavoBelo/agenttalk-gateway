@@ -40,9 +40,14 @@ struct Hook {
 
 /// Records every POST whose signature verifies; unsigned or mis-signed ones are kept as `null`.
 async fn spawn_hook(status: axum::http::StatusCode) -> Hook {
+    spawn_hook_with_delay(status, Duration::ZERO).await
+}
+
+/// Same as [`spawn_hook`], answering only after `delay` (a slow webhook).
+async fn spawn_hook_with_delay(status: axum::http::StatusCode, delay: Duration) -> Hook {
     let calls: Calls = Arc::new(Mutex::new(vec![]));
     async fn handler(
-        State((status, calls)): State<(axum::http::StatusCode, Calls)>,
+        State((status, calls, delay)): State<(axum::http::StatusCode, Calls, Duration)>,
         headers: HeaderMap,
         body: Bytes,
     ) -> axum::http::StatusCode {
@@ -57,11 +62,13 @@ async fn spawn_hook(status: axum::http::StatusCode) -> Hook {
             Value::Null
         };
         calls.lock().unwrap().push((sig, parsed));
+        tokio::time::sleep(delay).await;
         status
     }
-    let app = Router::new()
-        .route("/hook", post(handler))
-        .with_state((status, calls.clone()));
+    let app =
+        Router::new()
+            .route("/hook", post(handler))
+            .with_state((status, calls.clone(), delay));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -202,6 +209,10 @@ enum Who<'a> {
 }
 
 async fn connect_voice(gw: &Gateway, who: Who<'_>) -> Client {
+    connect_voice_lang(gw, who, None).await
+}
+
+async fn connect_voice_lang(gw: &Gateway, who: Who<'_>, language: Option<&str>) -> Client {
     let is_web = matches!(who, Who::Web(_, _));
     let (auth_name, auth_value) = match who {
         Who::Web(user, pass) => ("cookie", common::cookie(&gw.base, user, pass).await),
@@ -218,10 +229,13 @@ async fn connect_voice(gw: &Gateway, who: Who<'_>) -> Client {
         .await
         .unwrap();
     let sid = created["session_id"].as_str().unwrap();
-    let url = format!(
+    let mut url = format!(
         "{}/v1/sessions/{sid}/live?engine=gemini-live",
         gw.base.replace("http://", "ws://")
     );
+    if let Some(language) = language {
+        url.push_str(&format!("&language={language}"));
+    }
     let mut req = url.into_client_request().unwrap();
     req.headers_mut()
         .insert(auth_name, HeaderValue::from_str(&auth_value).unwrap());
@@ -269,6 +283,67 @@ fn plan_call(gemini: &MockGemini, project: &str) {
             "args": { "project": project, "title": "Fix login", "prompt": "Make login faster" }
         }]}}))
         .unwrap();
+}
+
+fn plan_call_id(gemini: &MockGemini, id: &str, project: &str) {
+    gemini
+        .cmd_tx
+        .send(json!({ "toolCall": { "functionCalls": [{
+            "id": id,
+            "name": "dispatch_coding_plan",
+            "args": { "project": project, "title": "Fix login", "prompt": "Make login faster" }
+        }]}}))
+        .unwrap();
+}
+
+/// The model asks the gateway for the dispatch status (no arguments).
+fn status_call(gemini: &MockGemini, id: &str) {
+    gemini
+        .cmd_tx
+        .send(json!({ "toolCall": { "functionCalls": [{
+            "id": id, "name": "check_coding_dispatch_status", "args": {}
+        }]}}))
+        .unwrap();
+}
+
+/// Waits until the gateway sent Gemini the `toolResponse` for call `id`; returns that response.
+async fn wait_tool_response(gemini: &MockGemini, id: &str) -> Value {
+    let found = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let hit = gemini.tool_responses.lock().unwrap().iter().find_map(|v| {
+                v["toolResponse"]["functionResponses"]
+                    .as_array()?
+                    .iter()
+                    .find(|r| r["id"] == id)
+                    .cloned()
+            });
+            if let Some(r) = hit {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    found.unwrap_or_else(|_| panic!("no toolResponse for {id}"))
+}
+
+fn result_text(response: &Value) -> String {
+    response["response"]["result"].as_str().unwrap().to_string()
+}
+
+/// Every control frame type the PWA receives within `window`.
+async fn drain_event_types(client: &mut Client, window: Duration) -> Vec<String> {
+    let mut seen = vec![];
+    let _ = tokio::time::timeout(window, async {
+        while let Some(Ok(msg)) = client.next().await {
+            if let WsMessage::Text(t) = msg {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                seen.push(v["type"].as_str().unwrap_or("").to_string());
+            }
+        }
+    })
+    .await;
+    seen
 }
 
 fn declared_tools(gemini: &MockGemini) -> Vec<String> {
@@ -477,4 +552,157 @@ async fn other_subjects_and_bearer_clients_get_no_dispatch_tool() {
     say(&gemini, " lua azul de cobre");
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(hook.calls.lock().unwrap().is_empty());
+}
+
+/// The real failure from live use: while a plan awaits the phrase, the model reacts to the user
+/// confirming by calling the plan tool again (before and right after the phrase lands), then
+/// checks the status. The gateway must keep the pending plan and what was heard, execute exactly
+/// once, and always answer the status call so Gemini can speak it.
+#[tokio::test]
+async fn confirmation_survives_model_replanning_and_status_is_always_answered() {
+    let hook = spawn_hook(axum::http::StatusCode::OK).await;
+    let gemini = spawn_gemini().await;
+    let gw = spawn_gateway(gemini.addr, &hook.url, 300).await;
+    let mut client = connect_voice_lang(&gw, Who::Web("alice", "alice-pass"), Some("pt-BR")).await;
+    wait_event(&mut client, "live.ready").await;
+
+    // The status tool is a blocking, argument-less function.
+    let setup = gemini.setups.lock().unwrap()[0].clone();
+    let status_decl = setup["setup"]["tools"][0]["functionDeclarations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "check_coding_dispatch_status")
+        .cloned()
+        .unwrap();
+    assert!(status_decl.get("behavior").is_none());
+    assert!(status_decl.get("parameters").is_none());
+
+    // (d) Nothing planned yet.
+    status_call(&gemini, "status_none");
+    let none = wait_tool_response(&gemini, "status_none").await;
+    assert!(result_text(&none).contains("Não há nenhum plano"), "{none}");
+    assert!(none.get("scheduling").is_none());
+
+    // (a) Stage 1.
+    plan_call_id(&gemini, "plan_1", "api");
+    let planned = wait_event(&mut client, "coding.planned").await;
+    let plan_resp = wait_tool_response(&gemini, "plan_1").await;
+    assert!(result_text(&plan_resp).contains("preparado"));
+    assert_eq!(plan_resp["scheduling"], "WHEN_IDLE");
+
+    // (d) Pending, before the phrase.
+    status_call(&gemini, "status_pending");
+    let pending = wait_tool_response(&gemini, "status_pending").await;
+    let text = result_text(&pending);
+    assert!(text.contains("aguarda a frase de confirmação"), "{text}");
+    assert!(text.contains("Ainda não foi executado"), "{text}");
+
+    // (b) The user starts confirming in fragments; the model wrongly re-plans mid-phrase.
+    say(&gemini, "pode executar,");
+    say(&gemini, " lua azul");
+    plan_call_id(&gemini, "plan_2", "api");
+    let replan = wait_tool_response(&gemini, "plan_2").await;
+    assert!(
+        result_text(&replan).contains("Já existe um plano"),
+        "{replan}"
+    );
+    let events = drain_event_types(&mut client, Duration::from_millis(300)).await;
+    assert!(
+        !events.iter().any(|t| t.starts_with("coding.")),
+        "{events:?}"
+    );
+    assert_eq!(count(&hook, "coding.plan"), 1);
+    assert_eq!(count(&hook, "coding.execute"), 0);
+
+    // The rest of the phrase completes what was heard before the bogus call: it executes once.
+    say(&gemini, " de");
+    say(&gemini, " cobre");
+    let executed = wait_event(&mut client, "coding.executed").await;
+    assert_eq!(executed["dispatch_id"], planned["dispatch_id"]);
+
+    // Right after approval the model re-plans again: refused, no new webhook plan, no error.
+    plan_call_id(&gemini, "plan_3", "api");
+    let replan = wait_tool_response(&gemini, "plan_3").await;
+    assert!(
+        result_text(&replan).contains("acabou de ser aprovado"),
+        "{replan}"
+    );
+    let events = drain_event_types(&mut client, Duration::from_millis(300)).await;
+    assert!(
+        !events.iter().any(|t| t.starts_with("coding.")),
+        "{events:?}"
+    );
+
+    // (c) Status after execution goes back to Gemini over the socket.
+    status_call(&gemini, "status_done");
+    let done = wait_tool_response(&gemini, "status_done").await;
+    assert!(result_text(&done).contains("JÁ FOI APROVADA"), "{done}");
+
+    say(&gemini, " lua azul de cobre");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(count(&hook, "coding.plan"), 1);
+    assert_eq!(count(&hook, "coding.execute"), 1);
+}
+
+/// A barge-in while the plan webhook is still answering must not swallow the plan's result:
+/// the plan exists either way, and the model has to hear about it.
+#[tokio::test]
+async fn barge_in_does_not_drop_coding_tool_responses() {
+    let hook = spawn_hook_with_delay(axum::http::StatusCode::OK, Duration::from_millis(400)).await;
+    let gemini = spawn_gemini().await;
+    let gw = spawn_gateway(gemini.addr, &hook.url, 300).await;
+    let mut client = connect_voice(&gw, Who::Web("alice", "alice-pass")).await;
+    wait_event(&mut client, "live.ready").await;
+
+    plan_call_id(&gemini, "plan_slow", "api");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    gemini
+        .cmd_tx
+        .send(json!({ "serverContent": { "interrupted": true } }))
+        .unwrap();
+    wait_event(&mut client, "coding.planned").await;
+    let resp = wait_tool_response(&gemini, "plan_slow").await;
+    assert!(result_text(&resp).contains("preparado"), "{resp}");
+}
+
+/// Two plan calls in one model turn: only one reaches the webhook.
+#[tokio::test]
+async fn parallel_plan_calls_send_a_single_plan() {
+    let hook = spawn_hook_with_delay(axum::http::StatusCode::OK, Duration::from_millis(300)).await;
+    let gemini = spawn_gemini().await;
+    let gw = spawn_gateway(gemini.addr, &hook.url, 300).await;
+    let mut client = connect_voice(&gw, Who::Web("alice", "alice-pass")).await;
+    wait_event(&mut client, "live.ready").await;
+
+    gemini
+        .cmd_tx
+        .send(json!({ "toolCall": { "functionCalls": [
+            { "id": "p1", "name": "dispatch_coding_plan",
+              "args": { "project": "api", "title": "A", "prompt": "do a" } },
+            { "id": "p2", "name": "dispatch_coding_plan",
+              "args": { "project": "web", "title": "B", "prompt": "do b" } }
+        ]}}))
+        .unwrap();
+    wait_tool_response(&gemini, "p1").await;
+    wait_tool_response(&gemini, "p2").await;
+    assert_eq!(count(&hook, "coding.plan"), 1);
+}
+
+/// Transcripts that send whole words without their leading space still approve.
+#[tokio::test]
+async fn phrase_split_into_spaceless_word_fragments_executes() {
+    let hook = spawn_hook(axum::http::StatusCode::OK).await;
+    let gemini = spawn_gemini().await;
+    let gw = spawn_gateway(gemini.addr, &hook.url, 300).await;
+    let mut client = connect_voice(&gw, Who::Web("alice", "alice-pass")).await;
+    wait_event(&mut client, "live.ready").await;
+
+    plan_call(&gemini, "api");
+    wait_event(&mut client, "coding.planned").await;
+    for word in ["Lua", "azul", "de", "cobre."] {
+        say(&gemini, word);
+    }
+    wait_event(&mut client, "coding.executed").await;
+    assert_eq!(count(&hook, "coding.execute"), 1);
 }

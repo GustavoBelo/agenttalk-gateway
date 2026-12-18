@@ -131,6 +131,11 @@ for line in sys.stdin:
             "role": "assistant", "transcript": "lua azul de cobre"}}}}}})
         emit({{"type": "oai_event", "event": {{"type": "turn.done", "turn": {{
             "role": "user", "transcript": "Pode mandar, lua azul de cobre!"}}}}}})
+    elif t == "oai_send" and cmd["event"].get("type") == "conversation.item.create":
+        # The gateway's "executed" notice: now the model asks for the status by marker.
+        emit({{"type": "oai_event", "event": {{"type": "delegation.created", "item": {{
+            "id": "item_status", "type": "delegation",
+            "content": [{{"type": "input_text", "text": "CODING_STATUS"}}]}}}}}})
     elif t == "close":
         break
 "#,
@@ -239,6 +244,23 @@ for line in sys.stdin:
             seen.push(kind.to_string());
         }
     }
+    // The status handoff is answered from the gateway's state, not by the backend agent.
+    let status_answer = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let found = fs::read_to_string(&helper_log)
+                .unwrap_or_default()
+                .lines()
+                .find(|l| l.contains("item_status"))
+                .map(str::to_string);
+            if let Some(line) = found {
+                return line;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("CODING_STATUS handoff answered");
+    assert!(status_answer.contains("APROVADA"), "{status_answer}");
     client_tx.send(LiveClientEvent::Close).await.unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(5), runner).await;
     assert_eq!(seen, ["coding.planned", "coding.executed"]);
@@ -259,6 +281,7 @@ for line in sys.stdin:
         .unwrap();
     let prompt = start["params"].to_string();
     assert!(prompt.contains("CODING_PLAN"));
+    assert!(prompt.contains("CODING_STATUS"));
     assert!(!prompt.contains("lua azul"));
     assert!(!prompt.contains(&phrase_sha256_hex(PHRASE)));
 
