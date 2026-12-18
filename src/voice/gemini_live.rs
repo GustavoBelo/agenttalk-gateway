@@ -590,22 +590,9 @@ pub async fn run_gemini_live_session_with_timing(
         let mut pending_stop: Option<(Instant, &'static str)> = None;
         let mut trigger_reconnect = false;
         let mut fallback_exit: Option<(String, u64)> = None;
-        let (coding_notice_tx, mut coding_notice_rx) = mpsc::channel::<String>(8);
 
         loop {
             tokio::select! {
-                Some(notice) = coding_notice_rx.recv() => {
-                    let msg = json!({
-                        "clientContent": {
-                            "turns": [{
-                                "role": "user",
-                                "parts": [{ "text": notice }]
-                            }],
-                            "turnComplete": true
-                        }
-                    });
-                    let _ = ws_write.send(WsMessage::Text(msg.to_string().into())).await;
-                }
                 maybe_client = client_rx.recv() => {
                     match maybe_client {
                         None | Some(LiveClientEvent::Close) => {
@@ -912,13 +899,16 @@ pub async fn run_gemini_live_session_with_timing(
                             transcripts.user.push_str(frag);
                             emit_partial("user", &transcripts.user, server_tx).await;
                             // Approval is the user's own voice only: assistant text never gets here.
+                            // Do not push clientContent into Gemini Live while realtimeInput audio
+                            // is streaming (it can stall the session); the PWA shows the Meta event
+                            // and the model has check_coding_dispatch_status to report status.
                             if let Some(dispatch) = state.coding_dispatch.get(&params.session_id)
                                 && coding_dispatch::dispatch_user_speech(
                                     &dispatch,
                                     frag,
                                     &params.language,
                                     server_tx,
-                                    Some(&coding_notice_tx),
+                                    None,
                                 )
                             {
                                 transcripts.user_approved_coding = true;
