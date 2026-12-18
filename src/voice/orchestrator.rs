@@ -25,8 +25,16 @@ pub const COOLDOWN_VERTEX: &str = "gemini:vertex";
 pub const COOLDOWN_AI_STUDIO: &str = "gemini:ai-studio";
 pub const COOLDOWN_CODEX: &str = "gpt-live-subscription";
 
+/// How long a dropped call's recent transcript is kept for the client to reconnect to it.
+const TRANSCRIPT_KEEP: Duration = Duration::from_secs(30 * 60);
+
+type SharedTranscript = Arc<Mutex<TranscriptRingBuffer>>;
+
 pub struct EngineOrchestrator {
     cooldowns: Mutex<HashMap<String, Instant>>,
+    /// Per voice session, so a client that reconnects after a network drop picks the
+    /// conversation up where it was instead of starting the model from scratch.
+    transcripts: Mutex<HashMap<String, (SharedTranscript, Instant)>>,
 }
 
 impl Default for EngineOrchestrator {
@@ -39,7 +47,20 @@ impl EngineOrchestrator {
     pub fn new() -> Self {
         Self {
             cooldowns: Mutex::new(HashMap::new()),
+            transcripts: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The session's transcript buffer, shared by every connection to that session.
+    pub fn transcript_buffer(&self, session_id: &str) -> SharedTranscript {
+        let mut guard = self.transcripts.lock().expect("transcripts lock");
+        let now = Instant::now();
+        guard.retain(|_, (_, touched)| now.duration_since(*touched) < TRANSCRIPT_KEEP);
+        let entry = guard
+            .entry(session_id.to_string())
+            .or_insert_with(|| (Arc::new(Mutex::new(TranscriptRingBuffer::new(6))), now));
+        entry.1 = now;
+        Arc::clone(&entry.0)
     }
 
     pub fn is_in_cooldown(&self, key: &str) -> bool {
@@ -93,7 +114,7 @@ impl EngineOrchestrator {
         } else {
             speaker_name.trim().to_string()
         };
-        let transcript_buf = Arc::new(Mutex::new(TranscriptRingBuffer::new(6)));
+        let transcript_buf = self.transcript_buffer(session_id);
         let mut requested = initial_engine.trim().to_ascii_lowercase();
         let mut last_engine_label = "none".to_string();
 

@@ -851,6 +851,96 @@ async fn gemini_live_keeps_processing_state_until_delegation_answers() {
     gw_task.abort();
 }
 
+#[tokio::test]
+async fn gemini_live_reconnect_to_the_same_session_resumes_the_conversation() {
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let setups = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&setups);
+
+    let mock_gemini = tokio::spawn(async move {
+        for conn in 0..2 {
+            let (stream, _) = mock_listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+            if let Some(Ok(WsMessage::Text(t))) = rx.next().await {
+                seen.lock().unwrap().push(t.to_string());
+            }
+            let send = |v: Value| WsMessage::Text(v.to_string().into());
+            tx.send(send(json!({ "setupComplete": {} }))).await.unwrap();
+            if conn == 0 {
+                for frame in [
+                    json!({ "serverContent": { "inputTranscription": { "text": "Me lembra de comprar pão" } } }),
+                    json!({ "serverContent": { "outputTranscription": { "text": "Combinado, anotei o pão." } } }),
+                    json!({ "serverContent": { "turnComplete": true } }),
+                ] {
+                    tx.send(send(frame)).await.unwrap();
+                }
+            }
+            // Hold the upstream open until the gateway drops it.
+            while let Some(Ok(_)) = rx.next().await {}
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let voice = VoiceConfig {
+        gemini: GeminiVoiceConfig {
+            enabled: true,
+            backend_order: vec![GeminiBackendKind::AiStudio],
+            ai_studio: AiStudioBackendConfig {
+                enabled: true,
+                api_key: "mock-key".into(),
+                endpoint: format!("ws://{mock_addr}"),
+                ..AiStudioBackendConfig::default()
+            },
+            ..GeminiVoiceConfig::default()
+        },
+        ..VoiceConfig::default()
+    };
+    let state = build_test_gateway(&tmp, voice, 0);
+    let sess = state
+        .store
+        .create_session("owner", "voice-desktop", "assistant", "resume", &[])
+        .unwrap();
+    let app = build_router(Arc::clone(&state));
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let gw_task = tokio::spawn(async move {
+        axum::serve(gw_listener, app).await.unwrap();
+    });
+    let ws_url = format!("ws://{gw_addr}/v1/sessions/{}/live", sess.session_id);
+
+    // First connection: one exchange, then the client's network drops.
+    let mut client = connect_client_ws(&ws_url, "tok-owner").await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(msg)) = client.next().await {
+            if let WsMessage::Text(t) = msg
+                && t.contains("\"final\":true")
+                && t.contains("assistant")
+            {
+                break;
+            }
+        }
+    })
+    .await;
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // The reconnect gets a fresh Gemini session that is told what was said.
+    let mut client = connect_client_ws(&ws_url, "tok-owner").await;
+    let _ = client.next().await; // live.ready
+    let setups_now = setups.lock().unwrap().clone();
+    assert_eq!(setups_now.len(), 2);
+    assert!(!setups_now[0].contains("RETOMADA"));
+    assert!(setups_now[1].contains("RETOMADA"), "{}", setups_now[1]);
+    assert!(setups_now[1].contains("comprar pão"));
+    assert!(setups_now[1].contains("anotei o pão"));
+
+    let _ = client.close(None).await;
+    mock_gemini.abort();
+    gw_task.abort();
+}
+
 /// Live Gemini smoke test: skips cleanly when no credentials are configured in the environment.
 #[tokio::test]
 #[ignore = "live network smoke test; run explicitly when Google credentials are configured"]

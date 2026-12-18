@@ -55,6 +55,7 @@ fn build_setup_payload(
     speaker_name: &str,
     resumption_handle: Option<&str>,
     web_session: bool,
+    prior_context: Option<&str>,
 ) -> Value {
     let gemini_cfg = &state.config.voice.gemini;
     let model = match params.backend {
@@ -69,6 +70,21 @@ fn build_setup_payload(
         params.persona.as_deref(),
         Some(speaker_name),
     );
+    // A fresh Gemini session after a dropped connection or an engine switch: without this the
+    // model would greet the user as if the call had just started.
+    if let Some(prior) = prior_context {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(if crate::voice::delegation::is_portuguese(&params.language) {
+            "RETOMADA:\nEsta ligação continua uma conexão anterior que caiu. Abaixo está o fim da \
+             conversa até então. Continue de onde parou, sem cumprimentar de novo e sem repetir o \
+             que já foi dito.\n"
+        } else {
+            "RESUMED CALL:\nThis call continues an earlier connection that dropped. Below is the \
+             end of the conversation so far. Carry on from there without greeting again or \
+             repeating what was already said.\n"
+        });
+        system_prompt.push_str(prior);
+    }
     // Cards land in a web user's inbox; elsewhere the tool could only fail.
     if web_session {
         system_prompt.push_str("\n\n");
@@ -589,6 +605,17 @@ pub async fn run_gemini_live_session_with_timing(
             speaker,
             resumption_handle.as_deref(),
             coding_dispatch::CodingDispatchRegistry::is_web_session(&principal),
+            // A resumption handle already carries the context.
+            resumption_handle
+                .is_none()
+                .then(|| {
+                    transcript_buf
+                        .lock()
+                        .expect("transcript buf")
+                        .recent_context_block(6, &params.language)
+                })
+                .flatten()
+                .as_deref(),
         );
         if ws_write
             .send(WsMessage::Text(setup_msg.to_string().into()))
