@@ -1009,9 +1009,10 @@ pub async fn run_gemini_live_session_with_timing(
                 server_tx,
                 state.coding_dispatch.get(&params.session_id).as_deref(),
             ).await;
-                            let _ = server_tx
-                                .send(LiveServerEvent::State { state: "listening" })
-                                .await;
+                            // The spoken "let me check" ends before the delegation does: keep
+                            // showing work until its result has been answered.
+                            let ui_state = if active_calls.is_empty() { "listening" } else { "processing" };
+                            let _ = server_tx.send(LiveServerEvent::State { state: ui_state }).await;
                             if let Some((_, reason)) = pending_stop {
                                 fallback_exit = Some((reason.into(), 900));
                                 break;

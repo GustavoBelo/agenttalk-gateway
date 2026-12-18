@@ -1637,8 +1637,14 @@ async fn handle_oai_event(
                 }
                 if role == "assistant" {
                     *bot_speaking = false;
+                    // The spoken "let me check" ends before the delegation does: keep showing work.
+                    let ui_state = if active_deleg_cancel.is_some() {
+                        "processing"
+                    } else {
+                        "listening"
+                    };
                     let _ = server_tx
-                        .send(LiveServerEvent::State { state: "listening" })
+                        .send(LiveServerEvent::State { state: ui_state })
                         .await;
                 }
             }
