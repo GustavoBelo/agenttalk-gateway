@@ -28,6 +28,7 @@ use crate::voice::gcp_auth::GcpTokenProvider;
 use crate::voice::meter::{
     BackendSpendSnapshot, GeminiUsageTokens, SpendStatus, parse_usage_metadata,
 };
+use crate::voice::show_link;
 use crate::voice::{EngineExitReason, LiveClientEvent, LiveServerEvent, resample_pcm16_24k_to_16k};
 
 #[derive(Debug, Clone)]
@@ -53,6 +54,7 @@ fn build_setup_payload(
     params: &GeminiLiveParams,
     speaker_name: &str,
     resumption_handle: Option<&str>,
+    web_session: bool,
 ) -> Value {
     let gemini_cfg = &state.config.voice.gemini;
     let model = match params.backend {
@@ -67,6 +69,11 @@ fn build_setup_payload(
         params.persona.as_deref(),
         Some(speaker_name),
     );
+    // Cards land in a web user's inbox; elsewhere the tool could only fail.
+    if web_session {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&show_link::prompt_addendum(&params.language, false));
+    }
     if let Some(dispatch) = &coding {
         system_prompt.push_str("\n\n");
         system_prompt.push_str(&coding_dispatch::prompt_addendum(
@@ -140,6 +147,13 @@ fn build_setup_payload(
             }]
         }]
     });
+
+    if web_session {
+        setup["tools"][0]["functionDeclarations"]
+            .as_array_mut()
+            .expect("function declarations")
+            .push(show_link::tool_declaration());
+    }
 
     // Stage 1 + read-only status: the model can prepare a coding task and check whether the
     // gateway approved/sent it, but has no tool that approves one.
@@ -569,7 +583,13 @@ pub async fn run_gemini_live_session_with_timing(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| principal.speaker_label());
-        let setup_msg = build_setup_payload(&state, &params, speaker, resumption_handle.as_deref());
+        let setup_msg = build_setup_payload(
+            &state,
+            &params,
+            speaker,
+            resumption_handle.as_deref(),
+            coding_dispatch::CodingDispatchRegistry::is_web_session(&principal),
+        );
         if ws_write
             .send(WsMessage::Text(setup_msg.to_string().into()))
             .await
@@ -665,7 +685,7 @@ pub async fn run_gemini_live_session_with_timing(
                                 "response": { "result": done.result_text },
                             });
                             // `scheduling` only applies to NON_BLOCKING functions.
-                            if done.name != CODING_STATUS_TOOL {
+                            if done.name != CODING_STATUS_TOOL && done.name != show_link::SHOW_LINK_TOOL {
                                 response["scheduling"] = json!("WHEN_IDLE");
                             }
                             let resp = json!({
@@ -1032,6 +1052,27 @@ pub async fn run_gemini_live_session_with_timing(
                                     "voice: gemini coding tool call {name} id={call_id} session={}",
                                     params.session_id
                                 );
+                            }
+                            if name == show_link::SHOW_LINK_TOOL {
+                                // Instant and answered inline; `coding_calls` is what lets a
+                                // non-delegation call's response through `tool_done_rx`.
+                                coding_calls.insert(call_id.clone());
+                                let result_text = show_link::run_show_link(
+                                    &state,
+                                    &principal,
+                                    &params.language,
+                                    &show_link::ShowLinkArgs::from_tool_args(&args),
+                                    server_tx,
+                                )
+                                .await;
+                                let _ = tool_done_tx
+                                    .send(CompletedToolCall {
+                                        call_id,
+                                        name,
+                                        result_text,
+                                    })
+                                    .await;
+                                continue;
                             }
                             if name == CODING_STATUS_TOOL {
                                 coding_calls.insert(call_id.clone());

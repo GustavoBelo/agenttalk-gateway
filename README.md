@@ -167,6 +167,16 @@ hosts: loopback, private and link-local addresses are refused (and re-checked wh
 a push is sent), and logging out removes the browser's subscription. The PWA also
 keeps the screen awake during a call.
 
+### Link cards during a call
+
+On a logged-in web voice session the live model can put a tappable card on
+screen at once (`show_link` with `title`, `url`, optional `text` and `kind`
+`waze|maps|tel|link`; on Codex realtime, a handoff marked
+`SHOW_LINK <kind> | <title> | <url, place or lat,lon> | <text>`). For `waze` and
+`maps` the url may be a place or `lat,lon`, and for `tel` a number. The card goes
+through the same URL allowlist as `/v1/notify`, is stored in the user's inbox and
+reaches the open PWA as a `link.card` frame, without Web Push.
+
 ### Voice coding dispatch (plan, then spoken approval)
 
 Off by default. When enabled, the live voice model gets one extra capability:

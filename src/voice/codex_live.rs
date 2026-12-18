@@ -37,6 +37,7 @@ use crate::voice::delegation::{
     is_portuguese,
 };
 use crate::voice::meter::{CodexRateLimitSnapshot, VoiceMeter};
+use crate::voice::show_link;
 use crate::voice::{EngineExitReason, LiveClientEvent, LiveServerEvent, resample_pcm16_24k_to_16k};
 
 /// Neutralizes phantom Codex thread tool work (verified: 0 tool calls on user's weekly quota).
@@ -1020,6 +1021,10 @@ pub async fn run_codex_live_session_with_timing(
         Some(speaker),
     );
     // Realtime has no custom function tools: planning rides on a marked handoff instead.
+    if coding_dispatch::CodingDispatchRegistry::is_web_session(&principal) {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&show_link::prompt_addendum(&params.language, true));
+    }
     if let Some(dispatch) = state.coding_dispatch.get(&params.session_id) {
         system_prompt.push_str("\n\n");
         system_prompt.push_str(&coding_dispatch::prompt_addendum(
@@ -1737,6 +1742,23 @@ async fn handle_delegation_item(
     } else {
         req_text
     };
+
+    // Answered inline, ahead of the busy check: a card must not wait behind a backend turn.
+    if show_link::is_marker(&req_text) {
+        let reply = match show_link::parse_marker(&req_text) {
+            Some(args) => {
+                show_link::run_show_link(state, principal, &params.language, &args, server_tx).await
+            }
+            None if is_portuguese(&params.language) => {
+                "Erro: formato do cartão inválido.".to_string()
+            }
+            None => "Error: malformed link card request.".to_string(),
+        };
+        let _ =
+            send_delegation_response(server, helper_opt, thread_id, &item_id, &reply, via_oai_dc)
+                .await;
+        return;
+    }
 
     if is_junk_delegation(&req_text) {
         let reply = if is_portuguese(&params.language) {

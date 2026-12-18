@@ -710,7 +710,7 @@ impl CodingDispatchRegistry {
     }
 
     /// Whether `principal` is a logged-in web user (cookie session), not a bearer token.
-    fn is_web_session(principal: &TokenPrincipal) -> bool {
+    pub fn is_web_session(principal: &TokenPrincipal) -> bool {
         principal.token.is_empty() && principal.client_id.starts_with("web:")
     }
 

@@ -25,7 +25,7 @@
     'mic-label', 'icon-mic', 'icon-mic-off', 'sound', 'sound-label', 'icon-sound', 'icon-sound-off',
     'connect', 'engine', 'engine-warning', 'doc-add', 'doc-label', 'doc-input', 'doc-status',
     'tab-voice', 'tab-messages', 'unread', 'panel-voice', 'panel-messages', 'push-toggle',
-    'push-status', 'msg-list', 'msg-empty', 'msg-form', 'msg-input', 'msg-send',
+    'push-status', 'live-cards', 'msg-list', 'msg-empty', 'msg-form', 'msg-input', 'msg-send',
     'usage-card', 'usage-gemini', 'bar-gpt-5h', 'pct-gpt-5h', 'bar-gpt-week', 'pct-gpt-week']) {
     els[id] = $(id);
   }
@@ -311,6 +311,9 @@
         setEngineBadge(msg.to);
         notice('Motor alterado para ' + (ENGINE_NAMES[msg.to] || msg.to));
         break;
+      case 'link.card':
+        showLiveCard(msg.message);
+        break;
       case 'coding.planned':
         notice('Plano preparado: ' + (msg.title || '') + (msg.project ? ' (' + msg.project + ')' : '')
           + '. Confirme dizendo a sua frase de confirmação.');
@@ -341,6 +344,8 @@
     if (busy || connected) return;
     busy = true;
     notice('');
+    els['live-cards'].textContent = '';
+    els['live-cards'].hidden = true;
     checkEngine();
     setState('connecting');
     els.connect.disabled = true;
@@ -671,6 +676,7 @@
   const CARD_ACTIONS = { waze: 'Abrir no Waze', maps: 'Abrir no Maps', tel: 'Ligar', link: 'Abrir link' };
   const seenMessages = new Set();
   let lastMessageId = null;
+  const liveShown = new Set(); // ids already seen on the voice tab: not unread
   let pollTimer = null;
   let sending = false;
 
@@ -710,6 +716,24 @@
     return a;
   }
 
+  // A card the voice model pushed during the call: shown on the voice tab right away and added
+  // to the Mensagens list by an immediate poll (the gateway already stored it).
+  function showLiveCard(msg) {
+    if (!msg || typeof msg !== 'object') return;
+    const box = els['live-cards'];
+    const cards = Array.isArray(msg.cards) ? msg.cards.map(renderCard).filter(Boolean) : [];
+    if (box && cards.length) {
+      cards.forEach((c) => box.appendChild(c));
+      while (box.children.length > 3) box.removeChild(box.firstChild);
+      box.hidden = false;
+    }
+    // The list itself is filled only by the poll, so its order and `after` cursor stay intact.
+    if (msg.id) {
+      liveShown.add(msg.id);
+      pollInbox();
+    }
+  }
+
   function renderMessage(msg, extraClass) {
     const li = document.createElement('li');
     li.className = 'msg ' + (msg.role === 'user' ? 'user' : 'assistant') + (extraClass ? ' ' + extraClass : '');
@@ -745,7 +769,7 @@
       seenMessages.add(msg.id);
       lastMessageId = msg.id;
       els['msg-list'].appendChild(renderMessage(msg));
-      if (msg.role === 'assistant') fresh++;
+      if (msg.role === 'assistant' && !liveShown.delete(msg.id)) fresh++;
     }
     els['msg-empty'].hidden = seenMessages.size > 0;
     if (activeTab === 'messages') scrollMessages();
