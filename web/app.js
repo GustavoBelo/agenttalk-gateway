@@ -10,6 +10,7 @@
   const STATUS = {
     ready: 'Pronto',
     connecting: 'Conectando...',
+    reconnecting: 'Reconectando...',
     listening: 'Ouvindo',
     thinking: 'Trabalhando...',
     speaking: 'Falando',
@@ -495,37 +496,7 @@
       if (!created.ok) throw new Error('session');
       sessionId = created.body.session_id;
 
-      const params = new URLSearchParams({
-        engine: els.engine.value, output_rate: '24000', language: 'pt-BR',
-      });
-      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${proto}//${location.host}/v1/sessions/${encodeURIComponent(created.body.session_id)}/live?${params}`);
-      ws.binaryType = 'arraybuffer';
-      const socket = ws;
-      socket.onopen = () => {
-        connected = true;
-        els.connect.textContent = 'Desligar';
-        els.connect.classList.add('live');
-        requestWakeLock();
-      };
-      socket.onmessage = (e) => {
-        if (socket !== ws) return;
-        if (typeof e.data === 'string') {
-          try { handleControl(JSON.parse(e.data)); } catch (_) { /* ignore malformed frame */ }
-        } else {
-          lastBotAudioAt = performance.now();
-          playPcm(e.data);
-        }
-      };
-      socket.onclose = () => {
-        if (socket !== ws) return;
-        const wasConnected = connected;
-        cleanup();
-        setState('ready');
-        if (!wasConnected) notice('Não foi possível conectar.', true);
-        else notice('Sessão encerrada.');
-      };
-      socket.onerror = () => {};
+      openSocket();
     } catch (_) {
       cleanup();
       setState('ready');
@@ -535,6 +506,124 @@
       els.connect.disabled = false;
     }
   }
+
+  // ---- live socket, heartbeat and reconnection ----------------------------------------------
+  // A phone on the move drops its connection now and then. Rather than end the call, the app
+  // keeps the microphone and audio running and reattaches to the same voice session, whose
+  // recent conversation the gateway kept, so the assistant carries on where it was.
+  const PING_EVERY_MS = 5000;
+  const UNSTABLE_AFTER_MS = 12000;
+  const DEAD_AFTER_MS = 20000;
+  const RECONNECT_DELAYS_MS = [500, 1000, 2000, 4000, 8000, 8000];
+  let reconnectAttempt = 0;
+  let reconnectTimer = null;
+  let heartbeat = null;
+  let lastFrameAt = 0;
+  let pongSeen = false;
+  let unstable = false;
+  let serverErrorAt = 0; // an error frame right before a close means the server ended the call
+
+  function openSocket() {
+    const params = new URLSearchParams({
+      engine: els.engine.value, output_rate: '24000', language: 'pt-BR',
+    });
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    ws = new WebSocket(`${proto}//${location.host}/v1/sessions/${encodeURIComponent(sessionId)}/live?${params}`);
+    ws.binaryType = 'arraybuffer';
+    const socket = ws;
+    serverErrorAt = 0;
+    socket.onopen = () => {
+      if (socket !== ws) return;
+      const resumed = reconnectAttempt > 0;
+      connected = true;
+      reconnectAttempt = 0;
+      els.connect.textContent = 'Desligar';
+      els.connect.classList.add('live');
+      requestWakeLock();
+      startHeartbeat(socket);
+      if (resumed) {
+        playTick();
+        notice('Reconectado.');
+        setTimeout(() => { if (els.notice.textContent === 'Reconectado.') notice(''); }, 3000);
+      }
+    };
+    socket.onmessage = (e) => {
+      if (socket !== ws) return;
+      lastFrameAt = performance.now();
+      if (unstable) { unstable = false; notice(''); }
+      if (typeof e.data === 'string') {
+        try {
+          const msg = JSON.parse(e.data);
+          if (msg.type === 'pong') pongSeen = true;
+          if (msg.type === 'error') serverErrorAt = performance.now();
+          handleControl(msg);
+        } catch (_) { /* ignore malformed frame */ }
+      } else {
+        lastBotAudioAt = performance.now();
+        playPcm(e.data);
+      }
+    };
+    socket.onclose = () => { if (socket === ws) socketLost(); };
+    socket.onerror = () => {};
+  }
+
+  function startHeartbeat(socket) {
+    stopHeartbeat();
+    lastFrameAt = performance.now();
+    pongSeen = false;
+    heartbeat = setInterval(() => {
+      if (socket !== ws) { stopHeartbeat(); return; }
+      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'ping' }));
+      // Only engines that answer pings can be judged by silence.
+      if (!pongSeen) return;
+      const quiet = performance.now() - lastFrameAt;
+      if (quiet > DEAD_AFTER_MS) {
+        socketLost();
+      } else if (quiet > UNSTABLE_AFTER_MS && !unstable) {
+        unstable = true;
+        notice('Conexão instável... aguardando o servidor.', true);
+      }
+    }, PING_EVERY_MS);
+  }
+
+  function stopHeartbeat() {
+    if (heartbeat) { clearInterval(heartbeat); heartbeat = null; }
+  }
+
+  // The socket closed or went silent without the user hanging up.
+  function socketLost() {
+    const wasConnected = connected || reconnectAttempt > 0;
+    const serverError = serverErrorAt > 0 && performance.now() - serverErrorAt < 3000;
+    stopHeartbeat();
+    if (ws) { const s = ws; ws = null; s.onclose = null; try { s.close(); } catch (_) { /* closed */ } }
+    connected = false;
+    unstable = false;
+    flushPlayback();
+    // Never retry a call that never opened, the server ended on purpose, or that is out of tries.
+    if (!wasConnected || serverError || !sessionId || reconnectAttempt >= RECONNECT_DELAYS_MS.length) {
+      const failedRetry = reconnectAttempt > 0;
+      cleanup();
+      setState('ready');
+      if (!wasConnected) notice('Não foi possível conectar.', true);
+      else if (failedRetry) notice('Não foi possível reconectar. Toque em Conectar.', true);
+      else if (!serverError) notice('Sessão encerrada.');
+      return;
+    }
+    setState('reconnecting');
+    notice('A conexão caiu. Reconectando...', true);
+    const delay = RECONNECT_DELAYS_MS[reconnectAttempt++];
+    reconnectTimer = setTimeout(() => { reconnectTimer = null; if (sessionId) openSocket(); }, delay);
+  }
+
+  // Back online, or back in the foreground: retry now instead of waiting for the backoff.
+  function retryNow() {
+    if (!reconnectTimer || !sessionId) return;
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    openSocket();
+  }
+  window.addEventListener('online', retryNow);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) retryNow(); });
 
   // Keeps the screen on during a call. The browser drops the lock whenever the page is hidden,
   // so it is re-requested from the visibilitychange handler below.
@@ -552,6 +641,10 @@
 
   function cleanup() {
     connected = false;
+    stopHeartbeat();
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    reconnectAttempt = 0;
+    unstable = false;
     if (ws) { const s = ws; ws = null; s.onclose = null; try { s.close(); } catch (_) { /* closed */ } }
     flushPlayback();
     stopMic();
@@ -574,7 +667,7 @@
     }
   }
 
-  els.connect.addEventListener('click', () => (connected || ws ? hangUp() : connect()));
+  els.connect.addEventListener('click', () => (connected || ws || reconnectTimer ? hangUp() : connect()));
 
   // Tapping the orb interrupts the assistant; it also retries a blocked audio output.
   els.orb.addEventListener('click', () => {

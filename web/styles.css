@@ -63,6 +63,8 @@ input, select {
 }
 .orb[data-state="ready"] { --c: #5b6478; }
 .orb[data-state="connecting"] .orb-core { animation: breathe 1.2s ease-in-out infinite; }
+.orb[data-state="reconnecting"] { --c: #e8833a; }
+.orb[data-state="reconnecting"] .orb-core { animation: breathe 1.2s ease-in-out infinite; }
 .orb[data-state="listening"] { --c: #3ddc97; }
 .orb[data-state="listening"]::before { animation: ring 2.4s ease-out infinite; }
 .orb[data-state="thinking"] { --c: #f5b942; }
