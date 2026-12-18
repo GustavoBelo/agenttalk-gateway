@@ -25,7 +25,7 @@
     'mic-label', 'icon-mic', 'icon-mic-off', 'sound', 'sound-label', 'icon-sound', 'icon-sound-off',
     'connect', 'engine', 'engine-warning', 'doc-add', 'doc-label', 'doc-input', 'doc-status',
     'tab-voice', 'tab-messages', 'unread', 'panel-voice', 'panel-messages', 'push-toggle',
-    'push-status', 'msg-list', 'msg-empty', 'msg-form', 'msg-input', 'msg-send',
+    'push-status', 'live-cards', 'msg-list', 'msg-empty', 'msg-form', 'msg-input', 'msg-send',
     'usage-card', 'usage-gemini', 'bar-gpt-5h', 'pct-gpt-5h', 'bar-gpt-week', 'pct-gpt-week']) {
     els[id] = $(id);
   }
@@ -311,6 +311,9 @@
         setEngineBadge(msg.to);
         notice('Motor alterado para ' + (ENGINE_NAMES[msg.to] || msg.to));
         break;
+      case 'link.card':
+        showLiveCard(msg.message);
+        break;
       case 'coding.planned':
         notice('Plano preparado: ' + (msg.title || '') + (msg.project ? ' (' + msg.project + ')' : '')
           + '. Confirme dizendo a sua frase de confirmação.');
@@ -341,6 +344,8 @@
     if (busy || connected) return;
     busy = true;
     notice('');
+    els['live-cards'].textContent = '';
+    els['live-cards'].hidden = true;
     checkEngine();
     setState('connecting');
     els.connect.disabled = true;
@@ -708,6 +713,25 @@
     action.textContent = (CARD_ACTIONS[card.kind] || 'Abrir') + ' ›';
     a.appendChild(action);
     return a;
+  }
+
+  // A card the voice model pushed during the call: shown on the voice tab right away and added
+  // to the Mensagens list (the gateway already stored it, so a later poll will not duplicate it).
+  function showLiveCard(msg) {
+    if (!msg || typeof msg !== 'object') return;
+    const box = els['live-cards'];
+    const cards = Array.isArray(msg.cards) ? msg.cards.map(renderCard).filter(Boolean) : [];
+    if (box && cards.length) {
+      cards.forEach((c) => box.appendChild(c));
+      while (box.children.length > 3) box.removeChild(box.firstChild);
+      box.hidden = false;
+    }
+    if (msg.id) {
+      const unread = unreadCount;
+      addMessages([msg]);
+      unreadCount = unread;
+      renderUnread();
+    }
   }
 
   function renderMessage(msg, extraClass) {
