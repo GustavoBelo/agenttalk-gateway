@@ -936,7 +936,11 @@ pub fn prompt_addendum(language: &str, projects: &[String], via_marker: bool) ->
              e que ações pessoais normais (agenda, lembretes, compras) já usam o login autenticado \
              do app e não precisam de frase falada. Se o usuário perguntar se o plano foi aprovado, \
              enviado ou executado, SEMPRE {status} para consultar o estado real no gateway e \
-             responda em voz alta com certeza o que ela disser (nunca diga que não consegue saber)."
+             responda em voz alta com certeza o que ela disser (nunca diga que não consegue saber). \
+             Depois de preparar um plano, QUALQUER fala curta do usuário pode ser a frase de \
+             confirmação: antes de responder, SEMPRE {status} e diga o resultado. Nunca diga que \
+             a frase não foi reconhecida sem antes consultar o estado; só peça para repetir se \
+             o estado ainda for aguardando confirmação."
         )
     } else {
         format!(
@@ -953,7 +957,10 @@ pub fn prompt_addendum(language: &str, projects: &[String], via_marker: bool) ->
              reminders, shopping list) already use the authenticated app login and need no spoken \
              phrase. Whenever the user asks whether the plan was approved, sent, or executed, \
              ALWAYS {status} to check the real gateway state and say its answer aloud with \
-             certainty (never claim you cannot know)."
+             certainty (never claim you cannot know). After a plan is prepared, ANY short user \
+             utterance may be the confirmation phrase: before replying, ALWAYS {status} and say \
+             the result. Never say the phrase was not recognized without checking first; only \
+             ask the user to repeat it if the state is still waiting for confirmation."
         )
     }
 }
