@@ -441,6 +441,10 @@ for line in sys.stdin:
         emit({{"type": "oai_event", "event": {{"type": "delegation.created", "item": {{
             "id": "item_link", "type": "delegation",
             "content": [{{"type": "input_text", "text": "SHOW_LINK waze | Casa | Rua das Flores 10 | Rota para casa"}}]}}}}}})
+        # A status check while the slow delegation runs is answered, not queued.
+        emit({{"type": "oai_event", "event": {{"type": "delegation.created", "item": {{
+            "id": "item_status", "type": "delegation",
+            "content": [{{"type": "input_text", "text": "CODING_STATUS"}}]}}}}}})
     elif t == "oai_send" and cmd["event"].get("delegation_item_id") == "item_link":
         emit({{"type": "oai_event", "event": {{"type": "delegation.created", "item": {{
             "id": "item_bad", "type": "delegation",
@@ -547,7 +551,8 @@ for line in sys.stdin:
     let answers = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let log = std::fs::read_to_string(&helper_log).unwrap_or_default();
-            if log.contains("item_link") && log.contains("item_bad") {
+            if log.contains("item_link") && log.contains("item_bad") && log.contains("item_status")
+            {
                 return log;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -557,6 +562,7 @@ for line in sys.stdin:
     .expect("both handoffs answered");
     assert!(answers.contains("mostrado na tela"), "{answers}");
     assert!(!answers.contains("em andamento"), "{answers}");
+    assert!(answers.contains(" ativo"), "{answers}");
     assert!(answers.contains("recusado"), "{answers}");
 
     let stored = state.store.list_web_messages("alice", 10, None).unwrap();
