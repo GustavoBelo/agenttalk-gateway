@@ -288,6 +288,7 @@ async fn pwa_routes_serve_expected_content_types_and_csp() {
         ("/apple-touch-icon.png", "image/png"),
         ("/icon-512.png", "image/png"),
         ("/worklet.js", "text/javascript"),
+        ("/fillers.pcm", "application/octet-stream"),
         ("/app.js", "text/javascript"),
         ("/styles.css", "text/css"),
     ] {
