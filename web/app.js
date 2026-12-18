@@ -52,11 +52,112 @@
   let documents = [];
   let docBusy = false;
 
+  // ---- "still here" cues while the backend works -------------------------------------------
+  // Gemini native audio goes quiet during a delegation and ignores interim tool responses, so
+  // the app speaks for it: a soft tick when work starts, a short pre-recorded acknowledgement
+  // in the same voice (Aoede) if she stays silent, then an occasional "still on it". Clips play
+  // only on Gemini, whose voice they match; every engine gets the tick.
+  const FILLERS = {
+    ack: [[0, 125532], [125532, 169762], [295294, 84714], [380008, 104770]],
+    still: [[484778, 174020], [658798, 113440], [772238, 126264], [898502, 97820]],
+  };
+  const FILLER_RATE = 24000;
+  const ACK_AFTER_MS = 1500;
+  const STILL_EVERY_MS = 12000;
+  const MAX_FILLERS = 4;
+  const USER_VOICE_RMS = 0.03;
+  let fillerPcm = null; // Promise<ArrayBuffer|null>, fetched on first use
+  let currentEngine = '';
+  let lastUserVoiceAt = 0;
+  let lastBotAudioAt = 0;
+  let work = null; // { fillers, timer, lastPick }
+
+  function loadFillers() {
+    if (!fillerPcm) {
+      fillerPcm = fetch('/fillers.pcm', { credentials: 'same-origin' })
+        .then((r) => (r.ok ? r.arrayBuffer() : null))
+        .catch(() => null);
+    }
+    return fillerPcm;
+  }
+
+  function playTick() {
+    if (!ctx || !gain || soundMuted || ctx.state !== 'running') return;
+    const t = ctx.currentTime + 0.02;
+    for (const [freq, at] of [[660, 0], [880, 0.09]]) {
+      const osc = ctx.createOscillator();
+      const env = ctx.createGain();
+      osc.frequency.value = freq;
+      env.gain.setValueAtTime(0, t + at);
+      env.gain.linearRampToValueAtTime(0.08, t + at + 0.01);
+      env.gain.exponentialRampToValueAtTime(0.0001, t + at + 0.12);
+      osc.connect(env).connect(gain);
+      osc.start(t + at);
+      osc.stop(t + at + 0.14);
+    }
+  }
+
+  function playFiller(kind) {
+    const list = FILLERS[kind];
+    let pick = Math.floor(Math.random() * list.length);
+    if (work && pick === work.lastPick) pick = (pick + 1) % list.length;
+    if (work) work.lastPick = pick;
+    const [offset, length] = list[pick];
+    loadFillers().then((buf) => {
+      // Re-check: she may have started talking while the clip loaded.
+      if (!buf || !work || els.orb.dataset.state !== 'thinking' || playRate !== FILLER_RATE) return;
+      playPcm(buf.slice(offset, offset + length));
+    });
+  }
+
+  function scheduleFiller(delay) {
+    if (!work) return;
+    clearTimeout(work.timer);
+    work.timer = setTimeout(() => {
+      if (!work || els.orb.dataset.state !== 'thinking') return;
+      const now = performance.now();
+      // Never talk over the user, over her, or over audio still queued for playback.
+      if (now - lastUserVoiceAt < 1500 || now - lastBotAudioAt < 1500 || sources.size > 0) {
+        scheduleFiller(1000);
+        return;
+      }
+      if (work.fillers >= MAX_FILLERS) return;
+      playFiller(work.fillers === 0 ? 'ack' : 'still');
+      work.fillers++;
+      scheduleFiller(STILL_EVERY_MS);
+    }, delay);
+  }
+
+  function workCue(prev, state) {
+    if (state === 'thinking') {
+      if (!work) {
+        // A new piece of work: tick, then acknowledge if she stays silent.
+        work = { fillers: 0, timer: null, lastPick: -1 };
+        playTick();
+        if (currentEngine === 'gemini-live') {
+          loadFillers();
+          scheduleFiller(ACK_AFTER_MS);
+        }
+      } else if (prev === 'speaking' && currentEngine === 'gemini-live') {
+        // Back to work after she spoke (her own acknowledgement counts as one).
+        work.fillers = Math.max(work.fillers, 1);
+        scheduleFiller(STILL_EVERY_MS);
+      }
+    } else if (state === 'speaking') {
+      if (work) clearTimeout(work.timer);
+    } else if (work) {
+      clearTimeout(work.timer);
+      work = null;
+    }
+  }
+
   // While the backend works the line is quiet, so a ticking clock shows the call is alive.
   let thinkingTimer = null;
   function setState(state) {
-    const wasThinking = els.orb.dataset.state === 'thinking';
+    const prev = els.orb.dataset.state;
+    const wasThinking = prev === 'thinking';
     els.orb.dataset.state = state;
+    workCue(prev, state);
     if (state === 'thinking') {
       if (wasThinking && thinkingTimer) return;
       const started = Date.now();
@@ -235,7 +336,9 @@
   // ---- microphone ---------------------------------------------------------------------------
   function sendFrame(buf) {
     if (micMuted || !ws || ws.readyState !== WebSocket.OPEN) return;
-    if ((sources.size > 0 || performance.now() < echoGuardUntil) && pcmRms(buf) < ECHO_GATE_RMS) {
+    const rms = pcmRms(buf);
+    if (rms > USER_VOICE_RMS) lastUserVoiceAt = performance.now();
+    if ((sources.size > 0 || performance.now() < echoGuardUntil) && rms < ECHO_GATE_RMS) {
       return;
     }
     ws.send(buf);
@@ -302,6 +405,7 @@
 
   // ---- session ------------------------------------------------------------------------------
   function setEngineBadge(engine) {
+    currentEngine = engine || '';
     els['engine-badge'].textContent = ENGINE_NAMES[engine] || engine;
     els['engine-badge'].hidden = !engine;
   }
@@ -409,6 +513,7 @@
         if (typeof e.data === 'string') {
           try { handleControl(JSON.parse(e.data)); } catch (_) { /* ignore malformed frame */ }
         } else {
+          lastBotAudioAt = performance.now();
           playPcm(e.data);
         }
       };

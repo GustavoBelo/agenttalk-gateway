@@ -84,6 +84,14 @@ pub fn add_routes(router: Router<Arc<GatewayState>>) -> Router<Arc<GatewayState>
         "worklet.js",
         "no-cache"
     );
+    // Pre-recorded "still here" clips (24 kHz PCM16 mono) the PWA plays while the backend works.
+    let r = static_route!(
+        r,
+        "/fillers.pcm",
+        "application/octet-stream",
+        "fillers.pcm",
+        "no-cache"
+    );
     let r = static_route!(
         r,
         "/app.js",
