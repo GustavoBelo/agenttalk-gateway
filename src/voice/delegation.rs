@@ -128,7 +128,9 @@ pub fn build_voice_system_prompt(
          knowledge and curiosities, history, definitions, simple math, and short acknowledgements \
          or repeats ('ok', 'beleza', 'valeu', 'alô', 'tá me ouvindo?'). Delegating these only \
          adds delay.\n\
-         - If a request is ambiguous, ask ONE short clarifying question before delegating.\n\
+         - If a request is ambiguous, or out of place in the conversation (likely a \
+         mis-heard phrase, e.g. a document nobody mentioned), ask ONE short question to confirm \
+         before delegating.\n\
          - When you delegate, say a short natural acknowledgement out loud at once \
          ('{ack_example}') so the user never hears dead air. While it runs, stay present: if \
          the user talks, answer briefly and say you are still on it ('{still_example}'). Never \
