@@ -128,7 +128,9 @@ pub fn build_voice_system_prompt(
          knowledge and curiosities, history, definitions, simple math, and short acknowledgements \
          or repeats ('ok', 'beleza', 'valeu', 'alô', 'tá me ouvindo?'). Delegating these only \
          adds delay.\n\
-         - If a request is ambiguous, ask ONE short clarifying question before delegating.\n\
+         - If a request is ambiguous, or out of place in the conversation (likely a \
+         mis-heard phrase, e.g. a document nobody mentioned), ask ONE short question to confirm \
+         before delegating.\n\
          - When you delegate, say a short natural acknowledgement out loud at once \
          ('{ack_example}') so the user never hears dead air. While it runs, stay present: if \
          the user talks, answer briefly and say you are still on it ('{still_example}'). Never \
@@ -138,6 +140,51 @@ pub fn build_voice_system_prompt(
     ));
 
     sections.join("\n\n")
+}
+
+/// Backends may open every reply with the speaker's name to show who they verified; read aloud
+/// in a call, where the speaker is already known, that name sounds robotic. A name followed by
+/// a comma is taken as an address: a rare reply that lists the speaker first ("Alice, Bob e
+/// Carla...") loses that name, which the backend's always-address-by-name habit makes worth it.
+pub fn strip_leading_address(text: &str, speaker: &str) -> String {
+    let Some(first) = speaker
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .find(|w| !w.is_empty())
+    else {
+        return text.to_string();
+    };
+    let trimmed = text.trim_start();
+    let Some(head) = trimmed.get(..first.len()) else {
+        return text.to_string();
+    };
+    if head.to_lowercase() != first.to_lowercase() {
+        return text.to_string();
+    }
+    let Some(after) = trimmed[first.len()..]
+        .trim_start()
+        .strip_prefix([',', '!', ':', '\u{2014}', '\u{2013}'])
+    else {
+        return text.to_string();
+    };
+    let after = after.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '-' | ',' | '!' | '\u{2014}' | '\u{2013}')
+    });
+    // Nothing left to say but punctuation: keep the reply as the backend wrote it.
+    if !after.chars().any(char::is_alphanumeric) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(after.len());
+    let mut capitalized = false;
+    for c in after.chars() {
+        if !capitalized && c.is_alphanumeric() {
+            out.extend(c.to_uppercase());
+            capitalized = true;
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Strips markdown, code blocks, and raw URLs so delegated replies read naturally aloud.
@@ -733,6 +780,7 @@ pub async fn execute_delegation(
                     state.config.voice.max_delegation_reply_chars,
                     language,
                 );
+                let clean = strip_leading_address(&clean, principal.speaker_label());
                 DelegationOutcome::Completed {
                     turn_id,
                     text: clean,

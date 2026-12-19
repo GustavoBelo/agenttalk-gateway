@@ -288,3 +288,38 @@ async fn delegation_cancellation_stops_slow_adapter_under_150ms() {
         started.elapsed()
     );
 }
+
+#[test]
+fn spoken_replies_drop_the_leading_speaker_name() {
+    use agenttalk_gateway::voice::delegation::strip_leading_address;
+    assert_eq!(
+        strip_leading_address("Alice, vai chover amanhã.", "Alice Silva"),
+        "Vai chover amanhã."
+    );
+    assert_eq!(
+        strip_leading_address("alice — pronto, marquei.", "Alice"),
+        "Pronto, marquei."
+    );
+    assert_eq!(
+        strip_leading_address("Alice! tudo certo.", "Alice"),
+        "Tudo certo."
+    );
+    // Only an address is removed: the name as the subject of a sentence stays.
+    assert_eq!(
+        strip_leading_address("Alice e Bob têm Pilates.", "Alice"),
+        "Alice e Bob têm Pilates."
+    );
+    assert_eq!(strip_leading_address("Alicia, oi.", "Alice"), "Alicia, oi.");
+    assert_eq!(strip_leading_address("Pronto.", "Alice"), "Pronto.");
+    assert_eq!(strip_leading_address("Alice!", "Alice"), "Alice!");
+    assert_eq!(strip_leading_address("Alice!!", "Alice"), "Alice!!");
+    assert_eq!(
+        strip_leading_address("Alice,\n\"pronto\"", "Alice"),
+        "\"Pronto\""
+    );
+    assert_eq!(strip_leading_address("Alice, oi.", "\"Alice\""), "Oi.");
+    assert_eq!(
+        strip_leading_address("Júlia, tudo certo.", "JÚLIA"),
+        "Tudo certo."
+    );
+}
