@@ -142,6 +142,33 @@ pub fn build_voice_system_prompt(
     sections.join("\n\n")
 }
 
+/// Backends may open every reply with the speaker's name to show who they verified; read aloud
+/// in a call, where the speaker is already known, that name sounds robotic.
+pub fn strip_leading_address(text: &str, speaker: &str) -> String {
+    let Some(first) = speaker.split_whitespace().next() else {
+        return text.to_string();
+    };
+    let trimmed = text.trim_start();
+    let Some(head) = trimmed.get(..first.len()) else {
+        return text.to_string();
+    };
+    if head.to_lowercase() != first.to_lowercase() {
+        return text.to_string();
+    }
+    let Some(after) = trimmed[first.len()..]
+        .trim_start()
+        .strip_prefix([',', '!', ':', '\u{2014}', '\u{2013}'])
+    else {
+        return text.to_string();
+    };
+    let after = after.trim_start_matches([' ', '-', ',', '\u{2014}', '\u{2013}']);
+    let mut chars = after.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().chain(chars).collect(),
+        None => text.to_string(),
+    }
+}
+
 /// Strips markdown, code blocks, and raw URLs so delegated replies read naturally aloud.
 pub fn plain_for_voice(text: &str, max_chars: usize, language: &str) -> String {
     static RE_FENCED: OnceLock<Regex> = OnceLock::new();
@@ -734,6 +761,13 @@ pub async fn execute_delegation(
                     &res.text,
                     state.config.voice.max_delegation_reply_chars,
                     language,
+                );
+                let clean = strip_leading_address(
+                    &clean,
+                    principal
+                        .display_name
+                        .as_deref()
+                        .unwrap_or(&principal.subject),
                 );
                 DelegationOutcome::Completed {
                     turn_id,
