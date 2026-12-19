@@ -311,4 +311,15 @@ fn spoken_replies_drop_the_leading_speaker_name() {
     );
     assert_eq!(strip_leading_address("Alicia, oi.", "Alice"), "Alicia, oi.");
     assert_eq!(strip_leading_address("Pronto.", "Alice"), "Pronto.");
+    assert_eq!(strip_leading_address("Alice!", "Alice"), "Alice!");
+    assert_eq!(strip_leading_address("Alice!!", "Alice"), "Alice!!");
+    assert_eq!(
+        strip_leading_address("Alice,\n\"pronto\"", "Alice"),
+        "\"Pronto\""
+    );
+    assert_eq!(strip_leading_address("Alice, oi.", "\"Alice\""), "Oi.");
+    assert_eq!(
+        strip_leading_address("Júlia, tudo certo.", "JÚLIA"),
+        "Tudo certo."
+    );
 }

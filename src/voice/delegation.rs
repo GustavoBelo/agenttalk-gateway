@@ -143,9 +143,15 @@ pub fn build_voice_system_prompt(
 }
 
 /// Backends may open every reply with the speaker's name to show who they verified; read aloud
-/// in a call, where the speaker is already known, that name sounds robotic.
+/// in a call, where the speaker is already known, that name sounds robotic. A name followed by
+/// a comma is taken as an address: a rare reply that lists the speaker first ("Alice, Bob e
+/// Carla...") loses that name, which the backend's always-address-by-name habit makes worth it.
 pub fn strip_leading_address(text: &str, speaker: &str) -> String {
-    let Some(first) = speaker.split_whitespace().next() else {
+    let Some(first) = speaker
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .find(|w| !w.is_empty())
+    else {
         return text.to_string();
     };
     let trimmed = text.trim_start();
@@ -161,12 +167,24 @@ pub fn strip_leading_address(text: &str, speaker: &str) -> String {
     else {
         return text.to_string();
     };
-    let after = after.trim_start_matches([' ', '-', ',', '\u{2014}', '\u{2013}']);
-    let mut chars = after.chars();
-    match chars.next() {
-        Some(c) => c.to_uppercase().chain(chars).collect(),
-        None => text.to_string(),
+    let after = after.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '-' | ',' | '!' | '\u{2014}' | '\u{2013}')
+    });
+    // Nothing left to say but punctuation: keep the reply as the backend wrote it.
+    if !after.chars().any(char::is_alphanumeric) {
+        return text.to_string();
     }
+    let mut out = String::with_capacity(after.len());
+    let mut capitalized = false;
+    for c in after.chars() {
+        if !capitalized && c.is_alphanumeric() {
+            out.extend(c.to_uppercase());
+            capitalized = true;
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Strips markdown, code blocks, and raw URLs so delegated replies read naturally aloud.
@@ -762,13 +780,7 @@ pub async fn execute_delegation(
                     state.config.voice.max_delegation_reply_chars,
                     language,
                 );
-                let clean = strip_leading_address(
-                    &clean,
-                    principal
-                        .display_name
-                        .as_deref()
-                        .unwrap_or(&principal.subject),
-                );
+                let clean = strip_leading_address(&clean, principal.speaker_label());
                 DelegationOutcome::Completed {
                     turn_id,
                     text: clean,
