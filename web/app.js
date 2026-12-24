@@ -135,7 +135,8 @@
     clearTimeout(work.timer);
     work.timer = setTimeout(() => {
       if (!work || els.orb.dataset.state !== 'thinking') return;
-      if (performance.now() - lastUserVoiceAt >= 1500 && sources.size === 0) playTick();
+      const quietSince = Math.max(lastUserVoiceAt, lastBotAudioAt);
+      if (performance.now() - quietSince >= 1500 && sources.size === 0) playTick();
       scheduleTick();
     }, TICK_EVERY_MS);
   }
