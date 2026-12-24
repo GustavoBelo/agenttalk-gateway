@@ -136,6 +136,21 @@ pub fn contains_magic_phrase(spoken: &str, expected: &[u8; 32]) -> bool {
     found == 1
 }
 
+/// `spoken` without the magic phrase, or `None` when it is not there. The phrase may contain a word
+/// that means "no" on its own, so a refusal has to be looked for around it.
+pub fn words_around_magic_phrase(spoken: &str, expected: &[u8; 32]) -> Option<String> {
+    let normalized = normalize_phrase(spoken);
+    let words: Vec<&str> = normalized.split_whitespace().collect();
+    for start in 0..words.len() {
+        for end in start + 1..=words.len().min(start + MAX_PHRASE_WORDS) {
+            if bool::from(sha256(words[start..end].join(" ").as_bytes()).ct_eq(expected)) {
+                return Some([&words[..start], &words[end..]].concat().join(" "));
+            }
+        }
+    }
+    None
+}
+
 /// `sha256=<hex>` HMAC-SHA256 of `body`, as sent in [`SIGNATURE_HEADER`].
 pub fn sign_body(secret: &[u8], body: &[u8]) -> String {
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret);

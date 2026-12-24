@@ -24,7 +24,9 @@ use crate::policy::Sensitivity;
 use crate::server::{GatewayState, TurnGuard};
 use crate::store::TurnInsert;
 use crate::voice::LiveServerEvent;
-use crate::voice::coding_dispatch::{contains_magic_phrase, normalize_phrase};
+use crate::voice::coding_dispatch::{
+    contains_magic_phrase, normalize_phrase, words_around_magic_phrase,
+};
 use crate::voice::delegation::{
     DelegationOutcome, is_portuguese, plain_for_voice, strip_leading_address,
 };
@@ -347,6 +349,12 @@ pub fn parse_answer(text: &str, description: &str) -> Option<bool> {
         .all(|w| GO_AHEAD.contains(w) || GO_AHEAD_FILLERS.contains(w) || EXPLICIT_YES.contains(w));
     let has_go_ahead = rest.iter().any(|w| GO_AHEAD.contains(w));
     (only_go_ahead && has_go_ahead).then_some(true)
+}
+
+/// Whether the answer to a strong confirmation refuses it, ignoring words that belong to the phrase.
+fn refuses_strong(text: &str, description: &str, digest: Option<&[u8; 32]>) -> bool {
+    let around = digest.and_then(|d| words_around_magic_phrase(text, d));
+    parse_answer(around.as_deref().unwrap_or(text), description) == Some(false)
 }
 
 fn strip_leading<'a>(words: &'a [&'a str], lead_ins: &[&str]) -> &'a [&'a str] {
@@ -900,7 +908,7 @@ impl ConfirmRegistry {
             {
                 if p.strong {
                     check = SpeechConfirmCheck::StrongPending;
-                    let is_refusal = parse_answer(trimmed, &p.description) == Some(false);
+                    let is_refusal = refuses_strong(trimmed, &p.description, digest.as_ref());
                     if !is_refusal && let Some(expected) = digest {
                         p.hear(fragment);
                         // Hash both buffers without short-circuiting to keep comparison time flat.
@@ -1007,7 +1015,7 @@ impl ConfirmRegistry {
                 && p.strong
             {
                 check = SpeechConfirmCheck::StrongPending;
-                let is_refusal = parse_answer(trimmed, &p.description) == Some(false);
+                let is_refusal = refuses_strong(trimmed, &p.description, digest.as_ref());
                 if !is_refusal && let Some(expected) = digest {
                     p.end_user_turn();
                     p.hear(trimmed);
@@ -1084,7 +1092,8 @@ impl ConfirmRegistry {
                 let parsed = parse_answer(trimmed, &p.description);
                 if p.strong {
                     check = SpeechConfirmCheck::StrongPending;
-                    let phrase_hit = if parsed == Some(false) {
+                    let refused = refuses_strong(trimmed, &p.description, digest.as_ref());
+                    let phrase_hit = if refused {
                         false
                     } else if let Some(expected) = digest {
                         // Do not append to `p.heard` here: partials and `check_strong_phrase`
@@ -1118,7 +1127,7 @@ impl ConfirmRegistry {
                         } else {
                             None
                         }
-                    } else if parsed == Some(false) {
+                    } else if refused {
                         let prev = std::mem::replace(
                             &mut rs.phase,
                             RunPhase::Running {

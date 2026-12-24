@@ -2272,3 +2272,63 @@ async fn strong_confirmation_in_text_chat_accepts_cookie_sim_and_blocks_bearer()
     assert_eq!(denied["text"], "Ação cancelada.");
     assert_eq!(approvals.lock().unwrap()[1]["choice"], "deny");
 }
+
+#[tokio::test]
+async fn a_refusal_word_inside_the_phrase_approves_but_around_it_denies() {
+    for (answer, expected) in [
+        ("Nunca é tarde.", SpeechConfirmCheck::StrongApproved),
+        ("Não, nunca é tarde", SpeechConfirmCheck::StrongPending),
+        ("Nunca!", SpeechConfirmCheck::StrongPending),
+    ] {
+        let hermes = spawn_fake_hermes(vec![strong_turn("req_w", "Destrancar porta")]).await;
+        let approvals = Arc::clone(&hermes.approvals_seen);
+        let fx = spawn_gateway_with_hermes(hermes.base_url, vec![]).await;
+        fx.state
+            .confirmations
+            .set_phrase_digest(Some(parse_test_digest("nunca é tarde")));
+        let sess = fx
+            .state
+            .store
+            .create_session("alice", "voice-web", "assistant", "voice", &[])
+            .unwrap();
+        let (live_tx, _live_rx) = mpsc::channel(32);
+        let _gen = fx.state.confirmations.begin_live(&sess.session_id, live_tx);
+        execute_delegation(
+            Arc::clone(&fx.state),
+            &web_principal("alice"),
+            &sess.session_id,
+            "Destranca a porta",
+            "general",
+            None,
+            "pt-BR",
+            CancellationToken::new(),
+            None,
+            false,
+            DelegationDepth::Quick,
+        )
+        .await;
+        fx.state.confirmations.on_question_sent(&sess.session_id);
+        fx.state
+            .confirmations
+            .on_assistant_transcript(&sess.session_id);
+
+        let check = fx
+            .state
+            .confirmations
+            .on_user_final(&sess.session_id, answer);
+        assert_eq!(check, expected, "{answer}");
+        for _ in 0..100 {
+            if !approvals.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let seen = format!("{:?}", approvals.lock().unwrap());
+        let choice = if expected == SpeechConfirmCheck::StrongApproved {
+            "once"
+        } else {
+            "deny"
+        };
+        assert!(seen.contains(choice), "{answer}: {seen}");
+    }
+}
