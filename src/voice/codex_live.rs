@@ -177,6 +177,21 @@ fn droppable_fields_for(normalized_field: &str) -> Option<&'static [&'static str
     }
 }
 
+/// Removes the developer entries from `initialItems`, keeping what was said in the call. Returns
+/// whether anything was removed, so a caller retries at most once.
+fn drop_developer_items(params: &mut Value) -> bool {
+    let Some(items) = params.get_mut("initialItems").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let before = items.len();
+    items.retain(|item| item["role"] != "developer");
+    let (removed, empty) = (items.len() < before, items.is_empty());
+    if empty && let Some(obj) = params.as_object_mut() {
+        obj.remove("initialItems");
+    }
+    removed
+}
+
 pub fn parse_rate_limits_response(val: &Value) -> CodexRateLimitSnapshot {
     parse_rate_limits_response_with_prev(val, None)
 }
@@ -568,6 +583,14 @@ impl CodexAppServer {
                             }
                         }
                         return Err((format!("codex_schema_rejected_{rejected}"), 600));
+                    }
+
+                    // An app-server without the developer role loses the note, not the call.
+                    if low.contains("unknown variant")
+                        && low.contains("developer")
+                        && drop_developer_items(&mut params)
+                    {
+                        continue;
                     }
 
                     if low.contains("usage limit") || low.contains("hit your usage") {
@@ -1054,17 +1077,20 @@ pub async fn run_codex_live_session_with_timing(
         start_params["voice"] = json!(params.voice_name);
     }
 
-    let mut initial_items = vec![codex_known_details_item(
-        params.persona.as_deref(),
-        &params.language,
-    )];
-    initial_items.extend(
-        transcript_buf
-            .lock()
-            .expect("transcript buf")
-            .to_codex_initial_items(),
-    );
-    start_params["initialItems"] = json!(initial_items);
+    // Codex refuses the whole call if another protocol version carries initial items.
+    if codex_cfg.protocol_version.eq_ignore_ascii_case("v3") {
+        let mut initial_items = vec![codex_known_details_item(
+            params.persona.as_deref(),
+            &params.language,
+        )];
+        initial_items.extend(
+            transcript_buf
+                .lock()
+                .expect("transcript buf")
+                .to_codex_initial_items(),
+        );
+        start_params["initialItems"] = json!(initial_items);
+    }
 
     let active_thread_id = match server
         .start_realtime_defensive(&codex_cfg, start_params)
@@ -2090,6 +2116,20 @@ async fn send_delegation_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_the_developer_note_keeps_the_conversation() {
+        let mut params = json!({ "initialItems": [
+            { "role": "developer", "text": "note" },
+            { "role": "user", "text": "Oi" },
+        ]});
+        assert!(drop_developer_items(&mut params));
+        assert_eq!(
+            params["initialItems"],
+            json!([{ "role": "user", "text": "Oi" }])
+        );
+        assert!(!drop_developer_items(&mut params));
+    }
 
     #[test]
     fn an_utterance_reported_by_both_sources_counts_once() {

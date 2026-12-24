@@ -16,7 +16,7 @@ use agenttalk_gateway::policy::Sensitivity;
 use agenttalk_gateway::server::GatewayState;
 use agenttalk_gateway::voice::delegation::{
     DelegationOutcome, TranscriptRingBuffer, build_delegation_input, build_voice_system_prompt,
-    execute_delegation, is_junk_delegation, plain_for_voice,
+    codex_known_details_item, execute_delegation, is_junk_delegation, plain_for_voice,
 };
 
 #[test]
@@ -90,6 +90,19 @@ fn voice_system_prompt_contains_policy_and_identity() {
     assert!(prompt.contains("'como você está?'"));
     assert!(prompt.contains("general knowledge and curiosities"));
     assert!(prompt.len() < 2500);
+}
+
+#[test]
+fn codex_known_details_item_carries_the_rule_and_the_persona() {
+    let pt = codex_known_details_item(Some("  Eles moram em Springfield.  "), "pt-BR");
+    assert_eq!(pt["role"], "developer");
+    let text = pt["text"].as_str().unwrap();
+    assert!(text.contains("nunca pergunte esses detalhes"), "{text}");
+    assert!(text.ends_with("Eles moram em Springfield."), "{text}");
+
+    let en = codex_known_details_item(Some("   "), "en-US");
+    let text = en["text"].as_str().unwrap();
+    assert!(text.ends_with("never ask for those details."), "{text}");
 }
 
 #[test]

@@ -458,6 +458,56 @@ async fn rejecting_realtime_start_instructions_is_fatal_and_never_retried_withou
 }
 
 #[tokio::test]
+async fn unknown_developer_role_costs_the_note_not_the_call() {
+    let tmp = TempDir::new().unwrap();
+    let log = tmp.path().join("codex.jsonl");
+    let fake = tmp.path().join("fake_codex.py");
+    let mut codex = FakeCodex::websocket();
+    codex.start = format!(
+        r#"        if any(i["role"] == "developer" for i in p.get("initialItems", [])):
+            emit({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32600, "message": "Invalid request: unknown variant `developer`, expected `user` or `assistant`"}}}})
+            continue
+{START_WS}"#
+    );
+    codex.write(&fake, &log);
+
+    let state = build_gateway(&tmp, ws_cfg(&tmp, &fake), 0);
+    let mut session = start(&state, CodexLiveTiming::default());
+    session.wait_ready().await;
+    session.join.abort();
+
+    let starts: Vec<Value> = read_log(&log)
+        .into_iter()
+        .filter(|e| e["method"] == "thread/realtime/start")
+        .collect();
+    assert_eq!(starts.len(), 2);
+    assert!(starts[1]["params"].get("initialItems").is_none());
+}
+
+#[tokio::test]
+async fn initial_items_are_sent_only_on_the_protocol_that_accepts_them() {
+    for (version, expected) in [("v3", true), ("v2", false)] {
+        let tmp = TempDir::new().unwrap();
+        let log = tmp.path().join("codex.jsonl");
+        let fake = tmp.path().join("fake_codex.py");
+        FakeCodex::websocket().write(&fake, &log);
+
+        let mut cfg = ws_cfg(&tmp, &fake);
+        cfg.protocol_version = version.into();
+        let state = build_gateway(&tmp, cfg, 0);
+        let mut session = start(&state, CodexLiveTiming::default());
+        session.wait_ready().await;
+        session.join.abort();
+
+        let sent = read_log(&log)
+            .iter()
+            .find(|e| e["method"] == "thread/realtime/start")
+            .map(|e| e["params"].get("initialItems").is_some());
+        assert_eq!(sent, Some(expected), "{version}");
+    }
+}
+
+#[tokio::test]
 async fn unreadable_rate_limits_fail_closed() {
     let tmp = TempDir::new().unwrap();
     let log = tmp.path().join("codex.jsonl");
