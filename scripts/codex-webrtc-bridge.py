@@ -41,7 +41,12 @@ from typing import Deque
 
 import av
 import numpy as np
-from aiortc import MediaStreamTrack, RTCPeerConnection, RTCSessionDescription
+from aiortc import (
+    MediaStreamTrack,
+    RTCConfiguration,
+    RTCPeerConnection,
+    RTCSessionDescription,
+)
 
 WEBRTC_RATE = 48000
 WEBRTC_FRAME_SAMPLES = 960  # 20ms at 48 kHz
@@ -167,7 +172,10 @@ class PcmInputAudioTrack(MediaStreamTrack):
 
 
 async def run_bridge() -> None:
-    pc = RTCPeerConnection()
+    # No STUN: aiortc's default asks for the public address on every interface and waits 5 s for
+    # the ones without internet, such as a VPN. OpenAI is reachable directly and this side opens
+    # the connection, so the address is not needed.
+    pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
     mic_track = PcmInputAudioTrack()
     pc.addTrack(mic_track)
     dc = pc.createDataChannel("oai-events")
