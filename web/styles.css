@@ -141,6 +141,16 @@ input, select {
 .card-title { font-weight: 600; overflow-wrap: anywhere; }
 .card-sub { color: var(--muted); font-size: .85rem; overflow-wrap: anywhere; }
 .card-action { color: var(--accent); font-size: .85rem; font-weight: 600; }
+.live-cards { width: 100%; }
+.confirm-card { gap: 8px; }
+.confirm-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 2px; }
+.confirm-actions button { min-height: 44px; border-radius: 12px; font-weight: 600; }
+.confirm-actions .ghost { color: var(--text); }
+.confirm-actions button:disabled { opacity: .5; cursor: default; }
+.confirm-status { font-size: .85rem; font-weight: 600; }
+.confirm-status.ok { color: var(--ok); }
+.confirm-status.danger { color: var(--danger); }
+.confirm-status.warn { color: #f5b942; }
 .msg-form { display: flex; gap: 8px; padding: 10px 0 20px; }
 .msg-form input { flex: 1; min-width: 0; }
 .msg-form .primary { min-height: 48px; }

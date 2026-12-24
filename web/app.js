@@ -26,7 +26,7 @@
     'mic-label', 'icon-mic', 'icon-mic-off', 'sound', 'sound-label', 'icon-sound', 'icon-sound-off',
     'connect', 'engine', 'engine-warning', 'doc-add', 'doc-label', 'doc-input', 'doc-status',
     'tab-voice', 'tab-messages', 'unread', 'panel-voice', 'panel-messages', 'push-toggle',
-    'push-status', 'live-cards', 'msg-list', 'msg-empty', 'msg-form', 'msg-input', 'msg-send',
+    'push-status', 'confirm-cards', 'live-cards', 'msg-list', 'msg-empty', 'msg-form', 'msg-input', 'msg-send',
     'usage-card', 'usage-gemini', 'bar-gpt-5h', 'pct-gpt-5h', 'bar-gpt-week', 'pct-gpt-week']) {
     els[id] = $(id);
   }
@@ -452,6 +452,15 @@
       case 'link.card':
         showLiveCard(msg.message);
         break;
+      case 'confirm.request':
+        showConfirmCard(msg);
+        break;
+      case 'confirm.resolved':
+        resolveConfirmCard(msg);
+        break;
+      case 'confirm.done':
+        finishConfirmCard(msg);
+        break;
       case 'coding.planned':
         notice('Plano preparado: ' + (msg.title || '') + (msg.project ? ' (' + msg.project + ')' : '')
           + '. Confirme dizendo a sua frase de confirmação.');
@@ -482,6 +491,7 @@
     if (busy || connected) return;
     busy = true;
     notice('');
+    clearConfirmCards();
     els['live-cards'].textContent = '';
     els['live-cards'].hidden = true;
     checkEngine();
@@ -673,6 +683,7 @@
     els['engine-badge'].hidden = true;
     sessionId = null;
     documents = [];
+    clearConfirmCards();
     setDocStatus('');
     renderDocs();
   }
@@ -963,6 +974,135 @@
       liveShown.add(msg.id);
       pollInbox();
     }
+  }
+
+  // ---- live confirmation cards --------------------------------------------------------------
+  const confirmCards = new Map();
+
+  function clearConfirmCards() {
+    confirmCards.clear();
+    if (els['confirm-cards']) {
+      els['confirm-cards'].textContent = '';
+      els['confirm-cards'].hidden = true;
+    }
+  }
+
+  function showConfirmCard(msg) {
+    if (!msg || typeof msg !== 'object' || !msg.id) return;
+    const box = els['confirm-cards'];
+    if (!box) return;
+    if (confirmCards.has(msg.id)) return;
+
+    const card = document.createElement('div');
+    card.className = 'card confirm-card';
+    card.dataset.confirmId = msg.id;
+
+    const title = document.createElement('span');
+    title.className = 'card-title';
+    title.textContent = msg.text || 'Confirmar ação';
+    card.appendChild(title);
+
+    const statusEl = document.createElement('span');
+    statusEl.className = 'confirm-status';
+    statusEl.hidden = true;
+    card.appendChild(statusEl);
+
+    const resultEl = document.createElement('span');
+    resultEl.className = 'card-sub';
+    resultEl.hidden = true;
+    card.appendChild(resultEl);
+
+    const actions = document.createElement('div');
+    actions.className = 'confirm-actions';
+
+    const approveBtn = document.createElement('button');
+    approveBtn.type = 'button';
+    approveBtn.className = 'primary';
+    approveBtn.textContent = 'Confirmar';
+
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'ghost';
+    cancelBtn.textContent = 'Cancelar';
+
+    actions.appendChild(approveBtn);
+    actions.appendChild(cancelBtn);
+    card.appendChild(actions);
+
+    const entry = { card, approveBtn, cancelBtn, actions, statusEl, resultEl };
+    confirmCards.set(msg.id, entry);
+
+    approveBtn.addEventListener('click', () => sendConfirmDecision(msg.id, true, entry));
+    cancelBtn.addEventListener('click', () => sendConfirmDecision(msg.id, false, entry));
+
+    box.appendChild(card);
+    while (box.children.length > 3) {
+      const oldest = box.firstChild;
+      if (oldest && oldest.dataset && oldest.dataset.confirmId) {
+        confirmCards.delete(oldest.dataset.confirmId);
+      }
+      box.removeChild(oldest);
+    }
+    box.hidden = false;
+  }
+
+  async function sendConfirmDecision(id, approve, entry) {
+    if (!sessionId) return;
+    entry.approveBtn.disabled = true;
+    entry.cancelBtn.disabled = true;
+    try {
+      const r = await api(
+        '/v1/sessions/' + encodeURIComponent(sessionId) + '/confirmations/' + encodeURIComponent(id),
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ approve }),
+        },
+      );
+      if (r.ok) {
+        resolveConfirmCard({ id, approved: approve, by: 'tap' });
+      } else if (r.status !== 409) {
+        entry.approveBtn.disabled = false;
+        entry.cancelBtn.disabled = false;
+        entry.statusEl.className = 'confirm-status danger';
+        entry.statusEl.textContent = 'Não foi possível enviar a resposta.';
+        entry.statusEl.hidden = false;
+      }
+    } catch (_) {
+      entry.approveBtn.disabled = false;
+      entry.cancelBtn.disabled = false;
+      entry.statusEl.className = 'confirm-status danger';
+      entry.statusEl.textContent = 'Sem conexão com o servidor.';
+      entry.statusEl.hidden = false;
+    }
+  }
+
+  function resolveConfirmCard(msg) {
+    if (!msg || !msg.id) return;
+    const entry = confirmCards.get(msg.id);
+    if (!entry) return;
+    entry.approveBtn.disabled = true;
+    entry.cancelBtn.disabled = true;
+    entry.actions.hidden = true;
+    if (msg.by === 'timeout') {
+      entry.statusEl.className = 'confirm-status warn';
+      entry.statusEl.textContent = 'Expirou';
+    } else if (msg.approved) {
+      entry.statusEl.className = 'confirm-status ok';
+      entry.statusEl.textContent = 'Confirmado';
+    } else {
+      entry.statusEl.className = 'confirm-status danger';
+      entry.statusEl.textContent = 'Cancelado';
+    }
+    entry.statusEl.hidden = false;
+  }
+
+  function finishConfirmCard(msg) {
+    if (!msg || !msg.id || !msg.text) return;
+    const entry = confirmCards.get(msg.id);
+    if (!entry) return;
+    entry.resultEl.textContent = msg.text;
+    entry.resultEl.hidden = false;
   }
 
   function renderMessage(msg, extraClass) {
