@@ -303,6 +303,7 @@ async fn voice_delegation_question_then_sim_returns_result_and_updates_session()
     assert_eq!(req_ev["text"], "Enviar e-mail para Bob");
 
     // 2. Assistant asks, user says "sim", second delegation collects the final text.
+    fx.state.confirmations.on_question_sent(&sess.session_id);
     fx.state
         .confirmations
         .on_assistant_transcript(&sess.session_id);
@@ -404,11 +405,14 @@ async fn speech_before_question_does_not_approve_and_partial_must_stabilize() {
         DelegationDepth::Quick,
     )
     .await;
-    let msg = still_waiting.to_voice_response_text("pt-BR");
-    assert!(msg.contains("Ainda aguardando"), "{msg}");
+    assert!(
+        matches!(still_waiting, DelegationOutcome::NeedsConfirmation { .. }),
+        "{still_waiting:?}"
+    );
     assert!(hermes.approvals_seen.lock().unwrap().is_empty());
 
     // Now assistant asks; a partial "pode" sitting past partial_stable must NEVER decide on its own.
+    fx.state.confirmations.on_question_sent(&sess.session_id);
     fx.state
         .confirmations
         .on_assistant_transcript(&sess.session_id);
@@ -501,6 +505,7 @@ async fn undecided_speech_and_new_request_denies_pending_and_runs_new_turn() {
     assert!(matches!(first, DelegationOutcome::NeedsConfirmation { .. }));
     wait_for_meta_event(&mut live_rx, "confirm.request").await;
 
+    fx.state.confirmations.on_question_sent(&sess.session_id);
     fx.state
         .confirmations
         .on_assistant_transcript(&sess.session_id);
@@ -1040,6 +1045,7 @@ async fn cancelling_follow_up_delegation_does_not_cancel_approved_run_and_emits_
     assert!(matches!(first, DelegationOutcome::NeedsConfirmation { .. }));
     wait_for_meta_event(&mut live_rx, "confirm.request").await;
 
+    fx.state.confirmations.on_question_sent(&sess.session_id);
     fx.state
         .confirmations
         .on_assistant_transcript(&sess.session_id);
@@ -1076,4 +1082,114 @@ async fn cancelling_follow_up_delegation_does_not_cancel_approved_run_and_emits_
     let done = wait_for_meta_event(&mut live_rx, "confirm.done").await;
     assert_eq!(done["id"], "req_barge");
     assert_eq!(done["text"], "Pagamento agendado.");
+}
+
+fn one_approval(request_id: &str) -> ScriptedTurn {
+    ScriptedTurn {
+        approvals: vec![ScriptedApproval {
+            request_id: request_id.into(),
+            description: "Apagar evento da agenda".into(),
+            execution_generation: Some(1),
+        }],
+        reply_on_approve: "Evento apagado.".into(),
+        reply_on_deny: "Evento mantido.".into(),
+        post_approval_delay: Duration::ZERO,
+    }
+}
+
+#[tokio::test]
+async fn a_yes_only_answers_the_question_the_assistant_asked_last() {
+    let hermes = spawn_fake_hermes(vec![one_approval("req_a"), one_approval("req_b")]).await;
+    let approvals = Arc::clone(&hermes.approvals_seen);
+    let fx = spawn_gateway_with_hermes(hermes.base_url, vec![]).await;
+    let principal = web_principal("alice");
+    let confirm = &fx.state.confirmations;
+
+    for (moved_on, expected) in [(true, 0), (false, 1)] {
+        let sess = fx
+            .state
+            .store
+            .create_session("alice", "voice-web", "assistant", "voice", &[])
+            .unwrap();
+        let sid = &sess.session_id;
+        let first = execute_delegation(
+            Arc::clone(&fx.state),
+            &principal,
+            sid,
+            "Apaga o evento",
+            "general",
+            None,
+            "pt-BR",
+            CancellationToken::new(),
+            None,
+            false,
+            DelegationDepth::Quick,
+        )
+        .await;
+        assert!(matches!(first, DelegationOutcome::NeedsConfirmation { .. }));
+
+        // The tail of "deixa eu ver" is not the question.
+        confirm.on_assistant_transcript(sid);
+        confirm.on_user_final(sid, "pode");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(approvals.lock().unwrap().len(), 0);
+
+        confirm.on_question_sent(sid);
+        confirm.on_assistant_transcript(sid);
+        confirm.on_user_final(sid, "qual a capital da Austrália?");
+        if moved_on {
+            // "Camberra. Quer saber mais?" - "Sim."
+            confirm.on_assistant_transcript(sid);
+        }
+        confirm.on_user_final(sid, "sim");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(approvals.lock().unwrap().len(), expected, "{moved_on}");
+        if moved_on {
+            confirm.cancel_session(sid);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            approvals.lock().unwrap().clear();
+        } else {
+            assert_eq!(approvals.lock().unwrap()[0]["choice"], "once");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_explicit_interrupt_denies_the_pending_confirmation() {
+    let hermes = spawn_fake_hermes(vec![one_approval("req_stop")]).await;
+    let approvals = Arc::clone(&hermes.approvals_seen);
+    let mut token = notify_token("cli", "tok-cli", "alice", "session:chat");
+    token.channel = "voice-web".into();
+    token.scopes.insert("session:interrupt".into());
+    let fx = spawn_gateway_with_hermes(hermes.base_url, vec![token]).await;
+    let client = reqwest::Client::new();
+    let post = |path: String, body: Value| {
+        let req = client
+            .post(format!("{}/v1/sessions{path}", fx.base))
+            .bearer_auth("tok-cli")
+            .json(&body);
+        async move { req.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+
+    let sid = post(String::new(), json!({})).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let asked = post(format!("/{sid}/turns"), json!({ "text": "Apaga o evento" })).await;
+    assert_eq!(asked["status"], "needs_confirmation");
+
+    let stopped = post(
+        format!("/{sid}/interrupt"),
+        json!({ "turn_id": asked["turn_id"] }),
+    )
+    .await;
+    assert_eq!(stopped["interrupted"], true);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while approvals.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Hermes was told");
+    assert_eq!(approvals.lock().unwrap()[0]["choice"], "deny");
 }

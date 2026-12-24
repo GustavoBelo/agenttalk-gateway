@@ -1297,6 +1297,9 @@ pub async fn run_codex_live_session_with_timing(
                             &msg_text,
                             done.via_oai_dc,
                         ).await;
+                        if done.needs_confirmation {
+                            state.confirmations.on_question_sent(&params.session_id);
+                        }
                     }
 
                     // Drain single-slot queue if idle and within 60s TTL

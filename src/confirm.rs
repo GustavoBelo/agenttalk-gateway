@@ -192,14 +192,6 @@ pub fn cancelled_text(language: &str) -> String {
     }
 }
 
-pub fn waiting_text(description: &str, language: &str) -> String {
-    if is_portuguese(language) {
-        format!("Ainda aguardando um sim ou não: {description}. Nada foi feito.")
-    } else {
-        format!("Still waiting for a yes or no: {description}. Nothing has been done.")
-    }
-}
-
 #[derive(Clone)]
 pub struct VoiceReplyFormat {
     pub language: String,
@@ -253,6 +245,8 @@ struct PendingApproval {
     description: String,
     reply: Option<tokio::sync::oneshot::Sender<bool>>,
     expires_at: TokioInstant,
+    /// The voice model was handed the question; anything it said before is about something else.
+    question_sent: bool,
     /// Only user speech heard after the assistant asked counts toward voice confirmation.
     asked: bool,
     /// Finalized user utterance spoken after `asked` that was neither yes nor no.
@@ -269,6 +263,7 @@ impl PendingApproval {
             description: req.description,
             reply: Some(req.reply),
             expires_at: TokioInstant::now() + ttl,
+            question_sent: false,
             asked: false,
             undecided_final: None,
             partial_text: None,
@@ -457,17 +452,23 @@ impl ConfirmRegistry {
         }
     }
 
-    /// Cancels and denies any active confirmation run on `session_id` (e.g. session closed).
-    pub fn cancel_session(&self, session_id: &str) {
+    /// Cancels and denies any active confirmation run on `session_id` (session closed or an explicit
+    /// interrupt) and returns its turn id.
+    pub fn cancel_session(&self, session_id: &str) -> Option<String> {
         let run = {
             let mut sessions = self.sessions.lock().expect("confirm sessions");
             sessions
                 .get_mut(session_id)
                 .and_then(|slot| slot.active.take())
         };
-        if let Some(run) = run {
-            self.deny_and_cancel_run(session_id, &run, ResolveBy::Superseded, false);
-        }
+        let run = run?;
+        self.deny_and_cancel_run(session_id, &run, ResolveBy::Superseded, true);
+        Some(run.turn_id.clone())
+    }
+
+    /// Turn id of the confirmation run still open on `session_id`.
+    pub fn active_turn_id(&self, session_id: &str) -> Option<String> {
+        self.get_active(session_id).map(|run| run.turn_id.clone())
     }
 
     pub fn cancel_all(&self) {
@@ -501,22 +502,39 @@ impl ConfirmRegistry {
         }
     }
 
-    /// Marks the pending confirmation on `session_id` as asked once assistant transcript arrives.
-    pub fn on_assistant_transcript(&self, session_id: &str) {
-        let active = {
-            let sessions = self.sessions.lock().expect("confirm sessions");
-            sessions.get(session_id).and_then(|s| s.active.clone())
+    /// Call once the voice model has been handed the question, before it can speak it.
+    pub fn on_question_sent(&self, session_id: &str) {
+        let Some(run) = self.get_active(session_id) else {
+            return;
         };
-        let Some(run) = active else {
+        let mut rs = run.state.lock().expect("run state");
+        if let RunPhase::WaitingForUser(ref mut p) = rs.phase {
+            p.question_sent = true;
+            p.asked = false;
+            p.undecided_final = None;
+            p.partial_text = None;
+            p.partial_updated_at = None;
+        }
+    }
+
+    /// Opens the pending confirmation to the user's answer once the assistant speaks the question.
+    /// If the user answered with something else and the assistant spoke again, the talk moved on:
+    /// a later "sim" belongs to whatever it said last, so the question must be asked anew.
+    pub fn on_assistant_transcript(&self, session_id: &str) {
+        let Some(run) = self.get_active(session_id) else {
             return;
         };
         let mut rs = run.state.lock().expect("run state");
         if let RunPhase::WaitingForUser(ref mut p) = rs.phase
-            && !p.asked
+            && p.question_sent
         {
-            p.asked = true;
-            drop(rs);
-            run.notify.notify_waiters();
+            let moved_on = p.undecided_final.is_some();
+            p.question_sent = !moved_on;
+            if p.asked == moved_on {
+                p.asked = !moved_on;
+                drop(rs);
+                run.notify.notify_waiters();
+            }
         }
     }
 
@@ -962,8 +980,8 @@ impl ConfirmRegistry {
                     return VoicePendingAction::ProceedNewTurn;
                 }
                 Step::WaitingPrompt(desc) => {
-                    return VoicePendingAction::Outcome(DelegationOutcome::Busy {
-                        message: waiting_text(&desc, language),
+                    return VoicePendingAction::Outcome(DelegationOutcome::NeedsConfirmation {
+                        description: desc,
                     });
                 }
                 Step::WaitUntil(deadline) => {

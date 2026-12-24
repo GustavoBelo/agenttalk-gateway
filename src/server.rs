@@ -933,7 +933,23 @@ async fn handle_interrupt(
     }
 
     let req = body.map(|Json(v)| v).unwrap_or_default();
-    let Some(active) = state.get_active_turn(&record.session_id) else {
+    let wanted = req.turn_id.as_deref().filter(|s| !s.is_empty());
+    // A turn waiting for a confirmation, or running after one, no longer holds the turn lock.
+    let confirming = state.confirmations.active_turn_id(&record.session_id);
+    let active = state.get_active_turn(&record.session_id);
+    if let Some(turn_id) = confirming
+        && wanted.is_none_or(|w| w == turn_id || active.as_ref().is_some_and(|a| a.turn_id == w))
+    {
+        state.confirmations.cancel_session(&record.session_id);
+        return Ok(Json(json!({
+            "session_id": record.session_id,
+            "turn_id": turn_id,
+            "interrupted": true,
+            "supported": true,
+            "status": "interrupted",
+        })));
+    }
+    let Some(active) = active else {
         return Ok(Json(json!({
             "session_id": record.session_id,
             "turn_id": Value::Null,
@@ -943,7 +959,7 @@ async fn handle_interrupt(
         })));
     };
 
-    if let Some(requested_id) = req.turn_id.as_deref().filter(|s| !s.is_empty())
+    if let Some(requested_id) = wanted
         && requested_id != active.turn_id
     {
         return Ok(Json(json!({

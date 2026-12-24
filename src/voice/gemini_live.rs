@@ -23,7 +23,7 @@ use crate::confirm::ConfirmRegistry;
 use crate::server::GatewayState;
 use crate::voice::coding_dispatch::{self, CODING_PLAN_TOOL, CODING_STATUS_TOOL, SessionDispatch};
 use crate::voice::delegation::{
-    TranscriptRingBuffer, build_voice_system_prompt, execute_delegation,
+    DelegationOutcome, TranscriptRingBuffer, build_voice_system_prompt, execute_delegation,
 };
 use crate::voice::gcp_auth::GcpTokenProvider;
 use crate::voice::meter::{
@@ -48,6 +48,7 @@ struct CompletedToolCall {
     call_id: String,
     name: String,
     result_text: String,
+    needs_confirmation: bool,
 }
 
 fn build_setup_payload(
@@ -498,6 +499,22 @@ impl TurnTranscript {
             .await;
         flush_role("assistant", &mut self.assistant, buf, tx, false).await;
     }
+
+    /// Same, for a turn that was interrupted: half a sentence ("pode..." of "pode não") is kept as
+    /// context but must not count as the user's finished answer to a confirmation.
+    async fn flush_cut_short(
+        &mut self,
+        buf: &Arc<Mutex<TranscriptRingBuffer>>,
+        tx: &mpsc::Sender<LiveServerEvent>,
+        dispatch: Option<&SessionDispatch>,
+    ) {
+        let skip_buf = std::mem::take(&mut self.user_approved_coding);
+        flush_role("user", &mut self.user, buf, tx, skip_buf).await;
+        if let Some(d) = dispatch {
+            d.end_user_turn();
+        }
+        flush_role("assistant", &mut self.assistant, buf, tx, false).await;
+    }
 }
 
 async fn emit_partial(role: &'static str, acc: &str, tx: &mpsc::Sender<LiveServerEvent>) {
@@ -578,12 +595,10 @@ pub async fn run_gemini_live_session_with_timing(
             Err((reason, cooldown)) => {
                 cancel_active_calls(&mut active_calls);
                 transcripts
-                    .flush_all(
+                    .flush_cut_short(
                         &transcript_buf,
                         server_tx,
                         state.coding_dispatch.get(&params.session_id).as_deref(),
-                        &state.confirmations,
-                        &params.session_id,
                     )
                     .await;
                 return EngineExitReason::Fallback {
@@ -599,12 +614,10 @@ pub async fn run_gemini_live_session_with_timing(
                 let (reason, cooldown) = classify_upstream_error(&err.to_string());
                 cancel_active_calls(&mut active_calls);
                 transcripts
-                    .flush_all(
+                    .flush_cut_short(
                         &transcript_buf,
                         server_tx,
                         state.coding_dispatch.get(&params.session_id).as_deref(),
-                        &state.confirmations,
-                        &params.session_id,
                     )
                     .await;
                 return EngineExitReason::Fallback {
@@ -646,12 +659,10 @@ pub async fn run_gemini_live_session_with_timing(
         {
             cancel_active_calls(&mut active_calls);
             transcripts
-                .flush_all(
+                .flush_cut_short(
                     &transcript_buf,
                     server_tx,
                     state.coding_dispatch.get(&params.session_id).as_deref(),
-                    &state.confirmations,
-                    &params.session_id,
                 )
                 .await;
             return EngineExitReason::Fallback {
@@ -662,6 +673,8 @@ pub async fn run_gemini_live_session_with_timing(
 
         let conn_started = Instant::now();
         let mut bot_speaking = false;
+        // A confirmation question handed over while the bot still talks is spoken only afterwards.
+        let mut question_queued = false;
         let mut pending_stop: Option<(Instant, &'static str)> = None;
         let mut trigger_reconnect = false;
         let mut fallback_exit: Option<(String, u64)> = None;
@@ -681,12 +694,10 @@ pub async fn run_gemini_live_session_with_timing(
                         Some(LiveClientEvent::SwitchEngine { engine }) => {
                             cancel_active_calls(&mut active_calls);
                             transcripts
-                                .flush_all(
+                                .flush_cut_short(
                                     &transcript_buf,
                                     server_tx,
                                     state.coding_dispatch.get(&params.session_id).as_deref(),
-                                    &state.confirmations,
-                                    &params.session_id,
                                 )
                                 .await;
                             let _ = ws_write.send(WsMessage::Close(None)).await;
@@ -698,12 +709,10 @@ pub async fn run_gemini_live_session_with_timing(
                             }
                             bot_speaking = false;
                             transcripts
-                                .flush_all(
+                                .flush_cut_short(
                                     &transcript_buf,
                                     server_tx,
                                     state.coding_dispatch.get(&params.session_id).as_deref(),
-                                    &state.confirmations,
-                                    &params.session_id,
                                 )
                                 .await;
                             let _ = server_tx.send(LiveServerEvent::PlaybackFlush).await;
@@ -755,6 +764,12 @@ pub async fn run_gemini_live_session_with_timing(
                             if ws_write.send(WsMessage::Text(resp.to_string().into())).await.is_err() {
                                 trigger_reconnect = true;
                                 break;
+                            }
+                            if done.needs_confirmation {
+                                question_queued = bot_speaking;
+                                if !bot_speaking {
+                                    state.confirmations.on_question_sent(&params.session_id);
+                                }
                             }
                         }
                     }
@@ -967,14 +982,15 @@ pub async fn run_gemini_live_session_with_timing(
                                 cancel_active_calls(&mut active_calls);
                             }
                             transcripts
-                                .flush_all(
+                                .flush_cut_short(
                                     &transcript_buf,
                                     server_tx,
                                     state.coding_dispatch.get(&params.session_id).as_deref(),
-                                    &state.confirmations,
-                                    &params.session_id,
                                 )
                                 .await;
+                            if std::mem::take(&mut question_queued) {
+                                state.confirmations.on_question_sent(&params.session_id);
+                            }
                             let _ = server_tx.send(LiveServerEvent::PlaybackFlush).await;
                             let _ = server_tx
                                 .send(LiveServerEvent::State { state: "listening" })
@@ -1094,6 +1110,9 @@ pub async fn run_gemini_live_session_with_timing(
                                     &params.session_id,
                                 )
                                 .await;
+                            if std::mem::take(&mut question_queued) {
+                                state.confirmations.on_question_sent(&params.session_id);
+                            }
                             // The spoken "let me check" ends before the delegation does: keep
                             // showing work until its result has been answered.
                             let ui_state = if active_calls.is_empty() { "listening" } else { "processing" };
@@ -1160,6 +1179,7 @@ pub async fn run_gemini_live_session_with_timing(
                                         call_id,
                                         name,
                                         result_text,
+                                        needs_confirmation: false,
                                     })
                                     .await;
                                 continue;
@@ -1183,6 +1203,7 @@ pub async fn run_gemini_live_session_with_timing(
                                         call_id,
                                         name,
                                         result_text,
+                                        needs_confirmation: false,
                                     })
                                     .await;
                                 continue;
@@ -1209,7 +1230,7 @@ pub async fn run_gemini_live_session_with_timing(
                                         None => "Coding dispatch is not available.".to_string(),
                                     };
                                     let _ = done_tx
-                                        .send(CompletedToolCall { call_id, name, result_text })
+                                        .send(CompletedToolCall { call_id, name, result_text, needs_confirmation: false })
                                         .await;
                                 });
                                 continue;
@@ -1272,12 +1293,15 @@ pub async fn run_gemini_live_session_with_timing(
                                     depth,
                                 )
                                 .await;
+                                let needs_confirmation =
+                                    matches!(outcome, DelegationOutcome::NeedsConfirmation { .. });
                                 let result_text = outcome.to_voice_response_text(&lang);
                                 let _ = done_tx
                                     .send(CompletedToolCall {
                                         call_id,
                                         name,
                                         result_text,
+                                        needs_confirmation,
                                     })
                                     .await;
                             });
@@ -1305,12 +1329,10 @@ pub async fn run_gemini_live_session_with_timing(
         // Whatever ended this connection, commit the turn in flight so failover/resumption keeps
         // the continuity context.
         transcripts
-            .flush_all(
+            .flush_cut_short(
                 &transcript_buf,
                 server_tx,
                 state.coding_dispatch.get(&params.session_id).as_deref(),
-                &state.confirmations,
-                &params.session_id,
             )
             .await;
 
