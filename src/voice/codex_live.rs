@@ -1159,6 +1159,7 @@ pub async fn run_codex_live_session_with_timing(
 
     let mut usage = SessionUsage::new();
     let mut bot_speech = BotSpeech::default();
+    let mut utterances = Utterances::default();
     let mut current_bot_turn_id = String::new();
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + timing.tick, timing.tick);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -1398,6 +1399,7 @@ pub async fn run_codex_live_session_with_timing(
                                 server_tx,
                                 &mut usage,
                                 &mut bot_speech,
+                                &mut utterances,
                                 &mut current_bot_turn_id,
                                 &mut active_deleg_cancel,
                                 &mut queued_deleg,
@@ -1440,29 +1442,18 @@ pub async fn run_codex_live_session_with_timing(
                     "thread/realtime/transcript/done" => {
                         let role = p.get("role").and_then(Value::as_str).unwrap_or("assistant");
                         let text = p.get("text").and_then(Value::as_str).unwrap_or("").trim();
-                        if !text.is_empty() {
-                            let mut approved = false;
-                            if role == "user"
-                                && let Some(dispatch) = state.coding_dispatch.get(&params.session_id)
-                            {
-                                dispatch.end_user_turn();
-                                approved = coding_dispatch::dispatch_user_speech(
-                                    &dispatch,
-                                    text,
-                                    &params.language,
-                                    server_tx,
-                                    Some(&coding_notice_tx),
-                                );
-                                dispatch.end_user_turn();
-                            }
-                            if !approved {
-                                transcript_buf.lock().expect("transcript buf").push(role, text);
-                            }
-                            let _ = server_tx.send(LiveServerEvent::Transcript {
-                                role: role.to_string(),
-                                text: text.to_string(),
-                                is_final: true,
-                            }).await;
+                        if !text.is_empty()
+                            && !utterances.is_repeat(UtteranceSource::AppServer, role, text)
+                        {
+                            record_utterance(
+                                role,
+                                text,
+                                &state,
+                                &params,
+                                &transcript_buf,
+                                server_tx,
+                                &coding_notice_tx,
+                            ).await;
                         }
                     }
                     "thread/realtime/itemAdded" => {
@@ -1527,6 +1518,87 @@ pub async fn run_codex_live_session_with_timing(
     }
 
     exit_reason
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UtteranceSource {
+    AppServer,
+    DataChannel,
+}
+
+/// The two reports of one utterance arrive about 0.1 s apart.
+const UTTERANCE_REPEAT_WINDOW: Duration = Duration::from_secs(3);
+
+/// Over WebRTC every utterance is reported twice, by the app-server and on the data channel.
+/// Recording both would leave room for only half the conversation in the buffer that a reconnect
+/// and the delegations rely on. Reports are paired across the two sources, so a user who really
+/// says the same thing twice is still heard twice, and either source alone is enough.
+#[derive(Default)]
+struct Utterances {
+    unpaired: Vec<(UtteranceSource, String, String, tokio::time::Instant)>,
+}
+
+impl Utterances {
+    fn is_repeat(&mut self, source: UtteranceSource, role: &str, text: &str) -> bool {
+        let now = tokio::time::Instant::now();
+        self.unpaired
+            .retain(|(.., at)| now.duration_since(*at) < UTTERANCE_REPEAT_WINDOW);
+        let first = self
+            .unpaired
+            .iter()
+            .position(|(s, r, t, _)| *s != source && r == role && t == text);
+        match first {
+            Some(i) => {
+                self.unpaired.remove(i);
+                true
+            }
+            None => {
+                self.unpaired
+                    .push((source, role.to_string(), text.to_string(), now));
+                false
+            }
+        }
+    }
+}
+
+/// Takes in one finished utterance: a spoken approval runs the pending coding plan, anything else
+/// joins the conversation buffer.
+async fn record_utterance(
+    role: &str,
+    text: &str,
+    state: &Arc<GatewayState>,
+    params: &CodexLiveParams,
+    transcript_buf: &Arc<Mutex<TranscriptRingBuffer>>,
+    server_tx: &mpsc::Sender<LiveServerEvent>,
+    coding_notice_tx: &mpsc::Sender<String>,
+) {
+    let mut approved = false;
+    if role == "user"
+        && let Some(dispatch) = state.coding_dispatch.get(&params.session_id)
+    {
+        dispatch.end_user_turn();
+        approved = coding_dispatch::dispatch_user_speech(
+            &dispatch,
+            text,
+            &params.language,
+            server_tx,
+            Some(coding_notice_tx),
+        );
+        dispatch.end_user_turn();
+    }
+    if !approved {
+        transcript_buf
+            .lock()
+            .expect("transcript buf")
+            .push(role, text);
+    }
+    let _ = server_tx
+        .send(LiveServerEvent::Transcript {
+            role: role.to_string(),
+            text: text.to_string(),
+            is_final: true,
+        })
+        .await;
 }
 
 /// Loudest 16-bit sample still counted as silence. Codex sends exact zeros between turns and
@@ -1651,6 +1723,7 @@ async fn handle_oai_event(
     server_tx: &mpsc::Sender<LiveServerEvent>,
     usage: &mut SessionUsage,
     bot_speech: &mut BotSpeech,
+    utterances: &mut Utterances,
     current_bot_turn_id: &mut String,
     active_deleg_cancel: &mut Option<CancellationToken>,
     queued_deleg: &mut Option<QueuedDelegation>,
@@ -1675,34 +1748,20 @@ async fn handle_oai_event(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();
-                if !text.is_empty() && (role == "user" || role == "assistant") {
-                    let mut approved = false;
-                    if role == "user"
-                        && let Some(dispatch) = state.coding_dispatch.get(&params.session_id)
-                    {
-                        dispatch.end_user_turn();
-                        approved = coding_dispatch::dispatch_user_speech(
-                            &dispatch,
-                            text,
-                            &params.language,
-                            server_tx,
-                            Some(coding_notice_tx),
-                        );
-                        dispatch.end_user_turn();
-                    }
-                    if !approved {
-                        transcript_buf
-                            .lock()
-                            .expect("transcript buf")
-                            .push(role, text);
-                    }
-                    let _ = server_tx
-                        .send(LiveServerEvent::Transcript {
-                            role: role.to_string(),
-                            text: text.to_string(),
-                            is_final: true,
-                        })
-                        .await;
+                if !text.is_empty()
+                    && (role == "user" || role == "assistant")
+                    && !utterances.is_repeat(UtteranceSource::DataChannel, role, text)
+                {
+                    record_utterance(
+                        role,
+                        text,
+                        state,
+                        params,
+                        transcript_buf,
+                        server_tx,
+                        coding_notice_tx,
+                    )
+                    .await;
                 }
                 if role == "assistant" {
                     // While she is still audible, the end of her speech reports the state instead.
@@ -2014,6 +2073,21 @@ async fn send_delegation_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_utterance_reported_by_both_sources_counts_once() {
+        use UtteranceSource::{AppServer, DataChannel};
+        let mut heard = Utterances::default();
+        assert!(!heard.is_repeat(DataChannel, "user", "sim"));
+        assert!(heard.is_repeat(AppServer, "user", "sim"));
+        // Said again: a new utterance, whichever source reports it first.
+        assert!(!heard.is_repeat(AppServer, "user", "sim"));
+        assert!(!heard.is_repeat(AppServer, "assistant", "sim"));
+        assert!(heard.is_repeat(DataChannel, "user", "sim"));
+        // One source alone never hides anything.
+        assert!(!heard.is_repeat(DataChannel, "user", "sim"));
+        assert!(!heard.is_repeat(DataChannel, "user", "sim"));
+    }
 
     #[test]
     fn pauses_in_a_burst_count_towards_the_end_of_speech() {

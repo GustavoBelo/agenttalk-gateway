@@ -851,3 +851,63 @@ for line in sys.stdin:
         .unwrap();
     let _ = session.finish(Duration::from_secs(5)).await;
 }
+
+#[tokio::test]
+async fn an_utterance_reported_twice_over_webrtc_is_recorded_once() {
+    let tmp = TempDir::new().unwrap();
+    let fake = tmp.path().join("fake_codex.py");
+    let helper = tmp.path().join("fake_helper.py");
+    // The app-server and the data channel both report the whole conversation.
+    let after_start = r#"        for role, text in (("user", "capital da Austrália?"), ("assistant", "Canberra."), ("user", "obrigado")):
+            emit({"jsonrpc": "2.0", "method": "thread/realtime/transcript/done", "params": {"threadId": "thr_g", "role": role, "text": text}})"#;
+    FakeCodex {
+        after_start: after_start.into(),
+        ..FakeCodex::webrtc()
+    }
+    .write(&fake, &tmp.path().join("codex.jsonl"));
+    write_executable(
+        &helper,
+        r#"#!/usr/bin/env python3
+import json, sys
+def emit(o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+emit({"type": "offer", "sdp": "v=0\r\ns=offer\r\n"})
+for line in sys.stdin:
+    t = json.loads(line).get("type")
+    if t == "answer":
+        emit({"type": "ready"})
+        for role, text in (("user", "capital da Austrália?"), ("assistant", "Canberra."), ("user", "obrigado")):
+            emit({"type": "oai_event", "event": {"type": "turn.done", "turn": {"id": "t", "role": role, "transcript": text}}})
+    elif t == "close":
+        break
+"#,
+    );
+    let cfg = CodexLiveConfig {
+        transport: CodexTransport::WebRtc,
+        webrtc_helper: Some(helper),
+        webrtc_python_bin: Some("python3".into()),
+        ..ws_cfg(&tmp, &fake)
+    };
+    let state = build_gateway(&tmp, cfg, 5_000);
+    let mut session = start(&state, CodexLiveTiming::default());
+    session.wait_ready().await;
+
+    let mut heard = vec![];
+    while let Ok(Some(ev)) =
+        tokio::time::timeout(Duration::from_millis(1_500), session.server_rx.recv()).await
+    {
+        if let LiveServerEvent::Transcript { text, .. } = ev {
+            heard.push(text);
+        }
+    }
+    heard.sort();
+    assert_eq!(heard, ["Canberra.", "capital da Austrália?", "obrigado"]);
+
+    session
+        .client_tx
+        .send(LiveClientEvent::Close)
+        .await
+        .unwrap();
+    let _ = session.finish(Duration::from_secs(5)).await;
+}
