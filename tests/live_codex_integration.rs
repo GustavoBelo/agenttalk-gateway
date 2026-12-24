@@ -219,7 +219,7 @@ for line in sys.stdin:
         emit({{"type": "ready"}})
         # Emit bot turn.created, audio_out, usage, junk delegation, and real delegation
         emit({{"type": "oai_event", "event": {{"type": "turn.created", "turn": {{"id": "turn_bot_99", "role": "assistant"}}}}}})
-        emit({{"type": "audio_out", "data": base64.b64encode(b"\x01\x00\x02\x00\x03\x00").decode("ascii")}})
+        emit({{"type": "audio_out", "data": base64.b64encode(b"\x00\x10\x00\x20\x00\x30").decode("ascii")}})
         emit({{"type": "oai_event", "event": {{"type": "session.usage.updated", "usage": {{"audio_duration_ms": 15000}}}}}})
         emit({{"type": "oai_event", "event": {{
             "type": "delegation.created",

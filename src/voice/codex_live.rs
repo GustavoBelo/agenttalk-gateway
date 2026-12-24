@@ -1158,7 +1158,7 @@ pub async fn run_codex_live_session_with_timing(
         .await;
 
     let mut usage = SessionUsage::new();
-    let mut bot_speaking = false;
+    let mut bot_speech = BotSpeech::default();
     let mut current_bot_turn_id = String::new();
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + timing.tick, timing.tick);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -1220,7 +1220,7 @@ pub async fn run_codex_live_session_with_timing(
                         if let Some(tok) = active_deleg_cancel.take() {
                             tok.cancel();
                         }
-                        bot_speaking = false;
+                        bot_speech = BotSpeech::default();
                         let _ = server_tx.send(LiveServerEvent::PlaybackFlush).await;
                         let _ = server_tx.send(LiveServerEvent::State { state: "listening" }).await;
                         if !current_bot_turn_id.is_empty() {
@@ -1362,6 +1362,12 @@ pub async fn run_codex_live_session_with_timing(
                 }
             }
 
+            _ = bot_speech.finished() => {
+                bot_speech = BotSpeech::default();
+                let state = quiet_state(&active_deleg_cancel);
+                let _ = server_tx.send(LiveServerEvent::State { state }).await;
+            }
+
             maybe_helper = recv_helper(&mut helper_opt) => {
                 let Some(ev) = maybe_helper else {
                     break EngineExitReason::Fallback {
@@ -1374,7 +1380,7 @@ pub async fn run_codex_live_session_with_timing(
                         if let Some(b64) = ev.get("data").and_then(Value::as_str)
                             && let Ok(pcm24) = BASE64_STD.decode(b64.as_bytes())
                         {
-                            emit_bot_audio(server_tx, params.output_sample_rate, pcm24, &mut bot_speaking).await;
+                            emit_bot_audio(server_tx, params.output_sample_rate, pcm24, &mut bot_speech).await;
                         }
                     }
                     "oai_event" => {
@@ -1391,7 +1397,7 @@ pub async fn run_codex_live_session_with_timing(
                                 &transcript_buf,
                                 server_tx,
                                 &mut usage,
-                                &mut bot_speaking,
+                                &mut bot_speech,
                                 &mut current_bot_turn_id,
                                 &mut active_deleg_cancel,
                                 &mut queued_deleg,
@@ -1428,7 +1434,7 @@ pub async fn run_codex_live_session_with_timing(
                         if let Some(b64) = p.get("audio").and_then(|a| a.get("data")).and_then(Value::as_str)
                             && let Ok(pcm24) = BASE64_STD.decode(b64.as_bytes())
                         {
-                            emit_bot_audio(server_tx, params.output_sample_rate, pcm24, &mut bot_speaking).await;
+                            emit_bot_audio(server_tx, params.output_sample_rate, pcm24, &mut bot_speech).await;
                         }
                     }
                     "thread/realtime/transcript/done" => {
@@ -1523,19 +1529,72 @@ pub async fn run_codex_live_session_with_timing(
     exit_reason
 }
 
-/// Forwards one chunk of bot audio. `State{speaking}` is emitted only on the listening->speaking
-/// transition, never per audio chunk.
+/// Loudest 16-bit sample still counted as silence. Codex sends exact zeros between turns and
+/// residue below 100 at the edges of speech, while speech peaks in the thousands.
+const BOT_SILENCE_PEAK: u16 = 200;
+/// Pauses between words must not end her turn on screen.
+const BOT_SPEECH_HANGOVER: Duration = Duration::from_millis(700);
+
+/// Whether the bot is audible right now. The WebRTC track never stops, it carries silence between
+/// turns, so receiving audio says nothing about speech.
+#[derive(Default)]
+struct BotSpeech {
+    /// When the audio heard so far will have finished playing, plus the hangover.
+    over_at: Option<tokio::time::Instant>,
+}
+
+impl BotSpeech {
+    fn heard(&mut self, duration: Duration) {
+        let now = tokio::time::Instant::now();
+        // The WebSocket transport delivers faster than real time, so chunks queue up.
+        let playing_until = self
+            .over_at
+            .map_or(now, |t| now.max(t - BOT_SPEECH_HANGOVER));
+        self.over_at = Some(playing_until + duration + BOT_SPEECH_HANGOVER);
+    }
+
+    async fn finished(&self) {
+        match self.over_at {
+            Some(t) => tokio::time::sleep_until(t).await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+fn is_audible(pcm16: &[u8]) -> bool {
+    let (samples, _) = pcm16.as_chunks::<2>();
+    samples
+        .iter()
+        .any(|b| i16::from_le_bytes(*b).unsigned_abs() > BOT_SILENCE_PEAK)
+}
+
+/// What to show while the bot is quiet: her "let me check" ends before the delegation does.
+fn quiet_state(active_deleg: &Option<CancellationToken>) -> &'static str {
+    if active_deleg.is_some() {
+        "processing"
+    } else {
+        "listening"
+    }
+}
+
+/// Forwards one chunk of bot audio. `State{speaking}` is emitted only when she becomes audible,
+/// never per audio chunk. Silence between turns is dropped: played back, it would keep the
+/// client's echo gate closed and mute a soft-spoken user.
 async fn emit_bot_audio(
     server_tx: &mpsc::Sender<LiveServerEvent>,
     output_sample_rate: u32,
     pcm24: Vec<u8>,
-    bot_speaking: &mut bool,
+    bot_speech: &mut BotSpeech,
 ) {
-    if !*bot_speaking {
-        *bot_speaking = true;
-        let _ = server_tx
-            .send(LiveServerEvent::State { state: "speaking" })
-            .await;
+    if is_audible(&pcm24) {
+        if bot_speech.over_at.is_none() {
+            let _ = server_tx
+                .send(LiveServerEvent::State { state: "speaking" })
+                .await;
+        }
+        bot_speech.heard(Duration::from_secs_f64(pcm24.len() as f64 / 48_000.0));
+    } else if bot_speech.over_at.is_none() {
+        return;
     }
     let out = if output_sample_rate == 16_000 {
         resample_pcm16_24k_to_16k(&pcm24)
@@ -1581,7 +1640,7 @@ async fn handle_oai_event(
     transcript_buf: &Arc<Mutex<TranscriptRingBuffer>>,
     server_tx: &mpsc::Sender<LiveServerEvent>,
     usage: &mut SessionUsage,
-    bot_speaking: &mut bool,
+    bot_speech: &mut BotSpeech,
     current_bot_turn_id: &mut String,
     active_deleg_cancel: &mut Option<CancellationToken>,
     queued_deleg: &mut Option<QueuedDelegation>,
@@ -1636,16 +1695,11 @@ async fn handle_oai_event(
                         .await;
                 }
                 if role == "assistant" {
-                    *bot_speaking = false;
-                    // The spoken "let me check" ends before the delegation does: keep showing work.
-                    let ui_state = if active_deleg_cancel.is_some() {
-                        "processing"
-                    } else {
-                        "listening"
-                    };
-                    let _ = server_tx
-                        .send(LiveServerEvent::State { state: ui_state })
-                        .await;
+                    // While she is still audible, the end of her speech reports the state instead.
+                    if bot_speech.over_at.is_none() {
+                        let state = quiet_state(active_deleg_cancel);
+                        let _ = server_tx.send(LiveServerEvent::State { state }).await;
+                    }
                 }
             }
         }
