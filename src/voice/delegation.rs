@@ -74,9 +74,8 @@ pub fn build_voice_system_prompt(
         ));
     }
 
-    if let Some(p) = persona.map(str::trim).filter(|s| !s.is_empty()) {
-        let clipped: String = p.chars().take(800).collect();
-        sections.push(format!("TONE & PERSONA:\n{clipped}"));
+    if let Some(p) = clip_persona(persona) {
+        sections.push(format!("TONE & PERSONA:\n{p}"));
     }
 
     let pt = is_portuguese(language);
@@ -142,6 +141,38 @@ pub fn build_voice_system_prompt(
     ));
 
     sections.join("\n\n")
+}
+
+fn clip_persona(persona: Option<&str>) -> Option<String> {
+    persona
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| p.chars().take(800).collect())
+}
+
+/// Opening `initialItems` entry of a Codex call. The Codex voice asked "which city?" even with the
+/// city in its instructions, so what the household already knows goes into the conversation too.
+pub fn codex_known_details_item(persona: Option<&str>, language: &str) -> Value {
+    let pt = is_portuguese(language);
+    let mut text = if pt {
+        "O sistema por trás de você já conhece a casa, a cidade, a família, os contatos e a \
+         rotina desta pessoa. Um pedido que dependa disso ('na minha cidade', 'perto de casa', \
+         'minha mãe') está completo: passe adiante como foi dito e nunca pergunte esses detalhes."
+    } else {
+        "The backend already knows this person's home, city, family, contacts and routine. A \
+         request relying on them ('in my city', 'near home', 'my mother') is complete: delegate \
+         it as said and never ask for those details."
+    }
+    .to_string();
+    if let Some(p) = clip_persona(persona) {
+        let label = if pt {
+            "O que você já sabe"
+        } else {
+            "What you already know"
+        };
+        text.push_str(&format!("\n\n{label}: {p}"));
+    }
+    json!({ "role": "developer", "text": text })
 }
 
 /// Backends may open every reply with the speaker's name to show who they verified; read aloud
