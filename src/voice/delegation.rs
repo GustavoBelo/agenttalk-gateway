@@ -105,15 +105,17 @@ pub fn build_voice_system_prompt(
          ({think_aloud}). Keep it light: at most one filler or laugh per reply."
     ));
 
-    let (ack_example, still_example) = if pt {
+    let (ack_example, still_example, known_example) = if pt {
         (
             "Hmm, deixa eu ver isso pra você...",
             "Ainda tô vendo aqui, só mais um pouquinho...",
+            "'na minha cidade', 'perto de casa', 'minha mãe'",
         )
     } else {
         (
             "Hmm, let me look into that...",
             "Still on it, just a moment...",
+            "'in my city', 'near home', 'my mother'",
         )
     };
 
@@ -128,7 +130,10 @@ pub fn build_voice_system_prompt(
          knowledge and curiosities, history, definitions, simple math, and short acknowledgements \
          or repeats ('ok', 'beleza', 'valeu', 'alô', 'tá me ouvindo?'). Delegating these only \
          adds delay.\n\
-         - If a request is ambiguous, or out of place in the conversation (likely a \
+         - The backend already knows the user's home, city, family, contacts and routine: a \
+         request relying on them ({known_example}) is not ambiguous. Delegate it as said and \
+         never ask for those details.\n\
+         - If the request itself is ambiguous, or out of place in the conversation (likely a \
          mis-heard phrase, e.g. a document nobody mentioned), ask ONE short question to confirm \
          before delegating.\n\
          - When you delegate, say a short natural acknowledgement out loud at once \
