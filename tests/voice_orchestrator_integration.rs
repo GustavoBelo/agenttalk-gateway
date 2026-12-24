@@ -379,7 +379,7 @@ for line in sys.stdin:
         .find(|e| e["method"] == "thread/realtime/start")
         .expect("thread/realtime/start");
     assert_eq!(
-        rt_start["params"]["initialItems"][0]["text"],
+        rt_start["params"]["initialItems"][1]["text"],
         "Continuidade do Vertex"
     );
 

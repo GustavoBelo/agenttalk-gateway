@@ -33,8 +33,8 @@ use crate::config::{
 use crate::server::GatewayState;
 use crate::voice::coding_dispatch;
 use crate::voice::delegation::{
-    TranscriptRingBuffer, build_voice_system_prompt, execute_delegation, is_junk_delegation,
-    is_portuguese,
+    TranscriptRingBuffer, build_voice_system_prompt, codex_known_details_item, execute_delegation,
+    is_junk_delegation, is_portuguese,
 };
 use crate::voice::meter::{CodexRateLimitSnapshot, VoiceMeter};
 use crate::voice::show_link;
@@ -1054,13 +1054,17 @@ pub async fn run_codex_live_session_with_timing(
         start_params["voice"] = json!(params.voice_name);
     }
 
-    let initial_items = transcript_buf
-        .lock()
-        .expect("transcript buf")
-        .to_codex_initial_items();
-    if !initial_items.is_empty() {
-        start_params["initialItems"] = json!(initial_items);
-    }
+    let mut initial_items = vec![codex_known_details_item(
+        params.persona.as_deref(),
+        &params.language,
+    )];
+    initial_items.extend(
+        transcript_buf
+            .lock()
+            .expect("transcript buf")
+            .to_codex_initial_items(),
+    );
+    start_params["initialItems"] = json!(initial_items);
 
     let active_thread_id = match server
         .start_realtime_defensive(&codex_cfg, start_params)

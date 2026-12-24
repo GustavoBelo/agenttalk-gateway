@@ -360,10 +360,16 @@ for line in sys.stdin:
             .unwrap()
             .contains("skip")
     );
-    assert_eq!(
-        rt_starts[1]["params"]["initialItems"][0]["text"],
-        "Estávamos vendo a agenda"
+    // The known-details note opens the conversation, before what was already said in the call.
+    let items = &rt_starts[1]["params"]["initialItems"];
+    assert_eq!(items[0]["role"], "developer");
+    assert!(
+        items[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("nunca pergunte")
     );
+    assert_eq!(items[1]["text"], "Estávamos vendo a agenda");
     assert!(
         codex_entries
             .iter()

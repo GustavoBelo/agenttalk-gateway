@@ -89,10 +89,7 @@ fn voice_system_prompt_contains_policy_and_identity() {
     // Chit-chat and general knowledge answered by the backend cost a round trip of dead air.
     assert!(prompt.contains("'como você está?'"));
     assert!(prompt.contains("general knowledge and curiosities"));
-    // Without this the voice asks "which city?" although the backend knows it.
-    assert!(prompt.contains("never ask for those details"));
-    assert!(prompt.contains("'na minha cidade'"));
-    assert!(prompt.len() < 2500, "{}", prompt.len());
+    assert!(prompt.len() < 2500);
 }
 
 #[test]
