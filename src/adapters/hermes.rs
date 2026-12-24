@@ -25,6 +25,7 @@ use crate::policy::Sensitivity;
 const REMOTE_PATH_PREFIX: &str =
     r#"export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; "#;
 const APPROVAL_POST_TIMEOUT: Duration = Duration::from_secs(10);
+const STRONG_APPROVAL_PREFIX: &str = "[strong] ";
 
 pub struct HermesAdapter {
     config: AgentConfig,
@@ -513,7 +514,7 @@ async fn post_approval(
     Ok(())
 }
 
-fn parse_approval_request(data: &str) -> Result<(ApprovalMeta, String), AdapterError> {
+fn parse_approval_request(data: &str) -> Result<(ApprovalMeta, String, bool), AdapterError> {
     let frame: Value = serde_json::from_str(data)
         .map_err(|e| AdapterError(format!("Malformed Hermes approval.request event: {e}")))?;
     let run_id = frame
@@ -553,7 +554,11 @@ fn parse_approval_request(data: &str) -> Result<(ApprovalMeta, String), AdapterE
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or("");
-    let description: String = raw_desc.chars().take(200).collect();
+    let (strong, stripped) = match raw_desc.strip_prefix(STRONG_APPROVAL_PREFIX) {
+        Some(rest) => (true, rest.trim()),
+        None => (false, raw_desc),
+    };
+    let description: String = stripped.chars().take(200).collect();
     Ok((
         ApprovalMeta {
             run_id,
@@ -561,6 +566,7 @@ fn parse_approval_request(data: &str) -> Result<(ApprovalMeta, String), AdapterE
             execution_generation,
         },
         description,
+        strong,
     ))
 }
 
@@ -680,7 +686,7 @@ async fn read_streamed_reply(
             }
             if event.as_deref() == Some("approval.request") {
                 text.clear();
-                let (meta, description) = parse_approval_request(data)?;
+                let (meta, description, strong) = parse_approval_request(data)?;
                 if let Some(tx) = confirm_tx.clone() {
                     unanswered.open.push(meta.clone());
                     if let Some(started) = timer_started.take() {
@@ -693,6 +699,7 @@ async fn read_streamed_reply(
                             .send(ConfirmRequest {
                                 id,
                                 description,
+                                strong,
                                 reply: reply_tx,
                             })
                             .await

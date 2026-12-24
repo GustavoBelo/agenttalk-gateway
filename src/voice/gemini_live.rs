@@ -19,7 +19,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{DelegationDepth, GeminiBackendKind, TokenPrincipal, VoiceEngineId};
-use crate::confirm::ConfirmRegistry;
+use crate::confirm::{ConfirmRegistry, SpeechConfirmCheck};
 use crate::server::GatewayState;
 use crate::voice::coding_dispatch::{self, CODING_PLAN_TOOL, CODING_STATUS_TOOL, SessionDispatch};
 use crate::voice::delegation::{
@@ -476,13 +476,18 @@ impl TurnTranscript {
         confirm: &ConfirmRegistry,
         session_id: &str,
     ) {
-        let skip_buf = std::mem::take(&mut self.user_approved_coding);
-        let flushed = flush_role("user", &mut self.user, buf, tx, skip_buf).await;
+        let mut skip_buf = std::mem::take(&mut self.user_approved_coding);
+        let text = self.user.trim().to_string();
+        if !skip_buf
+            && !text.is_empty()
+            && confirm.on_user_final(session_id, &text) == SpeechConfirmCheck::StrongApproved
+        {
+            skip_buf = true;
+        }
+        confirm.end_user_turn(session_id);
+        flush_role("user", &mut self.user, buf, tx, skip_buf).await;
         if let Some(d) = dispatch {
             d.end_user_turn();
-        }
-        if let Some(ref text) = flushed {
-            confirm.on_user_final(session_id, text);
         }
     }
 
@@ -507,8 +512,11 @@ impl TurnTranscript {
         buf: &Arc<Mutex<TranscriptRingBuffer>>,
         tx: &mpsc::Sender<LiveServerEvent>,
         dispatch: Option<&SessionDispatch>,
+        confirm: &ConfirmRegistry,
+        session_id: &str,
     ) {
         let skip_buf = std::mem::take(&mut self.user_approved_coding);
+        confirm.end_user_turn(session_id);
         flush_role("user", &mut self.user, buf, tx, skip_buf).await;
         if let Some(d) = dispatch {
             d.end_user_turn();
@@ -599,6 +607,8 @@ pub async fn run_gemini_live_session_with_timing(
                         &transcript_buf,
                         server_tx,
                         state.coding_dispatch.get(&params.session_id).as_deref(),
+                        &state.confirmations,
+                        &params.session_id,
                     )
                     .await;
                 return EngineExitReason::Fallback {
@@ -618,6 +628,8 @@ pub async fn run_gemini_live_session_with_timing(
                         &transcript_buf,
                         server_tx,
                         state.coding_dispatch.get(&params.session_id).as_deref(),
+                        &state.confirmations,
+                        &params.session_id,
                     )
                     .await;
                 return EngineExitReason::Fallback {
@@ -663,6 +675,8 @@ pub async fn run_gemini_live_session_with_timing(
                     &transcript_buf,
                     server_tx,
                     state.coding_dispatch.get(&params.session_id).as_deref(),
+                    &state.confirmations,
+                    &params.session_id,
                 )
                 .await;
             return EngineExitReason::Fallback {
@@ -698,6 +712,8 @@ pub async fn run_gemini_live_session_with_timing(
                                     &transcript_buf,
                                     server_tx,
                                     state.coding_dispatch.get(&params.session_id).as_deref(),
+                                    &state.confirmations,
+                                    &params.session_id,
                                 )
                                 .await;
                             let _ = ws_write.send(WsMessage::Close(None)).await;
@@ -713,6 +729,8 @@ pub async fn run_gemini_live_session_with_timing(
                                     &transcript_buf,
                                     server_tx,
                                     state.coding_dispatch.get(&params.session_id).as_deref(),
+                                    &state.confirmations,
+                                    &params.session_id,
                                 )
                                 .await;
                             let _ = server_tx.send(LiveServerEvent::PlaybackFlush).await;
@@ -986,6 +1004,8 @@ pub async fn run_gemini_live_session_with_timing(
                                     &transcript_buf,
                                     server_tx,
                                     state.coding_dispatch.get(&params.session_id).as_deref(),
+                                    &state.confirmations,
+                                    &params.session_id,
                                 )
                                 .await;
                             if std::mem::take(&mut question_queued) {
@@ -1010,24 +1030,42 @@ pub async fn run_gemini_live_session_with_timing(
                             .filter(|s| !s.is_empty())
                         {
                             transcripts.user.push_str(frag);
-                            emit_partial("user", &transcripts.user, server_tx).await;
-                            state
-                                .confirmations
-                                .on_user_partial(&params.session_id, &transcripts.user);
-                            // Approval is the user's own voice only: assistant text never gets here.
-                            // Do not push clientContent into Gemini Live while realtimeInput audio
-                            // is streaming (it can stall the session); the PWA shows the Meta event
-                            // and the model has check_coding_dispatch_status to report status.
-                            if let Some(dispatch) = state.coding_dispatch.get(&params.session_id)
-                                && coding_dispatch::dispatch_user_speech(
-                                    &dispatch,
-                                    frag,
-                                    &params.language,
-                                    server_tx,
-                                    None,
-                                )
-                            {
-                                transcripts.user_approved_coding = true;
+                            // A strong confirmation owns the spoken confirmation phrase while
+                            // waiting & asked so the same utterance never also triggers a pending
+                            // coding plan.
+                            match state.confirmations.on_user_partial_fragment(
+                                &params.session_id,
+                                frag,
+                                &transcripts.user,
+                            ) {
+                                SpeechConfirmCheck::StrongApproved => {
+                                    transcripts.user_approved_coding = true;
+                                }
+                                SpeechConfirmCheck::StrongPending => {}
+                                SpeechConfirmCheck::NotStrong => {
+                                    // Approval is the user's own voice only: assistant text never gets here.
+                                    // Do not push clientContent into Gemini Live while realtimeInput audio
+                                    // is streaming (it can stall the session); the PWA shows the Meta event
+                                    // and the model has check_coding_dispatch_status to report status.
+                                    // Also skip if an earlier fragment of this same turn already approved a
+                                    // strong confirmation so trailing words cannot leak into coding dispatch.
+                                    if !transcripts.user_approved_coding
+                                        && let Some(dispatch) =
+                                            state.coding_dispatch.get(&params.session_id)
+                                        && coding_dispatch::dispatch_user_speech(
+                                            &dispatch,
+                                            frag,
+                                            &params.language,
+                                            server_tx,
+                                            None,
+                                        )
+                                    {
+                                        transcripts.user_approved_coding = true;
+                                    }
+                                }
+                            }
+                            if !transcripts.user_approved_coding {
+                                emit_partial("user", &transcripts.user, server_tx).await;
                             }
                         }
 
@@ -1333,6 +1371,8 @@ pub async fn run_gemini_live_session_with_timing(
                 &transcript_buf,
                 server_tx,
                 state.coding_dispatch.get(&params.session_id).as_deref(),
+                &state.confirmations,
+                &params.session_id,
             )
             .await;
 
@@ -1457,5 +1497,30 @@ mod tests {
         assert_eq!(t.audio_out, 320);
         assert_eq!(wallclock_floor_tokens(Duration::from_millis(1)).audio_in, 1);
         assert_eq!(wallclock_floor_tokens(Duration::ZERO).total(), 0);
+    }
+
+    #[tokio::test]
+    async fn flush_user_keeps_strong_confirmation_phrase_out_of_ring_buffer() {
+        let buf = Arc::new(Mutex::new(TranscriptRingBuffer::new(10)));
+        let (tx, _rx) = mpsc::channel(8);
+        let confirm = ConfirmRegistry::new();
+
+        let mut t = TurnTranscript {
+            user: "minha frase secreta".into(),
+            user_approved_coding: true,
+            ..Default::default()
+        };
+        t.flush_user(&buf, &tx, None, &confirm, "sess_1").await;
+        assert!(
+            buf.lock().unwrap().entries().is_empty(),
+            "phrase-bearing utterance must stay out of transcript ring buffer"
+        );
+        assert!(!t.user_approved_coding);
+
+        t.user = "pergunta normal".into();
+        t.flush_user(&buf, &tx, None, &confirm, "sess_1").await;
+        let entries = buf.lock().unwrap().entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text, "pergunta normal");
     }
 }

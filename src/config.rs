@@ -1501,6 +1501,20 @@ fn parse_coding_dispatch_config(
     const F: &str = "voice.coding_dispatch";
     let invalid = |msg: String| ConfigError::Validation(format!("{F}: {msg}"));
     cfg.enabled = raw.enabled.unwrap_or(false);
+    // Parse the phrase hash even when coding dispatch is disabled so strong voice confirmations
+    // can reuse it without a second config key.
+    if let Some(hash) = raw
+        .magic_phrase_sha256
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(invalid(
+                "magic_phrase_sha256 must be 64 hex characters".into(),
+            ));
+        }
+        cfg.magic_phrase_sha256 = Some(hash);
+    }
     if !cfg.enabled {
         return Ok(cfg);
     }
@@ -1588,19 +1602,11 @@ fn parse_coding_dispatch_config(
     }
     cfg.hmac_secret = SecretBytes(secret.into_bytes());
 
-    let hash = raw
-        .magic_phrase_sha256
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            invalid("magic_phrase_sha256 is required (create it with `hash-phrase`)".into())
-        })?;
-    if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+    if cfg.magic_phrase_sha256.is_none() {
         return Err(invalid(
-            "magic_phrase_sha256 must be 64 hex characters".into(),
+            "magic_phrase_sha256 is required (create it with `hash-phrase`)".into(),
         ));
     }
-    cfg.magic_phrase_sha256 = Some(hash);
 
     cfg.allowed_projects = clean_list(raw.allowed_projects);
     cfg.allowed_subjects = clean_list(raw.allowed_subjects);
@@ -2465,6 +2471,19 @@ agent = "assistant"
         assert!(!load_config(&off).unwrap().voice.coding_dispatch.enabled);
 
         let hash = "a".repeat(64);
+        // Phrase hash is parsed and validated even when coding dispatch is disabled, so strong
+        // voice confirmations can reuse it without enabling coding dispatch.
+        let (_t_phrase, off_phrase) = write_cfg(&format!(
+            "[voice.coding_dispatch]\nenabled = false\nmagic_phrase_sha256 = \"{hash}\"\n"
+        ));
+        let off_cfg = load_config(&off_phrase).unwrap().voice.coding_dispatch;
+        assert!(!off_cfg.enabled);
+        assert_eq!(off_cfg.magic_phrase_sha256.as_deref(), Some(hash.as_str()));
+
+        let (_t_bad, off_bad) = write_cfg(
+            "[voice.coding_dispatch]\nenabled = false\nmagic_phrase_sha256 = \"not-hex\"\n",
+        );
+        assert!(load_config(&off_bad).is_err());
         let good = |extra: &str| {
             format!(
                 "[voice.coding_dispatch]\nenabled = true\nwebhook_url = \"https://hooks.example.com/x\"\n\

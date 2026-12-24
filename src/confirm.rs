@@ -24,7 +24,7 @@ use crate::policy::Sensitivity;
 use crate::server::{GatewayState, TurnGuard};
 use crate::store::TurnInsert;
 use crate::voice::LiveServerEvent;
-use crate::voice::coding_dispatch::normalize_phrase;
+use crate::voice::coding_dispatch::{contains_magic_phrase, normalize_phrase};
 use crate::voice::delegation::{
     DelegationOutcome, is_portuguese, plain_for_voice, strip_leading_address,
 };
@@ -43,6 +43,19 @@ pub const VOICE_DONE_GRACE: Duration = Duration::from_millis(2000);
 
 const MAX_RESOLVED_HISTORY: usize = 32;
 const MAX_IDLE_SESSIONS: usize = 256;
+const STRONG_HEARD_TAIL_CHARS: usize = 600;
+
+/// Result of routing a voice utterance/fragment through `ConfirmRegistry` before coding dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeechConfirmCheck {
+    /// No strong confirmation is waiting & asked; caller may route speech to coding dispatch.
+    NotStrong,
+    /// A strong confirmation is waiting & asked; it owns the spoken phrase for this turn.
+    StrongPending,
+    /// The spoken phrase approved the strong confirmation; keep the utterance out of transcripts
+    /// and coding dispatch.
+    StrongApproved,
+}
 
 /// Injectable timing knobs so tests can verify expiry and waits without real sleeps.
 #[derive(Debug, Clone, Copy)]
@@ -404,7 +417,11 @@ pub struct CompletedTurn {
 
 pub enum StartTurnOutcome {
     Finished(Result<CompletedTurn, AdapterError>),
-    NeedsConfirmation { id: String, description: String },
+    NeedsConfirmation {
+        id: String,
+        description: String,
+        strong: bool,
+    },
 }
 
 pub enum VoicePendingAction {
@@ -414,7 +431,11 @@ pub enum VoicePendingAction {
 
 pub enum TextTurnResult {
     Completed(CompletedTurn),
-    NeedsConfirmation { id: String, description: String },
+    NeedsConfirmation {
+        id: String,
+        description: String,
+        strong: bool,
+    },
     Error(AdapterError),
 }
 
@@ -426,6 +447,7 @@ pub enum TextPendingAction {
 struct PendingApproval {
     id: String,
     description: String,
+    strong: bool,
     reply: Option<tokio::sync::oneshot::Sender<bool>>,
     expires_at: TokioInstant,
     /// The voice model was handed the question; anything it said before is about something else.
@@ -437,6 +459,12 @@ struct PendingApproval {
     /// Latest non-empty partial user transcript spoken after `asked`.
     partial_text: Option<String>,
     partial_updated_at: Option<TokioInstant>,
+    /// Raw and space-joined tails for matching a split confirmation phrase on strong approvals.
+    heard: String,
+    heard_spaced: String,
+    /// Set when the user answered a strong confirmation with a plain yes ("sim") so the next
+    /// voice delegation explains that the phrase or a tap is required.
+    plain_yes_seen: bool,
 }
 
 impl PendingApproval {
@@ -444,6 +472,7 @@ impl PendingApproval {
         Self {
             id: req.id,
             description: req.description,
+            strong: req.strong,
             reply: Some(req.reply),
             expires_at: TokioInstant::now() + ttl,
             question_sent: false,
@@ -451,6 +480,28 @@ impl PendingApproval {
             undecided_final: None,
             partial_text: None,
             partial_updated_at: None,
+            heard: String::new(),
+            heard_spaced: String::new(),
+            plain_yes_seen: false,
+        }
+    }
+
+    fn clear_heard(&mut self) {
+        self.heard.clear();
+        self.heard_spaced.clear();
+    }
+
+    fn hear(&mut self, fragment: &str) {
+        self.heard.push_str(fragment);
+        self.heard_spaced.push(' ');
+        self.heard_spaced.push_str(fragment);
+        keep_tail(&mut self.heard);
+        keep_tail(&mut self.heard_spaced);
+    }
+
+    fn end_user_turn(&mut self) {
+        if !self.heard.is_empty() && !self.heard.ends_with(' ') {
+            self.heard.push(' ');
         }
     }
 
@@ -458,6 +509,13 @@ impl PendingApproval {
         if let Some(tx) = self.reply.take() {
             let _ = tx.send(approved);
         }
+    }
+}
+
+fn keep_tail(text: &mut String) {
+    let excess = text.chars().count().saturating_sub(STRONG_HEARD_TAIL_CHARS);
+    if excess > 0 {
+        *text = text.chars().skip(excess).collect();
     }
 }
 
@@ -596,6 +654,7 @@ impl SessionSlot {
 pub struct ConfirmRegistry {
     sessions: Mutex<HashMap<String, SessionSlot>>,
     timing: Mutex<ConfirmTiming>,
+    phrase_digest: Mutex<Option<[u8; 32]>>,
     live_generation: AtomicU64,
 }
 
@@ -607,11 +666,28 @@ impl Default for ConfirmRegistry {
 
 impl ConfirmRegistry {
     pub fn new() -> Self {
+        Self::with_phrase_digest(None)
+    }
+
+    pub fn with_phrase_digest(phrase_digest: Option<[u8; 32]>) -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
             timing: Mutex::new(ConfirmTiming::default()),
+            phrase_digest: Mutex::new(phrase_digest),
             live_generation: AtomicU64::new(0),
         }
+    }
+
+    pub fn phrase_digest(&self) -> Option<[u8; 32]> {
+        *self.phrase_digest.lock().expect("confirm phrase")
+    }
+
+    pub fn has_phrase_configured(&self) -> bool {
+        self.phrase_digest().is_some()
+    }
+
+    pub fn set_phrase_digest(&self, digest: Option<[u8; 32]>) {
+        *self.phrase_digest.lock().expect("confirm phrase") = digest;
     }
 
     pub fn timing(&self) -> ConfirmTiming {
@@ -761,6 +837,8 @@ impl ConfirmRegistry {
             p.undecided_final = None;
             p.partial_text = None;
             p.partial_updated_at = None;
+            p.clear_heard();
+            p.plain_yes_seen = false;
         }
     }
 
@@ -785,49 +863,210 @@ impl ConfirmRegistry {
         }
     }
 
-    /// Stores the latest partial user transcript; partials never decide on their own.
-    pub fn on_user_partial(&self, session_id: &str, text: &str) {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return;
+    /// Stores the latest partial user transcript; ordinary partials never decide on their own,
+    /// while a strong confirmation may approve immediately once the full magic phrase is heard.
+    pub fn on_user_partial(&self, session_id: &str, text: &str) -> SpeechConfirmCheck {
+        self.on_user_partial_fragment(session_id, text, text)
+    }
+
+    /// Streams one raw user transcription fragment plus the accumulated partial utterance.
+    /// Returns [`SpeechConfirmCheck::StrongPending`] or [`SpeechConfirmCheck::StrongApproved`]
+    /// while a strong confirmation is waiting & asked so the phrase is never also handed to
+    /// coding dispatch or stored in transcript buffers.
+    pub fn on_user_partial_fragment(
+        &self,
+        session_id: &str,
+        fragment: &str,
+        full_partial: &str,
+    ) -> SpeechConfirmCheck {
+        let trimmed = full_partial.trim();
+        if trimmed.is_empty() && fragment.is_empty() {
+            return SpeechConfirmCheck::NotStrong;
         }
         let Some(run) = self.get_active(session_id) else {
-            return;
+            return SpeechConfirmCheck::NotStrong;
         };
+        let digest = self.phrase_digest();
         let mut expired_id = None;
         let mut updated = false;
+        let mut approved_id = None;
+        let mut check = SpeechConfirmCheck::NotStrong;
         {
             let mut rs = run.state.lock().expect("run state");
             if let Some(id) = rs.expire_if_due() {
                 expired_id = Some(id);
             } else if let RunPhase::WaitingForUser(ref mut p) = rs.phase
                 && p.asked
-                && p.partial_text.as_deref() != Some(trimmed)
             {
-                p.partial_text = Some(trimmed.to_string());
-                p.partial_updated_at = Some(TokioInstant::now());
-                updated = true;
+                if p.strong {
+                    check = SpeechConfirmCheck::StrongPending;
+                    let is_refusal = parse_answer(trimmed, &p.description) == Some(false);
+                    if !is_refusal && let Some(expected) = digest {
+                        p.hear(fragment);
+                        // Hash both buffers without short-circuiting to keep comparison time flat.
+                        let raw = contains_magic_phrase(&p.heard, &expected);
+                        let spaced = contains_magic_phrase(&p.heard_spaced, &expected);
+                        if raw | spaced {
+                            let prev = std::mem::replace(
+                                &mut rs.phase,
+                                RunPhase::Running {
+                                    last_id: String::new(),
+                                    approved: true,
+                                    by: ResolveBy::Voice,
+                                },
+                            );
+                            if let RunPhase::WaitingForUser(mut pending) = prev {
+                                pending.clear_heard();
+                                let id = pending.id.clone();
+                                pending.send_decision(true);
+                                rs.phase = RunPhase::Running {
+                                    last_id: id.clone(),
+                                    approved: true,
+                                    by: ResolveBy::Voice,
+                                };
+                                approved_id = Some(id);
+                                check = SpeechConfirmCheck::StrongApproved;
+                            }
+                        }
+                    }
+                }
+                if approved_id.is_none()
+                    && !trimmed.is_empty()
+                    && let RunPhase::WaitingForUser(ref mut p) = rs.phase
+                    && p.partial_text.as_deref() != Some(trimmed)
+                {
+                    p.partial_text = Some(trimmed.to_string());
+                    p.partial_updated_at = Some(TokioInstant::now());
+                    updated = true;
+                }
             }
         }
         if let Some(id) = expired_id {
             self.finish_expired(session_id, &run, id);
-        } else if updated {
+            return SpeechConfirmCheck::NotStrong;
+        }
+        if let Some(id) = approved_id {
+            self.record_resolved_id(session_id, id.clone());
+            self.emit_resolved(session_id, &id, true, ResolveBy::Voice);
+            run.notify.notify_waiters();
+            return SpeechConfirmCheck::StrongApproved;
+        }
+        if updated {
             run.notify.notify_waiters();
         }
+        check
     }
 
-    /// Handles a finalized user utterance in a voice call. Decides immediately on yes/no; stores
-    /// undecided speech so a follow-up delegation can supersede the pending confirmation.
-    pub fn on_user_final(&self, session_id: &str, text: &str) {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return;
-        }
+    /// Marks the end of a user turn so separate utterances cannot fuse in the strong phrase buffer.
+    pub fn end_user_turn(&self, session_id: &str) {
         let Some(run) = self.get_active(session_id) else {
             return;
         };
+        let mut rs = run.state.lock().expect("run state");
+        if let RunPhase::WaitingForUser(ref mut p) = rs.phase
+            && p.strong
+        {
+            p.end_user_turn();
+        }
+    }
 
+    /// Whether a strong confirmation is currently waiting and asked (after checking expiry).
+    pub fn is_strong_waiting(&self, session_id: &str) -> bool {
+        let Some(run) = self.get_active(session_id) else {
+            return false;
+        };
+        let rs = run.state.lock().expect("run state");
+        matches!(
+            rs.phase,
+            RunPhase::WaitingForUser(ref p)
+                if p.asked && p.strong && TokioInstant::now() < p.expires_at
+        )
+    }
+
+    /// Checks a finalized user utterance against a waiting & asked strong confirmation's phrase
+    /// before coding dispatch sees it. Does not mutate refusal/undecided state (handled in
+    /// [`Self::on_user_final`]).
+    pub fn check_strong_phrase(&self, session_id: &str, text: &str) -> SpeechConfirmCheck {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return SpeechConfirmCheck::NotStrong;
+        }
+        let Some(run) = self.get_active(session_id) else {
+            return SpeechConfirmCheck::NotStrong;
+        };
+        let digest = self.phrase_digest();
         let mut expired_id = None;
+        let mut approved_id = None;
+        let mut check = SpeechConfirmCheck::NotStrong;
+        {
+            let mut rs = run.state.lock().expect("run state");
+            if let Some(id) = rs.expire_if_due() {
+                expired_id = Some(id);
+            } else if let RunPhase::WaitingForUser(ref mut p) = rs.phase
+                && p.asked
+                && p.strong
+            {
+                check = SpeechConfirmCheck::StrongPending;
+                let is_refusal = parse_answer(trimmed, &p.description) == Some(false);
+                if !is_refusal && let Some(expected) = digest {
+                    p.end_user_turn();
+                    p.hear(trimmed);
+                    p.end_user_turn();
+                    let raw = contains_magic_phrase(&p.heard, &expected);
+                    let spaced = contains_magic_phrase(&p.heard_spaced, &expected);
+                    if raw | spaced {
+                        let prev = std::mem::replace(
+                            &mut rs.phase,
+                            RunPhase::Running {
+                                last_id: String::new(),
+                                approved: true,
+                                by: ResolveBy::Voice,
+                            },
+                        );
+                        if let RunPhase::WaitingForUser(mut pending) = prev {
+                            pending.clear_heard();
+                            let id = pending.id.clone();
+                            pending.send_decision(true);
+                            rs.phase = RunPhase::Running {
+                                last_id: id.clone(),
+                                approved: true,
+                                by: ResolveBy::Voice,
+                            };
+                            approved_id = Some(id);
+                            check = SpeechConfirmCheck::StrongApproved;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(id) = expired_id {
+            self.finish_expired(session_id, &run, id);
+            return SpeechConfirmCheck::NotStrong;
+        }
+        if let Some(id) = approved_id {
+            self.record_resolved_id(session_id, id.clone());
+            self.emit_resolved(session_id, &id, true, ResolveBy::Voice);
+            run.notify.notify_waiters();
+            return SpeechConfirmCheck::StrongApproved;
+        }
+        check
+    }
+
+    /// Handles a finalized user utterance in a voice call. Decides immediately on yes/no for
+    /// ordinary confirmations, or on refusal / confirmation phrase for strong ones (a plain yes on
+    /// a strong confirmation leaves it pending).
+    pub fn on_user_final(&self, session_id: &str, text: &str) -> SpeechConfirmCheck {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return SpeechConfirmCheck::NotStrong;
+        }
+        let Some(run) = self.get_active(session_id) else {
+            return SpeechConfirmCheck::NotStrong;
+        };
+
+        let digest = self.phrase_digest();
+        let mut expired_id = None;
+        let mut check = SpeechConfirmCheck::NotStrong;
         let resolved = {
             let mut rs = run.state.lock().expect("run state");
             if let Some(id) = rs.expire_if_due() {
@@ -835,39 +1074,112 @@ impl ConfirmRegistry {
                 None
             } else {
                 let RunPhase::WaitingForUser(ref mut p) = rs.phase else {
-                    return;
+                    return SpeechConfirmCheck::NotStrong;
                 };
                 if !p.asked {
-                    return;
+                    return SpeechConfirmCheck::NotStrong;
                 }
                 p.partial_text = None;
                 p.partial_updated_at = None;
-                match parse_answer(trimmed, &p.description) {
-                    Some(approved) => {
+                let parsed = parse_answer(trimmed, &p.description);
+                if p.strong {
+                    check = SpeechConfirmCheck::StrongPending;
+                    let phrase_hit = if parsed == Some(false) {
+                        false
+                    } else if let Some(expected) = digest {
+                        // Do not append to `p.heard` here: partials and `check_strong_phrase`
+                        // already feed it, and appending the same utterance twice could create
+                        // a false cross-boundary match (e.g. "b a" + "b a" matching "a b").
+                        contains_magic_phrase(trimmed, &expected)
+                    } else {
+                        false
+                    };
+
+                    if phrase_hit {
+                        check = SpeechConfirmCheck::StrongApproved;
                         let prev = std::mem::replace(
                             &mut rs.phase,
                             RunPhase::Running {
                                 last_id: String::new(),
-                                approved,
+                                approved: true,
                                 by: ResolveBy::Voice,
                             },
                         );
                         if let RunPhase::WaitingForUser(mut pending) = prev {
+                            pending.clear_heard();
                             let id = pending.id.clone();
-                            pending.send_decision(approved);
+                            pending.send_decision(true);
                             rs.phase = RunPhase::Running {
                                 last_id: id.clone(),
-                                approved,
+                                approved: true,
                                 by: ResolveBy::Voice,
                             };
-                            Some((id, approved))
+                            Some((id, true))
                         } else {
                             None
                         }
-                    }
-                    None => {
+                    } else if parsed == Some(false) {
+                        let prev = std::mem::replace(
+                            &mut rs.phase,
+                            RunPhase::Running {
+                                last_id: String::new(),
+                                approved: false,
+                                by: ResolveBy::Voice,
+                            },
+                        );
+                        if let RunPhase::WaitingForUser(mut pending) = prev {
+                            pending.clear_heard();
+                            let id = pending.id.clone();
+                            pending.send_decision(false);
+                            rs.phase = RunPhase::Running {
+                                last_id: id.clone(),
+                                approved: false,
+                                by: ResolveBy::Voice,
+                            };
+                            Some((id, false))
+                        } else {
+                            None
+                        }
+                    } else if parsed == Some(true) {
+                        // Plain yes is not enough for a strong action: keep waiting without
+                        // marking `undecided_final` so the next delegation re-asks instead of
+                        // superseding.
+                        p.undecided_final = None;
+                        p.plain_yes_seen = true;
+                        None
+                    } else {
+                        p.plain_yes_seen = false;
                         p.undecided_final = Some(trimmed.to_string());
                         None
+                    }
+                } else {
+                    match parsed {
+                        Some(approved) => {
+                            let prev = std::mem::replace(
+                                &mut rs.phase,
+                                RunPhase::Running {
+                                    last_id: String::new(),
+                                    approved,
+                                    by: ResolveBy::Voice,
+                                },
+                            );
+                            if let RunPhase::WaitingForUser(mut pending) = prev {
+                                let id = pending.id.clone();
+                                pending.send_decision(approved);
+                                rs.phase = RunPhase::Running {
+                                    last_id: id.clone(),
+                                    approved,
+                                    by: ResolveBy::Voice,
+                                };
+                                Some((id, approved))
+                            } else {
+                                None
+                            }
+                        }
+                        None => {
+                            p.undecided_final = Some(trimmed.to_string());
+                            None
+                        }
                     }
                 }
             }
@@ -875,13 +1187,14 @@ impl ConfirmRegistry {
 
         if let Some(id) = expired_id {
             self.finish_expired(session_id, &run, id);
-            return;
+            return SpeechConfirmCheck::NotStrong;
         }
         if let Some((id, approved)) = resolved {
             self.record_resolved_id(session_id, id.clone());
             self.emit_resolved(session_id, &id, approved, ResolveBy::Voice);
         }
         run.notify.notify_waiters();
+        check
     }
 
     /// Resolves a pending confirmation from `POST /v1/sessions/{session_id}/confirmations/{id}`.
@@ -1011,13 +1324,21 @@ impl ConfirmRegistry {
         }
     }
 
-    fn emit_request(&self, session_id: &str, id: &str, description: &str, ttl: Duration) {
+    fn emit_request(
+        &self,
+        session_id: &str,
+        id: &str,
+        description: &str,
+        strong: bool,
+        ttl: Duration,
+    ) {
         self.emit_live(
             session_id,
             json!({
                 "type": "confirm.request",
                 "id": id,
                 "text": description,
+                "strong": strong,
                 "expires_in_secs": ttl.as_secs().max(1),
             }),
         );
@@ -1164,6 +1485,7 @@ impl ConfirmRegistry {
         let ttl = self.timing().ttl;
         let id = first_req.id.clone();
         let description = first_req.description.clone();
+        let strong = first_req.strong;
         let origin_is_web = meta.caller_is_web || self.has_live(&meta.session_id);
         let run = Arc::new(ActiveRun::new(
             meta.turn_id.clone(),
@@ -1174,11 +1496,15 @@ impl ConfirmRegistry {
         ));
         self.set_active(&meta.session_id, Arc::clone(&run));
         turn_guard.release();
-        self.emit_request(&meta.session_id, &id, &description, ttl);
+        self.emit_request(&meta.session_id, &id, &description, strong, ttl);
 
         tokio::spawn(run_coordinator(state, run, run_handle, confirm_rx, meta));
 
-        StartTurnOutcome::NeedsConfirmation { id, description }
+        StartTurnOutcome::NeedsConfirmation {
+            id,
+            description,
+            strong,
+        }
     }
 
     /// Checks whether `session_id` has an active confirmation before a voice delegation runs.
@@ -1206,7 +1532,11 @@ impl ConfirmRegistry {
                 ProceedNewTurn,
                 WaitForTapFinish,
                 WaitUntil(TokioInstant),
-                WaitingPrompt(String),
+                WaitingPrompt {
+                    description: String,
+                    strong: bool,
+                    plain_yes_rejected: bool,
+                },
                 Collect,
                 Continue,
             }
@@ -1224,7 +1554,18 @@ impl ConfirmRegistry {
                             if !p.question_sent {
                                 // Never handed to the model yet (e.g. a newly promoted queued
                                 // approval): ask right away without burning `speech_wait`.
-                                Step::WaitingPrompt(p.description.clone())
+                                Step::WaitingPrompt {
+                                    description: p.description.clone(),
+                                    strong: p.strong,
+                                    plain_yes_rejected: false,
+                                }
+                            } else if p.strong && p.plain_yes_seen {
+                                p.plain_yes_seen = false;
+                                Step::WaitingPrompt {
+                                    description: p.description.clone(),
+                                    strong: true,
+                                    plain_yes_rejected: true,
+                                }
                             } else if p.undecided_final.is_some() {
                                 Step::Supersede
                             } else if let (Some(partial), Some(updated_at)) =
@@ -1233,6 +1574,16 @@ impl ConfirmRegistry {
                                 let stable_at = updated_at + timing.partial_stable;
                                 if TokioInstant::now() >= stable_at {
                                     match parse_answer(&partial, &p.description) {
+                                        Some(true) if p.strong => {
+                                            p.partial_text = None;
+                                            p.partial_updated_at = None;
+                                            p.plain_yes_seen = false;
+                                            Step::WaitingPrompt {
+                                                description: p.description.clone(),
+                                                strong: true,
+                                                plain_yes_rejected: true,
+                                            }
+                                        }
                                         Some(approved) => {
                                             let prev = std::mem::replace(
                                                 &mut rs.phase,
@@ -1243,6 +1594,7 @@ impl ConfirmRegistry {
                                                 },
                                             );
                                             if let RunPhase::WaitingForUser(mut pending) = prev {
+                                                pending.clear_heard();
                                                 let id = pending.id.clone();
                                                 pending.send_decision(approved);
                                                 rs.phase = RunPhase::Running {
@@ -1260,7 +1612,11 @@ impl ConfirmRegistry {
                                     Step::WaitUntil(stable_at.min(p.expires_at))
                                 }
                             } else if TokioInstant::now() >= speech_wait_deadline {
-                                Step::WaitingPrompt(p.description.clone())
+                                Step::WaitingPrompt {
+                                    description: p.description.clone(),
+                                    strong: p.strong,
+                                    plain_yes_rejected: false,
+                                }
                             } else {
                                 Step::WaitUntil(speech_wait_deadline.min(p.expires_at))
                             }
@@ -1308,9 +1664,16 @@ impl ConfirmRegistry {
                     self.deny_and_cancel_run(session_id, &run, ResolveBy::Superseded, true);
                     return VoicePendingAction::ProceedNewTurn;
                 }
-                Step::WaitingPrompt(desc) => {
+                Step::WaitingPrompt {
+                    description,
+                    strong,
+                    plain_yes_rejected,
+                } => {
                     return VoicePendingAction::Outcome(DelegationOutcome::NeedsConfirmation {
-                        description: desc,
+                        description,
+                        strong,
+                        plain_yes_rejected,
+                        phrase_configured: self.has_phrase_configured(),
                     });
                 }
                 Step::WaitUntil(deadline) => {
@@ -1359,7 +1722,7 @@ impl ConfirmRegistry {
             let ready = {
                 let mut rs = run.state.lock().expect("run state");
                 match &mut rs.phase {
-                    RunPhase::WaitingForUser(p) => Some(Err(p.description.clone())),
+                    RunPhase::WaitingForUser(p) => Some(Err((p.description.clone(), p.strong))),
                     RunPhase::Finished {
                         approved,
                         outcome,
@@ -1374,8 +1737,13 @@ impl ConfirmRegistry {
             };
 
             match ready {
-                Some(Err(description)) => {
-                    return DelegationOutcome::NeedsConfirmation { description };
+                Some(Err((description, strong))) => {
+                    return DelegationOutcome::NeedsConfirmation {
+                        description,
+                        strong,
+                        plain_yes_rejected: false,
+                        phrase_configured: self.has_phrase_configured(),
+                    };
                 }
                 Some(Ok((approved, outcome))) => {
                     self.clear_active_if_same(session_id, run);
@@ -1429,7 +1797,7 @@ impl ConfirmRegistry {
             enum TapWait {
                 Wait,
                 ProceedNewTurn,
-                NewApproval(String, String),
+                NewApproval(String, String, bool),
                 NotTap,
             }
 
@@ -1443,7 +1811,7 @@ impl ConfirmRegistry {
                         by: ResolveBy::Tap, ..
                     } => TapWait::ProceedNewTurn,
                     RunPhase::WaitingForUser(p) if waited_on_tap => {
-                        TapWait::NewApproval(p.id.clone(), p.description.clone())
+                        TapWait::NewApproval(p.id.clone(), p.description.clone(), p.strong)
                     }
                     _ => TapWait::NotTap,
                 }
@@ -1455,10 +1823,11 @@ impl ConfirmRegistry {
                     self.clear_active_if_same(session_id, &run);
                     return TextPendingAction::ProceedNewTurn;
                 }
-                TapWait::NewApproval(id, description) => {
+                TapWait::NewApproval(id, description, strong) => {
                     return TextPendingAction::Handled(TextTurnResult::NeedsConfirmation {
                         id,
                         description,
+                        strong,
                     });
                 }
                 TapWait::Wait => {
@@ -1489,7 +1858,7 @@ impl ConfirmRegistry {
         enum TextDecision {
             Expired(String, Option<bool>),
             Resolved(String, bool),
-            ReAsk(String, String),
+            ReAsk(String, String, bool),
             Supersede,
             None,
         }
@@ -1505,9 +1874,10 @@ impl ConfirmRegistry {
                 TextDecision::Expired(exp_id, parsed_if_waiting.flatten())
             } else if let RunPhase::WaitingForUser(ref p) = rs.phase {
                 match parse_answer(raw_user_text, &p.description) {
-                    Some(true) if !caller_is_web && (run.origin_is_web || has_live) => {
-                        // A bearer caller may deny a web/live confirmation but never approve it.
-                        TextDecision::ReAsk(p.id.clone(), p.description.clone())
+                    Some(true) if !caller_is_web && (p.strong || run.origin_is_web || has_live) => {
+                        // Strong confirmations require a logged-in web session in text chat; a
+                        // bearer caller may deny them (or web/live confirmations) but never approve.
+                        TextDecision::ReAsk(p.id.clone(), p.description.clone(), p.strong)
                     }
                     Some(approved) => {
                         let prev = std::mem::replace(
@@ -1546,11 +1916,12 @@ impl ConfirmRegistry {
                     return TextPendingAction::ProceedNewTurn;
                 }
             }
-            TextDecision::ReAsk(id, description) => {
+            TextDecision::ReAsk(id, description, strong) => {
                 drop(_guard);
                 return TextPendingAction::Handled(TextTurnResult::NeedsConfirmation {
                     id,
                     description,
+                    strong,
                 });
             }
             TextDecision::Supersede => {
@@ -1574,7 +1945,9 @@ impl ConfirmRegistry {
             let ready = {
                 let mut rs = run.state.lock().expect("run state");
                 match &mut rs.phase {
-                    RunPhase::WaitingForUser(p) => Some(Err((p.id.clone(), p.description.clone()))),
+                    RunPhase::WaitingForUser(p) => {
+                        Some(Err((p.id.clone(), p.description.clone(), p.strong)))
+                    }
                     RunPhase::Finished {
                         approved,
                         outcome,
@@ -1589,10 +1962,11 @@ impl ConfirmRegistry {
             };
 
             match ready {
-                Some(Err((id, description))) => {
+                Some(Err((id, description, strong))) => {
                     return TextPendingAction::Handled(TextTurnResult::NeedsConfirmation {
                         id,
                         description,
+                        strong,
                     });
                 }
                 Some(Ok((approved, outcome))) => {
@@ -1850,10 +2224,11 @@ async fn run_coordinator(
                     if let Some(next_req) = rs.queued.pop_front() {
                         let id = next_req.id.clone();
                         let desc = next_req.description.clone();
+                        let strong = next_req.strong;
                         let pending = PendingApproval::new(next_req, ttl);
                         let deadline = pending.expires_at;
                         rs.phase = RunPhase::WaitingForUser(pending);
-                        (Some((id, desc)), Some(deadline))
+                        (Some((id, desc, strong)), Some(deadline))
                     } else {
                         (None, None)
                     }
@@ -1863,10 +2238,10 @@ async fn run_coordinator(
             }
         };
 
-        if let Some((id, desc)) = promoted {
+        if let Some((id, desc, strong)) = promoted {
             state
                 .confirmations
-                .emit_request(&meta.session_id, &id, &desc, ttl);
+                .emit_request(&meta.session_id, &id, &desc, strong, ttl);
             run.notify.notify_waiters();
         }
 
@@ -1882,15 +2257,16 @@ async fn run_coordinator(
                             if matches!(rs.phase, RunPhase::Running { .. }) {
                                 let id = req.id.clone();
                                 let desc = req.description.clone();
+                                let strong = req.strong;
                                 rs.phase = RunPhase::WaitingForUser(PendingApproval::new(req, ttl));
-                                Some((id, desc))
+                                Some((id, desc, strong))
                             } else {
                                 rs.queued.push_back(req);
                                 None
                             }
                         };
-                        if let Some((id, desc)) = promoted_now {
-                            state.confirmations.emit_request(&meta.session_id, &id, &desc, ttl);
+                        if let Some((id, desc, strong)) = promoted_now {
+                            state.confirmations.emit_request(&meta.session_id, &id, &desc, strong, ttl);
                             run.notify.notify_waiters();
                         }
                     }
@@ -2223,6 +2599,7 @@ mod tests {
             let req = ConfirmRequest {
                 id: "req_exp".into(),
                 description: "delete file".into(),
+                strong: false,
                 reply: reply_tx,
             };
             let mut p = PendingApproval::new(req, Duration::from_millis(15));

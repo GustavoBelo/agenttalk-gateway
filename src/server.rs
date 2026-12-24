@@ -35,7 +35,7 @@ use crate::confirm::{
 use crate::policy::{authorize_turn_intent, build_adapter_prompt};
 use crate::push::{VapidKeyPair, WebPushSender};
 use crate::store::{SessionRecord, SessionStore, WebSessionInsert, WebSessionRecord, random_id};
-use crate::voice::coding_dispatch::CodingDispatchRegistry;
+use crate::voice::coding_dispatch::{CodingDispatchRegistry, parse_phrase_digest};
 use crate::voice::documents::{
     DocumentKind, SessionDocuments, unsupported_type_error, upload_too_large_error,
 };
@@ -128,7 +128,9 @@ impl GatewayState {
         let voice_orchestrator = EngineOrchestrator::new();
         let session_documents = SessionDocuments::new(config.voice.documents.clone());
         let coding_dispatch = CodingDispatchRegistry::new(&config.voice.coding_dispatch);
-        let confirmations = ConfirmRegistry::new();
+        let confirmations = ConfirmRegistry::with_phrase_digest(parse_phrase_digest(
+            config.voice.coding_dispatch.magic_phrase_sha256.as_deref(),
+        ));
         let authenticator = Authenticator::new(config.tokens.clone());
         let login_limiter = LoginRateLimiter::default();
         let adapters = config

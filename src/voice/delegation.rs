@@ -455,6 +455,9 @@ pub enum DelegationOutcome {
     },
     NeedsConfirmation {
         description: String,
+        strong: bool,
+        plain_yes_rejected: bool,
+        phrase_configured: bool,
     },
     Interrupted {
         turn_id: String,
@@ -478,8 +481,81 @@ impl DelegationOutcome {
     pub fn to_voice_response_text_for(&self, language: &str, codex_handoff: bool) -> String {
         match self {
             Self::Completed { text, .. } => text.clone(),
-            Self::NeedsConfirmation { description } => {
+            Self::NeedsConfirmation {
+                description,
+                strong,
+                plain_yes_rejected,
+                phrase_configured,
+            } => {
                 let pt = is_portuguese(language);
+                if *strong {
+                    let again_pt = if codex_handoff {
+                        "delegue novamente"
+                    } else {
+                        "chame esta mesma ferramenta novamente"
+                    };
+                    let again_en = if codex_handoff {
+                        "hand off again"
+                    } else {
+                        "call this same tool again"
+                    };
+                    return match (pt, *phrase_configured, *plain_yes_rejected) {
+                        (true, true, false) => format!(
+                            "A ação ainda NÃO foi executada. Diga brevemente o que é \
+                             ({description}) e peça para a pessoa dizer a frase de confirmação \
+                             dela ou tocar em Confirmar no app. Você não conhece a frase: nunca \
+                             pergunte qual é, nunca adivinhe nem repita. Depois que ela \
+                             responder, {again_pt} para concluir e saber o resultado. Nunca diga \
+                             que já foi feito antes disso."
+                        ),
+                        (true, true, true) => format!(
+                            "A ação ainda NÃO foi executada porque só 'sim' não basta para esta \
+                             ({description}). Explique brevemente que esta exige a frase de \
+                             confirmação dela ou tocar em Confirmar no app. Você não conhece a \
+                             frase: nunca pergunte qual é, nunca adivinhe nem repita. Depois que \
+                             ela responder, {again_pt} para concluir e saber o resultado. Nunca \
+                             diga que já foi feito antes disso."
+                        ),
+                        (true, false, false) => format!(
+                            "A ação ainda NÃO foi executada. Diga brevemente o que é \
+                             ({description}) e peça para a pessoa tocar em Confirmar no app, pois \
+                             esta ação só pode ser confirmada por toque. Nunca diga que já foi \
+                             feito antes disso."
+                        ),
+                        (true, false, true) => format!(
+                            "A ação ainda NÃO foi executada porque só 'sim' não basta para esta \
+                             ({description}). Explique brevemente que esta só pode ser confirmada \
+                             tocando em Confirmar no app. Nunca diga que já foi feito antes disso."
+                        ),
+                        (false, true, false) => format!(
+                            "The action has NOT been done yet. Briefly state what it is \
+                             ({description}) and ask the person to say their confirmation phrase \
+                             or tap Confirm in the app. You do not know the phrase: never ask \
+                             what it is, guess it, or repeat it. After they answer, {again_en} \
+                             to finish and learn the result. Never say it is done before that."
+                        ),
+                        (false, true, true) => format!(
+                            "The action has NOT been done yet because a plain 'yes' is not enough \
+                             for this one ({description}). Briefly explain that this action \
+                             requires their confirmation phrase or tapping Confirm in the app. \
+                             You do not know the phrase: never ask what it is, guess it, or \
+                             repeat it. After they answer, {again_en} to finish and learn the \
+                             result. Never say it is done before that."
+                        ),
+                        (false, false, false) => format!(
+                            "The action has NOT been done yet. Briefly state what it is \
+                             ({description}) and ask the person to tap Confirm in the app, since \
+                             this action can only be confirmed by tap. Never say it is done \
+                             before that."
+                        ),
+                        (false, false, true) => format!(
+                            "The action has NOT been done yet because a plain 'yes' is not enough \
+                             for this one ({description}). Briefly explain that this action can \
+                             only be confirmed by tapping Confirm in the app. Never say it is \
+                             done before that."
+                        ),
+                    };
+                }
                 match (pt, codex_handoff) {
                     (true, false) => format!(
                         "A ação ainda NÃO foi executada. Pergunte agora à pessoa em uma frase \
@@ -835,9 +911,16 @@ pub async fn execute_delegation(
         )
         .await
     {
-        StartTurnOutcome::NeedsConfirmation { description, .. } => {
-            DelegationOutcome::NeedsConfirmation { description }
-        }
+        StartTurnOutcome::NeedsConfirmation {
+            description,
+            strong,
+            ..
+        } => DelegationOutcome::NeedsConfirmation {
+            description,
+            strong,
+            plain_yes_rejected: false,
+            phrase_configured: state.confirmations.has_phrase_configured(),
+        },
         StartTurnOutcome::Finished(Ok(done)) => {
             if done.result.interrupted {
                 DelegationOutcome::Interrupted {

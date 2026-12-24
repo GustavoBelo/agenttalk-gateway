@@ -13,9 +13,13 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use agenttalk_gateway::config::{AdapterKind, DelegationDepth, HermesTransport, TokenPrincipal};
-use agenttalk_gateway::confirm::ConfirmTiming;
+use agenttalk_gateway::config::{
+    AdapterKind, CodingDispatchConfig, DelegationDepth, HermesTransport, SecretBytes,
+    TokenPrincipal,
+};
+use agenttalk_gateway::confirm::{ConfirmTiming, SpeechConfirmCheck};
 use agenttalk_gateway::voice::LiveServerEvent;
+use agenttalk_gateway::voice::coding_dispatch::{CodingDispatchRegistry, phrase_sha256_hex};
 use agenttalk_gateway::voice::delegation::{DelegationOutcome, execute_delegation};
 
 use common::{Fixture, Options, cookie, notify_token, spawn_with};
@@ -289,8 +293,13 @@ async fn voice_delegation_question_then_sim_returns_result_and_updates_session()
     )
     .await;
     match &first {
-        DelegationOutcome::NeedsConfirmation { description } => {
+        DelegationOutcome::NeedsConfirmation {
+            description,
+            strong,
+            ..
+        } => {
             assert_eq!(description, "Enviar e-mail para Bob");
+            assert!(!strong);
         }
         other => panic!("expected NeedsConfirmation, got {other:?}"),
     }
@@ -301,6 +310,7 @@ async fn voice_delegation_question_then_sim_returns_result_and_updates_session()
     let req_ev = wait_for_meta_event(&mut live_rx, "confirm.request").await;
     assert_eq!(req_ev["id"], "req_a1");
     assert_eq!(req_ev["text"], "Enviar e-mail para Bob");
+    assert_eq!(req_ev["strong"], false);
 
     // 2. Assistant asks, user says "sim", second delegation collects the final text.
     fx.state.confirmations.on_question_sent(&sess.session_id);
@@ -1581,7 +1591,9 @@ async fn end_live_cancels_run_and_queued_second_approval_asks_immediately() {
         t0.elapsed()
     );
     match second {
-        DelegationOutcome::NeedsConfirmation { description } => assert_eq!(description, "Passo 2"),
+        DelegationOutcome::NeedsConfirmation { description, .. } => {
+            assert_eq!(description, "Passo 2")
+        }
         other => panic!("expected NeedsConfirmation for Passo 2, got {other:?}"),
     }
     fx.state.confirmations.on_question_sent(&sess.session_id);
@@ -1752,4 +1764,511 @@ async fn collector_cancelled_at_finish_still_emits_done_and_clears_slot() {
         DelegationOutcome::Completed { text, .. } => assert_eq!(text, "Resposta nova."),
         other => panic!("expected fresh turn, got {other:?}"),
     }
+}
+
+fn strong_turn(request_id: &str, description: &str) -> ScriptedTurn {
+    ScriptedTurn {
+        approvals: vec![ScriptedApproval {
+            request_id: request_id.into(),
+            description: format!("[strong] {description}"),
+            execution_generation: Some(1),
+        }],
+        reply_on_approve: "Ação executada.".into(),
+        reply_on_deny: "Ação cancelada.".into(),
+        post_approval_delay: Duration::ZERO,
+    }
+}
+
+fn parse_test_digest(phrase: &str) -> [u8; 32] {
+    let hex = phrase_sha256_hex(phrase);
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
+    }
+    out
+}
+
+#[tokio::test]
+async fn strong_voice_confirmation_needs_phrase_supports_split_partials_and_hides_prefix() {
+    let hermes = spawn_fake_hermes(vec![
+        strong_turn("req_s1", "Destrancar porta"),
+        strong_turn("req_s2", "Abrir portão"),
+    ])
+    .await;
+    let approvals = Arc::clone(&hermes.approvals_seen);
+    let fx = spawn_gateway_with_hermes(hermes.base_url, vec![]).await;
+    fx.state
+        .confirmations
+        .set_phrase_digest(Some(parse_test_digest("lua azul de cobre")));
+
+    let principal = web_principal("alice");
+    let sess = fx
+        .state
+        .store
+        .create_session("alice", "voice-web", "assistant", "voice", &[])
+        .unwrap();
+    let (live_tx, mut live_rx) = mpsc::channel(32);
+    let _gen = fx.state.confirmations.begin_live(&sess.session_id, live_tx);
+
+    // 1. Strong prefix is stripped from outcome, model text, and confirm.request event.
+    let first = execute_delegation(
+        Arc::clone(&fx.state),
+        &principal,
+        &sess.session_id,
+        "Destranca a porta",
+        "general",
+        None,
+        "pt-BR",
+        CancellationToken::new(),
+        None,
+        false,
+        DelegationDepth::Quick,
+    )
+    .await;
+    match &first {
+        DelegationOutcome::NeedsConfirmation {
+            description,
+            strong,
+            plain_yes_rejected,
+            phrase_configured,
+        } => {
+            assert_eq!(description, "Destrancar porta");
+            assert!(*strong);
+            assert!(!plain_yes_rejected);
+            assert!(*phrase_configured);
+        }
+        other => panic!("expected strong NeedsConfirmation, got {other:?}"),
+    }
+    for (lang, codex, must_have) in [
+        ("pt-BR", false, "frase de confirmação"),
+        ("pt-BR", true, "delegue novamente"),
+        ("en-US", false, "confirmation phrase"),
+        ("en-US", true, "hand off again"),
+    ] {
+        let prompt = first.to_voice_response_text_for(lang, codex);
+        assert!(!prompt.contains("[strong]"), "prefix leaked: {prompt}");
+        assert!(prompt.contains(must_have), "{lang}/{codex}: {prompt}");
+    }
+
+    let req_ev = wait_for_meta_event(&mut live_rx, "confirm.request").await;
+    assert_eq!(req_ev["strong"], true);
+    assert_eq!(req_ev["text"], "Destrancar porta");
+
+    // 2. Plain "sim" must NOT approve; follow-up delegation re-asks explaining why.
+    fx.state.confirmations.on_question_sent(&sess.session_id);
+    fx.state
+        .confirmations
+        .on_assistant_transcript(&sess.session_id);
+    assert_eq!(
+        fx.state
+            .confirmations
+            .on_user_final(&sess.session_id, "sim"),
+        SpeechConfirmCheck::StrongPending
+    );
+    assert!(approvals.lock().unwrap().is_empty());
+
+    let reask = execute_delegation(
+        Arc::clone(&fx.state),
+        &principal,
+        &sess.session_id,
+        "sim",
+        "general",
+        None,
+        "pt-BR",
+        CancellationToken::new(),
+        None,
+        false,
+        DelegationDepth::Quick,
+    )
+    .await;
+    match &reask {
+        DelegationOutcome::NeedsConfirmation {
+            strong,
+            plain_yes_rejected,
+            ..
+        } => {
+            assert!(*strong);
+            assert!(*plain_yes_rejected);
+        }
+        other => panic!("expected strong re-ask, got {other:?}"),
+    }
+    assert!(
+        reask
+            .to_voice_response_text("pt-BR")
+            .contains("só 'sim' não basta")
+    );
+    assert!(
+        reask
+            .to_voice_response_text("en-US")
+            .contains("plain 'yes' is not enough")
+    );
+
+    // 3. Re-asked -> reversed words across partial + final must not match by double-appending;
+    //    then split phrase across partial fragments approves immediately on the partial.
+    fx.state.confirmations.on_question_sent(&sess.session_id);
+    fx.state
+        .confirmations
+        .on_assistant_transcript(&sess.session_id);
+    assert_eq!(
+        fx.state.confirmations.on_user_partial_fragment(
+            &sess.session_id,
+            "de cobre lua azul",
+            "de cobre lua azul",
+        ),
+        SpeechConfirmCheck::StrongPending
+    );
+    assert_eq!(
+        fx.state
+            .confirmations
+            .on_user_final(&sess.session_id, "de cobre lua azul"),
+        SpeechConfirmCheck::StrongPending
+    );
+    fx.state.confirmations.end_user_turn(&sess.session_id);
+    assert_eq!(
+        fx.state.confirmations.on_user_partial_fragment(
+            &sess.session_id,
+            "pode ir lua azul",
+            "pode ir lua azul",
+        ),
+        SpeechConfirmCheck::StrongPending
+    );
+    assert_eq!(
+        fx.state.confirmations.on_user_partial_fragment(
+            &sess.session_id,
+            " de cobre",
+            "pode ir lua azul de cobre",
+        ),
+        SpeechConfirmCheck::StrongApproved
+    );
+    let res_ev = wait_for_meta_event(&mut live_rx, "confirm.resolved").await;
+    assert_eq!(res_ev["approved"], true);
+    assert_eq!(res_ev["by"], "voice");
+
+    let done = execute_delegation(
+        Arc::clone(&fx.state),
+        &principal,
+        &sess.session_id,
+        "ok",
+        "general",
+        None,
+        "pt-BR",
+        CancellationToken::new(),
+        None,
+        false,
+        DelegationDepth::Quick,
+    )
+    .await;
+    match done {
+        DelegationOutcome::Completed { text, .. } => assert_eq!(text, "Ação executada."),
+        other => panic!("expected Completed, got {other:?}"),
+    }
+
+    // 4. Refusal ("não") still denies a strong confirmation immediately.
+    let second = execute_delegation(
+        Arc::clone(&fx.state),
+        &principal,
+        &sess.session_id,
+        "Abre o portão",
+        "general",
+        None,
+        "pt-BR",
+        CancellationToken::new(),
+        None,
+        false,
+        DelegationDepth::Quick,
+    )
+    .await;
+    assert!(matches!(
+        second,
+        DelegationOutcome::NeedsConfirmation { strong: true, .. }
+    ));
+    fx.state.confirmations.on_question_sent(&sess.session_id);
+    fx.state
+        .confirmations
+        .on_assistant_transcript(&sess.session_id);
+    fx.state
+        .confirmations
+        .on_user_final(&sess.session_id, "não");
+    let denied = execute_delegation(
+        Arc::clone(&fx.state),
+        &principal,
+        &sess.session_id,
+        "não",
+        "general",
+        None,
+        "pt-BR",
+        CancellationToken::new(),
+        None,
+        false,
+        DelegationDepth::Quick,
+    )
+    .await;
+    match denied {
+        DelegationOutcome::Completed { text, .. } => assert_eq!(text, "Ação cancelada."),
+        other => panic!("expected Completed after deny, got {other:?}"),
+    }
+    assert_eq!(approvals.lock().unwrap()[0]["choice"], "once");
+    assert_eq!(approvals.lock().unwrap()[1]["choice"], "deny");
+}
+
+#[tokio::test]
+async fn strong_confirmation_claims_phrase_over_pending_coding_plan() {
+    let hermes = spawn_fake_hermes(vec![strong_turn("req_claim", "Destrancar porta")]).await;
+    let phrase = "lua azul de cobre";
+    let phrase_hash = phrase_sha256_hex(phrase);
+
+    // Fake coding webhook to accept `coding.plan` and verify `coding.execute` is NEVER sent.
+    let webhook = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let webhook_url = format!("http://{}/hook", webhook.local_addr().unwrap());
+    let hook_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let hook_events_srv = Arc::clone(&hook_events);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = webhook.accept().await {
+            let events_c = Arc::clone(&hook_events_srv);
+            tokio::spawn(async move {
+                let (_, body) = read_http(&mut sock).await;
+                let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                if let Some(ev) = parsed["event"].as_str() {
+                    events_c.lock().unwrap().push(ev.to_string());
+                }
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let fx = spawn_gateway_with_hermes(hermes.base_url, vec![]).await;
+    fx.state
+        .confirmations
+        .set_phrase_digest(Some(parse_test_digest(phrase)));
+
+    let coding_reg = CodingDispatchRegistry::new(&CodingDispatchConfig {
+        enabled: true,
+        webhook_url: Some(webhook_url),
+        hmac_secret_file: None,
+        hmac_secret_env: None,
+        hmac_secret: SecretBytes(b"0123456789abcdef0123".to_vec()),
+        magic_phrase_sha256: Some(phrase_hash),
+        allowed_projects: vec!["api".into()],
+        allowed_subjects: vec!["alice".into()],
+        approval_ttl_secs: 300,
+    });
+    let principal = web_principal("alice");
+    let sess = fx
+        .state
+        .store
+        .create_session("alice", "voice-web", "assistant", "voice", &[])
+        .unwrap();
+    let _cgen = coding_reg.begin(&sess.session_id, &principal).unwrap();
+    let dispatch = coding_reg.get(&sess.session_id).unwrap();
+    dispatch
+        .plan("api", "Fix bug", "Fix the bug")
+        .await
+        .unwrap();
+    assert!(dispatch.status_text("en-US").contains("still waiting"));
+
+    let first = execute_delegation(
+        Arc::clone(&fx.state),
+        &principal,
+        &sess.session_id,
+        "Destranca a porta",
+        "general",
+        None,
+        "pt-BR",
+        CancellationToken::new(),
+        None,
+        false,
+        DelegationDepth::Quick,
+    )
+    .await;
+    assert!(matches!(
+        first,
+        DelegationOutcome::NeedsConfirmation { strong: true, .. }
+    ));
+    fx.state.confirmations.on_question_sent(&sess.session_id);
+    fx.state
+        .confirmations
+        .on_assistant_transcript(&sess.session_id);
+
+    // Strong confirmation claims the phrase first; coding dispatch must NOT receive it.
+    let check = fx
+        .state
+        .confirmations
+        .check_strong_phrase(&sess.session_id, phrase);
+    assert_eq!(check, SpeechConfirmCheck::StrongApproved);
+    assert!(
+        dispatch.status_text("en-US").contains("still waiting"),
+        "coding plan must remain pending"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(*hook_events.lock().unwrap(), vec!["coding.plan"]);
+}
+
+#[tokio::test]
+async fn strong_confirmation_without_phrase_is_tap_only_on_voice() {
+    let hermes = spawn_fake_hermes(vec![strong_turn("req_tap_only", "Destrancar porta")]).await;
+    let approvals = Arc::clone(&hermes.approvals_seen);
+    let fx = spawn_gateway_with_hermes(hermes.base_url, vec![]).await;
+    assert!(!fx.state.confirmations.has_phrase_configured());
+
+    let principal = web_principal("alice");
+    let sess = fx
+        .state
+        .store
+        .create_session("alice", "voice-web", "assistant", "voice", &[])
+        .unwrap();
+    let (live_tx, mut live_rx) = mpsc::channel(32);
+    let _gen = fx.state.confirmations.begin_live(&sess.session_id, live_tx);
+
+    let first = execute_delegation(
+        Arc::clone(&fx.state),
+        &principal,
+        &sess.session_id,
+        "Destranca a porta",
+        "general",
+        None,
+        "pt-BR",
+        CancellationToken::new(),
+        None,
+        false,
+        DelegationDepth::Quick,
+    )
+    .await;
+    match &first {
+        DelegationOutcome::NeedsConfirmation {
+            strong,
+            phrase_configured,
+            ..
+        } => {
+            assert!(*strong);
+            assert!(!phrase_configured);
+        }
+        other => panic!("expected tap-only strong NeedsConfirmation, got {other:?}"),
+    }
+    let prompt_pt = first.to_voice_response_text("pt-BR");
+    assert!(prompt_pt.contains("tocar em Confirmar"));
+    assert!(!prompt_pt.contains("frase de confirmação"));
+    let prompt_en = first.to_voice_response_text("en-US");
+    assert!(prompt_en.contains("tap Confirm"));
+    assert!(!prompt_en.contains("confirmation phrase"));
+
+    fx.state.confirmations.on_question_sent(&sess.session_id);
+    fx.state
+        .confirmations
+        .on_assistant_transcript(&sess.session_id);
+    fx.state
+        .confirmations
+        .on_user_final(&sess.session_id, "sim");
+    assert!(approvals.lock().unwrap().is_empty());
+
+    fx.state
+        .confirmations
+        .resolve_by_tap(&sess.session_id, "req_tap_only", true)
+        .unwrap();
+    let done = wait_for_meta_event(&mut live_rx, "confirm.done").await;
+    assert_eq!(done["text"], "Ação executada.");
+    assert_eq!(approvals.lock().unwrap()[0]["choice"], "once");
+}
+
+#[tokio::test]
+async fn strong_confirmation_in_text_chat_accepts_cookie_sim_and_blocks_bearer() {
+    let hermes = spawn_fake_hermes(vec![
+        strong_turn("req_txt_web", "Destrancar porta"),
+        strong_turn("req_txt_bearer", "Abrir portão"),
+    ])
+    .await;
+    let approvals = Arc::clone(&hermes.approvals_seen);
+    let mut bearer = notify_token("cli", "tok-alice", "alice", "session:chat");
+    bearer.channel = "voice-web".into();
+    let fx = spawn_gateway_with_hermes(hermes.base_url, vec![bearer]).await;
+    fx.state
+        .confirmations
+        .set_phrase_digest(Some(parse_test_digest("lua azul de cobre")));
+    let alice_cookie = cookie(&fx.base, "alice", "alice-pass").await;
+    let client = reqwest::Client::new();
+
+    // 1. Logged-in web cookie text chat: asks without mentioning phrase, accepts typed "sim".
+    let q_web: Value = client
+        .post(format!("{}/v1/web/messages", fx.base))
+        .header("Cookie", &alice_cookie)
+        .json(&json!({ "text": "Destranca a porta" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let q_body = q_web["reply"]["body"].as_str().unwrap();
+    assert!(q_body.contains("Destrancar porta"), "{q_body}");
+    assert!(!q_body.contains("[strong]"), "{q_body}");
+    assert!(!q_body.contains("frase"), "{q_body}");
+
+    let ok_web: Value = client
+        .post(format!("{}/v1/web/messages", fx.base))
+        .header("Cookie", &alice_cookie)
+        .json(&json!({ "text": "sim" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_web["reply"]["body"], "Ação executada.");
+    assert_eq!(approvals.lock().unwrap()[0]["choice"], "once");
+
+    // 2. Bearer-originated turn with strong approval: bearer cannot approve it at all.
+    let created: Value = client
+        .post(format!("{}/v1/sessions", fx.base))
+        .bearer_auth("tok-alice")
+        .json(&json!({ "channel": "voice-web" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = created["session_id"].as_str().unwrap();
+
+    let q_bearer: Value = client
+        .post(format!("{}/v1/sessions/{sid}/turns", fx.base))
+        .bearer_auth("tok-alice")
+        .json(&json!({ "text": "Abre o portão" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(q_bearer["status"], "needs_confirmation");
+    assert!(!q_bearer["text"].as_str().unwrap().contains("[strong]"));
+    assert!(!q_bearer["text"].as_str().unwrap().contains("frase"));
+
+    let blocked: Value = client
+        .post(format!("{}/v1/sessions/{sid}/turns", fx.base))
+        .bearer_auth("tok-alice")
+        .json(&json!({ "text": "sim" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(blocked["status"], "needs_confirmation");
+    assert_eq!(approvals.lock().unwrap().len(), 1);
+
+    let denied: Value = client
+        .post(format!("{}/v1/sessions/{sid}/turns", fx.base))
+        .bearer_auth("tok-alice")
+        .json(&json!({ "text": "não" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(denied["text"], "Ação cancelada.");
+    assert_eq!(approvals.lock().unwrap()[1]["choice"], "deny");
 }

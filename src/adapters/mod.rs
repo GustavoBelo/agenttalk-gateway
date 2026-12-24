@@ -23,6 +23,8 @@ pub struct AdapterError(pub String);
 pub struct ConfirmRequest {
     pub id: String,
     pub description: String,
+    /// Grave actions require the owner's confirmation phrase (or a web tap), not just "sim".
+    pub strong: bool,
     pub reply: oneshot::Sender<bool>,
 }
 

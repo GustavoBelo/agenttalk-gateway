@@ -100,6 +100,9 @@ pdftotext_bin = "pdftotext"
 
 # Voice coding dispatch (optional, off by default). The voice model can only PREPARE a coding
 # task; it runs when the user's own spoken words contain the magic phrase, checked by the gateway.
+# `magic_phrase_sha256` is also reused by strong voice confirmations (backend approval descriptions
+# starting with `[strong] `), even when coding dispatch is disabled; without it, strong actions
+# require a web tap.
 # Create the hash with:  printf '%s\n' 'a private phrase' | agenttalk-gateway hash-phrase
 # [voice.coding_dispatch]
 # enabled = true

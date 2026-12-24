@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{
     CodexLiveConfig, CodexTransport, DelegationDepth, TokenPrincipal, VoiceEngineId,
 };
+use crate::confirm::SpeechConfirmCheck;
 use crate::server::GatewayState;
 use crate::voice::coding_dispatch;
 use crate::voice::delegation::{
@@ -1546,11 +1547,11 @@ const UTTERANCE_REPEAT_WINDOW: Duration = Duration::from_secs(1);
 /// says the same thing twice is still heard twice, and either source alone is enough.
 #[derive(Default)]
 struct Utterances {
-    unpaired: Vec<(UtteranceSource, String, String, tokio::time::Instant)>,
+    unpaired: Vec<(UtteranceSource, String, String, tokio::time::Instant, bool)>,
 }
 
 impl Utterances {
-    fn is_repeat(&mut self, source: UtteranceSource, role: &str, text: &str) -> bool {
+    fn check_repeat(&mut self, source: UtteranceSource, role: &str, text: &str) -> (bool, bool) {
         let now = tokio::time::Instant::now();
         // The sources may punctuate differently.
         let words = match coding_dispatch::normalize_phrase(text) {
@@ -1558,26 +1559,38 @@ impl Utterances {
             words => words,
         };
         self.unpaired
-            .retain(|(.., at)| now.duration_since(*at) < UTTERANCE_REPEAT_WINDOW);
+            .retain(|(.., at, _)| now.duration_since(*at) < UTTERANCE_REPEAT_WINDOW);
         let first = self
             .unpaired
             .iter()
-            .position(|(s, r, w, _)| *s != source && r == role && *w == words);
+            .position(|(s, r, w, _, _)| *s != source && r == role && *w == words);
         match first {
             Some(i) => {
-                self.unpaired.remove(i);
-                true
+                let (_, _, _, _, consumed_by_strong) = self.unpaired.remove(i);
+                (true, consumed_by_strong)
             }
             None => {
-                self.unpaired.push((source, role.to_string(), words, now));
-                false
+                self.unpaired
+                    .push((source, role.to_string(), words, now, false));
+                (false, false)
             }
         }
     }
+
+    fn mark_last_consumed_by_strong(&mut self) {
+        if let Some(entry) = self.unpaired.last_mut() {
+            entry.4 = true;
+        }
+    }
+
+    #[cfg(test)]
+    fn is_repeat(&mut self, source: UtteranceSource, role: &str, text: &str) -> bool {
+        self.check_repeat(source, role, text).0
+    }
 }
 
-/// Takes in one report of a finished utterance: a spoken approval runs the pending coding plan,
-/// anything else joins the conversation buffer.
+/// Takes in one report of a finished utterance: a spoken approval runs the pending strong
+/// confirmation or coding plan, anything else joins the conversation buffer.
 #[allow(clippy::too_many_arguments)]
 async fn record_utterance(
     utterances: &mut Utterances,
@@ -1590,15 +1603,44 @@ async fn record_utterance(
     server_tx: &mpsc::Sender<LiveServerEvent>,
     coding_notice_tx: &mpsc::Sender<String>,
 ) {
-    let repeat = utterances.is_repeat(source, role, text);
-    // Repeats are still checked: an approval runs only once anyway, and must not be missed because
-    // an earlier report was left unpaired.
-    let mut approved = false;
+    let (repeat, repeat_consumed_by_strong) = utterances.check_repeat(source, role, text);
+    if repeat && repeat_consumed_by_strong {
+        // The first WebRTC report already spent this phrase on a strong confirmation; never let
+        // its duplicate report also approve a pending coding plan.
+        return;
+    }
+
+    let mut approved_secret = false;
+    let mut strong_claimed = false;
+    if role == "user" {
+        if repeat {
+            if state.confirmations.is_strong_waiting(&params.session_id) {
+                strong_claimed = true;
+            }
+        } else {
+            match state
+                .confirmations
+                .check_strong_phrase(&params.session_id, text)
+            {
+                SpeechConfirmCheck::StrongApproved => {
+                    approved_secret = true;
+                    strong_claimed = true;
+                    utterances.mark_last_consumed_by_strong();
+                }
+                SpeechConfirmCheck::StrongPending => {
+                    strong_claimed = true;
+                }
+                SpeechConfirmCheck::NotStrong => {}
+            }
+        }
+    }
+    // Repeats are still checked for coding dispatch unless a strong confirmation owns the turn.
     if role == "user"
+        && !strong_claimed
         && let Some(dispatch) = state.coding_dispatch.get(&params.session_id)
     {
         dispatch.end_user_turn();
-        approved = coding_dispatch::dispatch_user_speech(
+        approved_secret = coding_dispatch::dispatch_user_speech(
             &dispatch,
             text,
             &params.language,
@@ -1614,10 +1656,14 @@ async fn record_utterance(
         state
             .confirmations
             .on_assistant_transcript(&params.session_id);
-    } else if role == "user" && !approved {
-        state.confirmations.on_user_final(&params.session_id, text);
+    } else if role == "user"
+        && !approved_secret
+        && state.confirmations.on_user_final(&params.session_id, text)
+            == SpeechConfirmCheck::StrongApproved
+    {
+        approved_secret = true;
     }
-    if !approved {
+    if !approved_secret {
         transcript_buf
             .lock()
             .expect("transcript buf")
@@ -2369,5 +2415,25 @@ mod tests {
         assert!(!delegation_done_is_stale(&done(live.clone())));
         live.cancel();
         assert!(delegation_done_is_stale(&done(live)));
+    }
+
+    #[test]
+    fn utterances_marks_paired_repeat_consumed_by_strong_confirmation() {
+        let mut u = Utterances::default();
+        assert_eq!(
+            u.check_repeat(UtteranceSource::AppServer, "user", "zebra azul."),
+            (false, false)
+        );
+        u.mark_last_consumed_by_strong();
+        // Paired WebRTC duplicate arrives without punctuation and must report consumed_by_strong.
+        assert_eq!(
+            u.check_repeat(UtteranceSource::DataChannel, "user", "zebra azul"),
+            (true, true)
+        );
+        // A later deliberate utterance of the same words is treated as fresh.
+        assert_eq!(
+            u.check_repeat(UtteranceSource::AppServer, "user", "zebra azul"),
+            (false, false)
+        );
     }
 }

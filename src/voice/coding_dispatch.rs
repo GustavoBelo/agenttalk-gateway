@@ -96,6 +96,10 @@ pub fn to_hex(bytes: &[u8]) -> String {
     })
 }
 
+pub(crate) fn parse_phrase_digest(hex: Option<&str>) -> Option<[u8; 32]> {
+    from_hex32(hex?)
+}
+
 fn from_hex32(hex: &str) -> Option<[u8; 32]> {
     if hex.len() != 64 || !hex.is_ascii() {
         return None;

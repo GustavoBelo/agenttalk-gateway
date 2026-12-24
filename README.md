@@ -212,6 +212,15 @@ speech-to-text must be able to spell them back the same way each time. Webhook
 payloads: `{ event, dispatch_id, project, title, prompt, subject, mode, issued_at }`.
 Verify the signature over the raw body and reject stale `issued_at` values.
 
+### Action confirmations (ordinary and strong)
+
+Backend approval requests (`approval.request` SSE events) pause the turn until
+the human answers by voice, chat text, or tapping Confirm in the PWA. Descriptions
+starting with `[strong] ` mark grave actions (the prefix is stripped before reaching
+the model or UI): on voice they require the spoken phrase configured in
+`[voice.coding_dispatch].magic_phrase_sha256` (parsed even when coding dispatch is
+off) or a web tap; in text chat only a logged-in cookie session may approve them.
+
 ## Wire Contract
 
 See [docs/gateway-contract.md](docs/gateway-contract.md) for the full HTTP/SSE

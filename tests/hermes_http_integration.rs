@@ -740,3 +740,42 @@ async fn clean_done_after_backend_resolved_approval_does_not_post_deny() {
         "must not post deny after clean [DONE]"
     );
 }
+
+#[tokio::test]
+async fn strong_prefix_is_stripped_only_at_position_zero() {
+    for (raw, want_strong, want_desc) in [
+        ("[strong] Destrancar porta", true, "Destrancar porta"),
+        (
+            "apagar arquivo [strong] nota.txt",
+            false,
+            "apagar arquivo [strong] nota.txt",
+        ),
+        ("apagar arquivo nota.txt", false, "apagar arquivo nota.txt"),
+    ] {
+        let event = serde_json::json!({
+            "event": "approval.request",
+            "run_id": "chatcmpl-strong",
+            "request_id": "req-s",
+            "execution_generation": 1,
+            "description": raw
+        });
+        let (base, _post_rx) = spawn_approval_server(event, "200 OK", "Ok.").await;
+        let adapter = HermesAdapter::new(http_agent(base));
+        let (confirm_tx, mut confirm_rx) = mpsc::channel(4);
+        let mut req = turn(10.0);
+        req.confirm = Some(confirm_tx);
+
+        let handle = tokio::spawn(async move {
+            adapter
+                .run_turn(req, CancellationToken::new(), None)
+                .await
+                .expect("turn")
+        });
+
+        let c = confirm_rx.recv().await.unwrap();
+        assert_eq!(c.strong, want_strong, "{raw}");
+        assert_eq!(c.description, want_desc, "{raw}");
+        c.reply.send(true).unwrap();
+        let _ = handle.await.unwrap();
+    }
+}
