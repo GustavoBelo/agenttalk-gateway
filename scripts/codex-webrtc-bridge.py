@@ -33,6 +33,7 @@ import asyncio
 import base64
 import collections
 import fractions
+import itertools
 import json
 import sys
 import time
@@ -64,17 +65,22 @@ class MicBacklog:
     MAX_FRAMES = 1500  # 30 s
     TARGET_FRAMES = 10  # 200 ms: normal jitter, nothing to catch up on
     PAUSE_FRAMES = 10  # keep 200 ms of each pause so words and turns stay apart
-    QUIET_RATIO = 0.2  # of the loudest recent speech; follows the microphone's own noise level
-    QUIET_FLOOR = 60.0
-    # With background noise there may be no pauses to shorten. Being seconds late for the whole
+    ONSET_FRAMES = 5  # and the 100 ms before speech, where soft consonants are
+    # A pause is told by the background noise, not by the loudest sound: measured against a bump
+    # on the microphone or a louder person, soft speech would pass for silence and be dropped.
+    NOISE_PERCENTILE = 10
+    NOISE_MARGIN = 2.0
+    MIN_CONTRAST = 4.0  # below this the sound is steady: all noise or all speech, so keep it
+    QUIET_FLOOR = 30.0  # for microphones that send digital silence
+    # With changing noise there may be no pauses to shorten. Being seconds late for the whole
     # call is worse than losing the oldest audio, so after 10 s only the last 2 s are kept.
     LATE_FRAMES = 100
     LATE_LIMIT = 500
 
     def __init__(self) -> None:
         self._frames: Deque[tuple[np.ndarray, float]] = collections.deque(maxlen=self.MAX_FRAMES)
+        self._levels: Deque[float] = collections.deque(maxlen=self.MAX_FRAMES)
         self._partial = np.zeros(0, dtype=np.int16)
-        self._loudest = 0.0
         self._pause = 0
         self._late = 0
 
@@ -84,23 +90,33 @@ class MicBacklog:
         self._partial = data[whole:]
         for frame in data[:whole].reshape(-1, WEBRTC_FRAME_SAMPLES):
             level = float(np.sqrt(np.mean(frame.astype(np.float32) ** 2)))
-            self._loudest = max(level, self._loudest * 0.999)
+            self._levels.append(level)
             self._frames.append((frame, level))
+
+    def _quiet_level(self) -> float:
+        noise = float(np.percentile(self._levels, self.NOISE_PERCENTILE))
+        if max(self._levels) < noise * self.MIN_CONTRAST:
+            return self.QUIET_FLOOR
+        return max(self.QUIET_FLOOR, noise * self.NOISE_MARGIN)
 
     def pop(self) -> np.ndarray | None:
         self._late = self._late + 1 if len(self._frames) > self.LATE_FRAMES else 0
         if self._late > self.LATE_LIMIT:
             while len(self._frames) > self.LATE_FRAMES:
                 self._frames.popleft()
-        while self._frames:
+        if not self._frames:
+            return None
+        if len(self._frames) <= self.TARGET_FRAMES:
+            self._pause = 0
+            return self._frames.popleft()[0]
+        quiet = self._quiet_level()
+        while True:
             frame, level = self._frames.popleft()
-            if level >= max(self.QUIET_FLOOR, self._loudest * self.QUIET_RATIO):
-                self._pause = 0
-                return frame
-            self._pause += 1
+            self._pause = self._pause + 1 if level <= quiet else 0
             if self._pause <= self.PAUSE_FRAMES or len(self._frames) < self.TARGET_FRAMES:
                 return frame
-        return None
+            if any(ahead > quiet for _, ahead in itertools.islice(self._frames, self.ONSET_FRAMES)):
+                return frame
 
 
 class PcmInputAudioTrack(MediaStreamTrack):

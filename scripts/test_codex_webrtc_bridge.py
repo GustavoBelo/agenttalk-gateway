@@ -47,7 +47,8 @@ class MicBacklogTests(unittest.TestCase):
         backlog.push(audio(NOISE, 150))
         sent = drain(backlog)
         self.assertEqual(sent.count(SPEECH), 200)
-        self.assertLessEqual(sent.count(NOISE), 2 * backlog.PAUSE_FRAMES + 1)
+        shortened = 2 * backlog.PAUSE_FRAMES + backlog.ONSET_FRAMES + 1
+        self.assertLessEqual(sent.count(NOISE), shortened)
 
     def test_pauses_between_words_survive_the_catch_up(self):
         backlog = bridge.MicBacklog()
@@ -55,6 +56,29 @@ class MicBacklogTests(unittest.TestCase):
             backlog.push(audio(SPEECH, 20))
             backlog.push(audio(NOISE, 8))
         self.assertEqual(drain(backlog)[:56], ([SPEECH] * 20 + [NOISE] * 8) * 2)
+
+    def test_soft_speech_after_a_loud_sound_is_kept(self):
+        soft = 600
+        for loud in (20000, SPEECH):  # a bump on the microphone, someone speaking louder
+            backlog = bridge.MicBacklog()
+            backlog.push(audio(NOISE, 60))
+            backlog.push(audio(loud, 10))
+            backlog.push(audio(NOISE, 30))
+            backlog.push(audio(soft, 150))
+            self.assertEqual(drain(backlog).count(soft), 150)
+
+    def test_a_quiet_microphone_is_kept(self):
+        backlog = bridge.MicBacklog()
+        backlog.push(audio(0, 60))
+        backlog.push(audio(50, 100))
+        self.assertEqual(drain(backlog, live=0).count(50), 100)
+
+    def test_the_soft_start_of_a_word_is_kept(self):
+        backlog = bridge.MicBacklog()
+        backlog.push(audio(NOISE, 100))
+        backlog.push(audio(NOISE + 100, backlog.ONSET_FRAMES))
+        backlog.push(audio(SPEECH, 50))
+        self.assertEqual(drain(backlog).count(NOISE + 100), backlog.ONSET_FRAMES)
 
     def test_steady_audio_is_untouched(self):
         backlog = bridge.MicBacklog()
