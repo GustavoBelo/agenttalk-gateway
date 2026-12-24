@@ -24,6 +24,7 @@ use crate::policy::Sensitivity;
 
 const REMOTE_PATH_PREFIX: &str =
     r#"export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; "#;
+const APPROVAL_POST_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct HermesAdapter {
     config: AgentConfig,
@@ -474,12 +475,12 @@ impl Drop for UnansweredApprovals {
     }
 }
 
-/// Posts the decision and returns the `request_id` it settled.
+/// Posts the decision to Hermes with a bounded timeout so a hung backend cannot leak a task.
 async fn post_approval(
     ctx: ApprovalPostContext,
     meta: ApprovalMeta,
     approved: bool,
-) -> Result<String, AdapterError> {
+) -> Result<(), AdapterError> {
     let url = format!(
         "{}{}/v1/runs/{}/approval",
         ctx.base_url, ctx.prefix, meta.run_id
@@ -494,7 +495,7 @@ async fn post_approval(
         json!(if approved { "once" } else { "deny" }),
     );
 
-    let mut req = ctx.http.post(&url);
+    let mut req = ctx.http.post(&url).timeout(APPROVAL_POST_TIMEOUT);
     if !ctx.api_key.is_empty() {
         req = req.bearer_auth(&ctx.api_key);
     }
@@ -509,7 +510,7 @@ async fn post_approval(
             resp.status()
         )));
     }
-    Ok(meta.request_id)
+    Ok(())
 }
 
 fn parse_approval_request(data: &str) -> Result<(ApprovalMeta, String), AdapterError> {
@@ -584,13 +585,25 @@ async fn read_streamed_reply(
     cancel: &CancellationToken,
 ) -> Result<Option<String>, AdapterError> {
     type WaitingFut = Pin<Box<dyn Future<Output = (ApprovalMeta, bool)> + Send>>;
-    type PostingFut = Pin<Box<dyn Future<Output = Result<String, AdapterError>> + Send>>;
+    type PostingHandle = tokio::task::JoinHandle<(bool, Result<(), AdapterError>)>;
 
     let mut waiting_replies: FuturesUnordered<WaitingFut> = FuturesUnordered::new();
-    let mut posting_replies: FuturesUnordered<PostingFut> = FuturesUnordered::new();
+    let mut posting_replies: FuturesUnordered<PostingHandle> = FuturesUnordered::new();
     let mut unanswered = UnansweredApprovals {
         ctx: approval_ctx.clone(),
         open: Vec::new(),
+    };
+    // Once a decision is made, detach the POST into its own task and remove it from `open` so a
+    // stream cancel cannot drop the POST or race a contradictory deny from `Drop`.
+    let spawn_post = |unanswered: &mut UnansweredApprovals,
+                      posting_replies: &mut FuturesUnordered<PostingHandle>,
+                      ctx: ApprovalPostContext,
+                      meta: ApprovalMeta,
+                      approved: bool| {
+        unanswered.open.retain(|m| m.request_id != meta.request_id);
+        posting_replies.push(tokio::spawn(async move {
+            (approved, post_approval(ctx, meta, approved).await)
+        }));
     };
     let mut timer_started: Option<Instant> = None;
 
@@ -620,13 +633,15 @@ async fn read_streamed_reply(
                     )));
                 }
                 Some((meta, approved)) = waiting_replies.next(), if !waiting_replies.is_empty() => {
-                    let ctx = approval_ctx.clone();
-                    posting_replies.push(Box::pin(post_approval(ctx, meta, approved)));
+                    spawn_post(&mut unanswered, &mut posting_replies, approval_ctx.clone(), meta, approved);
                     continue 'read;
                 }
-                Some(post_res) = posting_replies.next(), if !posting_replies.is_empty() => {
-                    let settled = post_res?;
-                    unanswered.open.retain(|m| m.request_id != settled);
+                Some(join_res) = posting_replies.next(), if !posting_replies.is_empty() => {
+                    let (approved, post_res) = join_res
+                        .map_err(|e| AdapterError(format!("Hermes approval POST task failed: {e}")))?;
+                    if let Err(err) = post_res && approved {
+                        return Err(err);
+                    }
                     continue 'read;
                 }
                 chunk_res = resp.chunk() => {
@@ -666,8 +681,8 @@ async fn read_streamed_reply(
             if event.as_deref() == Some("approval.request") {
                 text.clear();
                 let (meta, description) = parse_approval_request(data)?;
-                unanswered.open.push(meta.clone());
                 if let Some(tx) = confirm_tx.clone() {
+                    unanswered.open.push(meta.clone());
                     if let Some(started) = timer_started.take() {
                         remaining_budget = remaining_budget.saturating_sub(started.elapsed());
                     }
@@ -688,8 +703,13 @@ async fn read_streamed_reply(
                         (meta, approved)
                     }));
                 } else {
-                    let ctx = approval_ctx.clone();
-                    posting_replies.push(Box::pin(post_approval(ctx, meta, false)));
+                    spawn_post(
+                        &mut unanswered,
+                        &mut posting_replies,
+                        approval_ctx.clone(),
+                        meta,
+                        false,
+                    );
                 }
                 continue;
             }
@@ -698,6 +718,7 @@ async fn read_streamed_reply(
             }
             if data == "[DONE]" {
                 finished = true;
+                unanswered.open.clear();
                 break 'read;
             }
             let Ok(frame) = serde_json::from_str::<Value>(data) else {
@@ -745,9 +766,12 @@ async fn read_streamed_reply(
                     )));
                 }
                 res = posting_replies.next() => {
-                    if let Some(res) = res {
-                        let settled = res?;
-                        unanswered.open.retain(|m| m.request_id != settled);
+                    if let Some(join_res) = res {
+                        let (approved, post_res) = join_res
+                            .map_err(|e| AdapterError(format!("Hermes approval POST task failed: {e}")))?;
+                        if let Err(err) = post_res && approved {
+                            return Err(err);
+                        }
                     }
                 }
             }
@@ -760,6 +784,7 @@ async fn read_streamed_reply(
             "Hermes stream ended before the reply was complete.".into(),
         ));
     }
+    unanswered.open.clear();
     Ok(Some(text.trim().to_string()))
 }
 

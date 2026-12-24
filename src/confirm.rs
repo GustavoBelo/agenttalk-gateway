@@ -21,7 +21,7 @@ use crate::adapters::{
     AdapterError, AgentAdapter, ConfirmRequest, TurnEvent, TurnRequest, TurnResult,
 };
 use crate::policy::Sensitivity;
-use crate::server::GatewayState;
+use crate::server::{GatewayState, TurnGuard};
 use crate::store::TurnInsert;
 use crate::voice::LiveServerEvent;
 use crate::voice::coding_dispatch::normalize_phrase;
@@ -42,6 +42,7 @@ pub const VOICE_SPEECH_WAIT: Duration = Duration::from_millis(2500);
 pub const VOICE_DONE_GRACE: Duration = Duration::from_millis(2000);
 
 const MAX_RESOLVED_HISTORY: usize = 32;
+const MAX_IDLE_SESSIONS: usize = 256;
 
 /// Injectable timing knobs so tests can verify expiry and waits without real sleeps.
 #[derive(Debug, Clone, Copy)]
@@ -90,20 +91,94 @@ pub enum TapError {
 
 /// Parses a user's natural-language reply to a confirmation question.
 ///
-/// Refusal always wins over yes. Everything else must be recognisably an answer: it opens with an
-/// explicit yes, or it is made up only of go-ahead words. A looser match would let an unrelated
-/// request ("manda uma mensagem...") or the question echoed back by a loudspeaker ("confirma
-/// apagar...") approve an irreversible action, while a missed yes only costs one more question.
-pub fn parse_answer(text: &str) -> Option<bool> {
+/// Refusal always wins over yes. A yes must consist exclusively of allowed words (lead-ins stripped
+/// from the front only). After an explicit yes ("sim", "confirmo", ...), words occurring in the
+/// pending `description` plus generic object words are also allowed so replies like
+/// "sim, pode apagar o evento da Alice" work when `description` names Alice, while caveats,
+/// delays, or unrelated continuations never approve.
+pub fn parse_answer(text: &str, description: &str) -> Option<bool> {
     const REFUSAL_WORDS: &[&str] = &[
-        "nao", "cancela", "cancelar", "negativo", "pare", "espera", "esperar", "no", "cancel",
-        "stop", "dont",
+        "nao",
+        "cancela",
+        "cancelar",
+        "negativo",
+        "pare",
+        "espera",
+        "esperar",
+        "nem",
+        "nunca",
+        "jamais",
+        "esquece",
+        "esqueca",
+        "desisto",
+        "desisti",
+        "desiste",
+        "aborta",
+        "abortar",
+        "pera",
+        "perai",
+        "calma",
+        "segura",
+        "aguarda",
+        "aguarde",
+        "recuso",
+        "nego",
+        "no",
+        "cancel",
+        "stop",
+        "dont",
+        "not",
+        "wait",
+        "never",
+        "nevermind",
+        "nope",
+        "nah",
+        "abort",
+        "deny",
+        "reject",
     ];
-    const REFUSAL_PHRASES: &[&[&str]] = &[&["deixa", "pra", "la"], &["deixa", "quieto"]];
+    const REFUSAL_PHRASES: &[&[&str]] = &[
+        &["deixa", "pra", "la"],
+        &["deixa", "quieto"],
+        &["de", "jeito", "nenhum"],
+        &["de", "forma", "alguma"],
+        &["de", "maneira", "nenhuma"],
+        &["para", "tudo"],
+        &["para", "com", "isso"],
+        &["para", "ai"],
+        &["mudei", "de", "ideia"],
+        &["hold", "on"],
+        &["never", "mind"],
+        &["do", "not"],
+        &["changed", "my", "mind"],
+    ];
     const AMBIGUOUS_WORDS: &[&str] = &[
-        "que", "qual", "quem", "como", "quando", "onde", "mas", "se", "but", "if",
+        "que",
+        "qual",
+        "quem",
+        "como",
+        "quando",
+        "onde",
+        "mas",
+        "se",
+        "porem",
+        "todavia",
+        "contudo",
+        "entretanto",
+        "menos",
+        "exceto",
+        "but",
+        "if",
+        "what",
+        "which",
+        "who",
+        "how",
+        "when",
+        "where",
+        "why",
+        "except",
+        "unless",
     ];
-    /// May open a longer sentence.
     const EXPLICIT_YES: &[&str] = &[
         "sim",
         "confirmo",
@@ -112,9 +187,9 @@ pub fn parse_answer(text: &str) -> Option<bool> {
         "autorizado",
         "yes",
     ];
-    /// Count only when nothing outside `GO_AHEAD_FILLERS` is said with them.
-    const GO_AHEAD: &[&str] = &["pode", "claro", "manda", "confirm", "sure"];
-    const GO_AHEAD_PHRASES: &[&[&str]] = &[&["isso", "mesmo"], &["go", "ahead"]];
+    const GO_AHEAD: &[&str] = &[
+        "pode", "claro", "manda", "confirm", "sure", "beleza", "fechou", "yeah", "yep", "approve",
+    ];
     const GO_AHEAD_FILLERS: &[&str] = &[
         "isso",
         "mesmo",
@@ -139,12 +214,75 @@ pub fn parse_answer(text: &str) -> Option<bool> {
         "mandar",
         "compartilhar",
         "abrir",
+        "send",
+        "delete",
+        "open",
+        "share",
+        "do",
+    ];
+    const OBJECT_WORDS: &[&str] = &[
+        "o",
+        "a",
+        "os",
+        "as",
+        "esse",
+        "essa",
+        "isso",
+        "ele",
+        "ela",
+        "evento",
+        "compromisso",
+        "arquivo",
+        "mensagem",
+        "email",
+        "da",
+        "do",
+        "de",
+        "para",
+        "pra",
+        "na",
+        "nos",
+        "nas",
+        "it",
+        "the",
+        "this",
+        "that",
+        "event",
+        "file",
+        "message",
+        "to",
+        "for",
+        "him",
+        "her",
+        "them",
+    ];
+    const EXACT_YES_PHRASES: &[&[&str]] = &[
+        &["isso", "mesmo"],
+        &["isso", "ai"],
+        &["com", "certeza"],
+        &["pode", "ser"],
+        &["manda", "ver"],
+        &["vai", "la"],
+        &["vai", "em", "frente"],
+        &["go", "ahead"],
     ];
     const LEAD_INS: &[&str] = &["emily", "ah", "ok", "okay", "ta", "entao", "bom", "certo"];
+    const SOFT_LEAD_INS: &[&str] = &["emily", "ah", "entao"];
+    const TRAILING_POLITE: &[&[&str]] = &[
+        &["por", "favor"],
+        &["please"],
+        &["agora"],
+        &["sim"],
+        &["yes"],
+    ];
 
     let normalized = normalize_phrase(text);
-    let mut words: Vec<&str> = normalized.split_whitespace().collect();
-    if words.iter().any(|w| REFUSAL_WORDS.contains(w))
+    let words: Vec<&str> = normalized.split_whitespace().collect();
+    if words.is_empty() {
+        return None;
+    }
+    if words.as_slice() == ["para"]
+        || words.iter().any(|w| REFUSAL_WORDS.contains(w))
         || REFUSAL_PHRASES
             .iter()
             .any(|phrase| contains_phrase(&words, phrase))
@@ -152,24 +290,68 @@ pub fn parse_answer(text: &str) -> Option<bool> {
         return Some(false);
     }
 
-    if text.contains('?') || words.len() > 8 || words.iter().any(|w| AMBIGUOUS_WORDS.contains(w)) {
+    if text.contains('?')
+        || words.len() > 8
+        || words.iter().any(|w| AMBIGUOUS_WORDS.contains(w))
+        || contains_phrase(&words, &["ta", "claro"])
+    {
         return None;
     }
 
-    words.retain(|w| !LEAD_INS.contains(w));
-    let first = words.first()?;
-    if EXPLICIT_YES.contains(first) || words.as_slice() == ["isso"] {
+    // Check "tá bom" before LEAD_INS stripping removes "ta" and "bom".
+    let soft = strip_leading(&words, SOFT_LEAD_INS);
+    if matches_phrase_with_tail(soft, &["ta", "bom"], TRAILING_POLITE) {
+        return Some(true);
+    }
+    if strip_leading(&words, &["emily"]) == ["isso"] {
         return Some(true);
     }
 
-    let only_go_ahead = words
+    let rest = strip_leading(&words, LEAD_INS);
+    let first = *rest.first()?;
+    if EXACT_YES_PHRASES
+        .iter()
+        .any(|phrase| matches_phrase_with_tail(rest, phrase, TRAILING_POLITE))
+    {
+        return Some(true);
+    }
+
+    if EXPLICIT_YES.contains(&first) {
+        let desc_norm = normalize_phrase(description);
+        let desc_words: Vec<&str> = desc_norm.split_whitespace().collect();
+        let all_allowed = rest[1..].iter().all(|w| {
+            EXPLICIT_YES.contains(w)
+                || GO_AHEAD.contains(w)
+                || GO_AHEAD_FILLERS.contains(w)
+                || OBJECT_WORDS.contains(w)
+                || desc_words.contains(w)
+        });
+        return all_allowed.then_some(true);
+    }
+
+    let only_go_ahead = rest
         .iter()
         .all(|w| GO_AHEAD.contains(w) || GO_AHEAD_FILLERS.contains(w) || EXPLICIT_YES.contains(w));
-    let has_go_ahead = words.iter().any(|w| GO_AHEAD.contains(w))
-        || GO_AHEAD_PHRASES
-            .iter()
-            .any(|phrase| contains_phrase(&words, phrase));
+    let has_go_ahead = rest.iter().any(|w| GO_AHEAD.contains(w));
     (only_go_ahead && has_go_ahead).then_some(true)
+}
+
+fn strip_leading<'a>(words: &'a [&'a str], lead_ins: &[&str]) -> &'a [&'a str] {
+    let skip = words.iter().take_while(|w| lead_ins.contains(w)).count();
+    &words[skip..]
+}
+
+fn matches_phrase_with_tail(words: &[&str], phrase: &[&str], tails: &[&[&str]]) -> bool {
+    let Some(mut rest) = words.strip_prefix(phrase) else {
+        return false;
+    };
+    while !rest.is_empty() {
+        let Some(next) = tails.iter().find_map(|t| rest.strip_prefix(*t)) else {
+            return false;
+        };
+        rest = next;
+    }
+    true
 }
 
 fn contains_phrase(words: &[&str], phrase: &[&str]) -> bool {
@@ -207,6 +389,7 @@ pub struct TurnMeta {
     pub user_text: String,
     pub sensitivity: Sensitivity,
     pub started: Instant,
+    pub caller_is_web: bool,
     pub voice_documents: Option<TurnDocuments>,
     pub voice_format: Option<VoiceReplyFormat>,
 }
@@ -300,9 +483,46 @@ struct RunState {
     collector_waiting: bool,
 }
 
+impl RunState {
+    /// Transitions an expired pending approval to denied/timeout so late decisions cannot approve it.
+    fn expire_if_due(&mut self) -> Option<String> {
+        if let RunPhase::WaitingForUser(ref p) = self.phase
+            && TokioInstant::now() >= p.expires_at
+        {
+            let prev = std::mem::replace(
+                &mut self.phase,
+                RunPhase::Running {
+                    last_id: String::new(),
+                    approved: false,
+                    by: ResolveBy::Timeout,
+                },
+            );
+            let id = if let RunPhase::WaitingForUser(mut pending) = prev {
+                let id = pending.id.clone();
+                pending.send_decision(false);
+                self.phase = RunPhase::Running {
+                    last_id: id.clone(),
+                    approved: false,
+                    by: ResolveBy::Timeout,
+                };
+                Some(id)
+            } else {
+                None
+            };
+            while let Some(queued) = self.queued.pop_front() {
+                let _ = queued.reply.send(false);
+            }
+            id
+        } else {
+            None
+        }
+    }
+}
+
 struct ActiveRun {
     turn_id: String,
     sensitivity: Sensitivity,
+    origin_is_web: bool,
     run_cancel: CancellationToken,
     state: Mutex<RunState>,
     notify: Notify,
@@ -312,12 +532,14 @@ impl ActiveRun {
     fn new(
         turn_id: String,
         sensitivity: Sensitivity,
+        origin_is_web: bool,
         run_cancel: CancellationToken,
         first: PendingApproval,
     ) -> Self {
         Self {
             turn_id,
             sensitivity,
+            origin_is_web,
             run_cancel,
             state: Mutex::new(RunState {
                 phase: RunPhase::WaitingForUser(first),
@@ -410,50 +632,60 @@ impl ConfirmRegistry {
         generation
     }
 
-    /// Detaches the voice bridge and denies any confirmation still waiting for user input.
+    /// Detaches the voice bridge and denies and cancels any confirmation still waiting for user input.
     pub fn end_live(&self, session_id: &str, generation: u64) {
-        let mut sessions = self.sessions.lock().expect("confirm sessions");
-        let Some(slot) = sessions.get_mut(session_id) else {
-            return;
-        };
-        if slot.live.as_ref().is_none_or(|(g, _)| *g != generation) {
-            return;
-        }
-        slot.live = None;
-        let active = slot.active.clone();
-        if let Some(ref run) = active {
-            let mut rs = run.state.lock().expect("run state");
-            if matches!(rs.phase, RunPhase::WaitingForUser(_)) {
-                let prev = std::mem::replace(
-                    &mut rs.phase,
-                    RunPhase::Running {
-                        last_id: String::new(),
-                        approved: false,
-                        by: ResolveBy::Timeout,
-                    },
-                );
-                if let RunPhase::WaitingForUser(mut p) = prev {
-                    let id = p.id.clone();
-                    p.send_decision(false);
-                    slot.record_resolved(id.clone());
-                    rs.phase = RunPhase::Running {
-                        last_id: id,
-                        approved: false,
-                        by: ResolveBy::Timeout,
-                    };
-                }
-                while let Some(queued) = rs.queued.pop_front() {
-                    let _ = queued.reply.send(false);
-                }
-                slot.active = None;
-                drop(rs);
-                run.notify.notify_waiters();
+        let mut to_cancel: Option<Arc<ActiveRun>> = None;
+        {
+            let mut sessions = self.sessions.lock().expect("confirm sessions");
+            let Some(slot) = sessions.get_mut(session_id) else {
+                return;
+            };
+            if slot.live.as_ref().is_none_or(|(g, _)| *g != generation) {
+                return;
             }
+            slot.live = None;
+            if let Some(run) = slot.active.clone() {
+                let mut rs = run.state.lock().expect("run state");
+                if matches!(rs.phase, RunPhase::WaitingForUser(_)) {
+                    let prev = std::mem::replace(
+                        &mut rs.phase,
+                        RunPhase::Running {
+                            last_id: String::new(),
+                            approved: false,
+                            by: ResolveBy::Timeout,
+                        },
+                    );
+                    if let RunPhase::WaitingForUser(mut p) = prev {
+                        let id = p.id.clone();
+                        p.send_decision(false);
+                        slot.record_resolved(id.clone());
+                        rs.phase = RunPhase::Running {
+                            last_id: id,
+                            approved: false,
+                            by: ResolveBy::Timeout,
+                        };
+                    }
+                    while let Some(queued) = rs.queued.pop_front() {
+                        let _ = queued.reply.send(false);
+                    }
+                    slot.active = None;
+                    drop(rs);
+                    to_cancel = Some(run);
+                }
+            }
+            if slot.is_empty() {
+                sessions.remove(session_id);
+            }
+        }
+        if let Some(run) = to_cancel {
+            // Cancel the backend stream so Hermes cannot emit follow-up approvals into a detached run.
+            run.run_cancel.cancel();
+            run.notify.notify_waiters();
         }
     }
 
-    /// Cancels and denies any active confirmation run on `session_id` (session closed or an explicit
-    /// interrupt) and returns its turn id.
+    /// Cancels and denies any active confirmation run on `session_id` (an explicit interrupt) and
+    /// returns its turn id, keeping the session's live channel and resolved-id history intact.
     pub fn cancel_session(&self, session_id: &str) -> Option<String> {
         let run = {
             let mut sessions = self.sessions.lock().expect("confirm sessions");
@@ -464,6 +696,21 @@ impl ConfirmRegistry {
         let run = run?;
         self.deny_and_cancel_run(session_id, &run, ResolveBy::Superseded, true);
         Some(run.turn_id.clone())
+    }
+
+    /// Cancels any active confirmation and removes the closed session's slot so memory stays bounded.
+    pub fn close_session(&self, session_id: &str) {
+        let run = {
+            let mut sessions = self.sessions.lock().expect("confirm sessions");
+            sessions
+                .remove(session_id)
+                .and_then(|mut slot| slot.active.take())
+        };
+        if let Some(run) = run {
+            self.deny_and_cancel_run(session_id, &run, ResolveBy::Superseded, false);
+            let mut sessions = self.sessions.lock().expect("confirm sessions");
+            sessions.remove(session_id);
+        }
     }
 
     /// Turn id of the confirmation run still open on `session_id`.
@@ -544,24 +791,28 @@ impl ConfirmRegistry {
         if trimmed.is_empty() {
             return;
         }
-        let active = {
-            let sessions = self.sessions.lock().expect("confirm sessions");
-            sessions.get(session_id).and_then(|s| s.active.clone())
-        };
-        let Some(run) = active else {
+        let Some(run) = self.get_active(session_id) else {
             return;
         };
-        let mut rs = run.state.lock().expect("run state");
-        if let RunPhase::WaitingForUser(ref mut p) = rs.phase {
-            if !p.asked {
-                return;
-            }
-            if p.partial_text.as_deref() != Some(trimmed) {
+        let mut expired_id = None;
+        let mut updated = false;
+        {
+            let mut rs = run.state.lock().expect("run state");
+            if let Some(id) = rs.expire_if_due() {
+                expired_id = Some(id);
+            } else if let RunPhase::WaitingForUser(ref mut p) = rs.phase
+                && p.asked
+                && p.partial_text.as_deref() != Some(trimmed)
+            {
                 p.partial_text = Some(trimmed.to_string());
                 p.partial_updated_at = Some(TokioInstant::now());
-                drop(rs);
-                run.notify.notify_waiters();
+                updated = true;
             }
+        }
+        if let Some(id) = expired_id {
+            self.finish_expired(session_id, &run, id);
+        } else if updated {
+            run.notify.notify_waiters();
         }
     }
 
@@ -572,54 +823,60 @@ impl ConfirmRegistry {
         if trimmed.is_empty() {
             return;
         }
-        let active = {
-            let sessions = self.sessions.lock().expect("confirm sessions");
-            sessions.get(session_id).and_then(|s| s.active.clone())
-        };
-        let Some(run) = active else {
+        let Some(run) = self.get_active(session_id) else {
             return;
         };
 
+        let mut expired_id = None;
         let resolved = {
             let mut rs = run.state.lock().expect("run state");
-            let RunPhase::WaitingForUser(ref mut p) = rs.phase else {
-                return;
-            };
-            if !p.asked {
-                return;
-            }
-            p.partial_text = None;
-            p.partial_updated_at = None;
-            match parse_answer(trimmed) {
-                Some(approved) => {
-                    let prev = std::mem::replace(
-                        &mut rs.phase,
-                        RunPhase::Running {
-                            last_id: String::new(),
-                            approved,
-                            by: ResolveBy::Voice,
-                        },
-                    );
-                    if let RunPhase::WaitingForUser(mut pending) = prev {
-                        let id = pending.id.clone();
-                        pending.send_decision(approved);
-                        rs.phase = RunPhase::Running {
-                            last_id: id.clone(),
-                            approved,
-                            by: ResolveBy::Voice,
-                        };
-                        Some((id, approved))
-                    } else {
+            if let Some(id) = rs.expire_if_due() {
+                expired_id = Some(id);
+                None
+            } else {
+                let RunPhase::WaitingForUser(ref mut p) = rs.phase else {
+                    return;
+                };
+                if !p.asked {
+                    return;
+                }
+                p.partial_text = None;
+                p.partial_updated_at = None;
+                match parse_answer(trimmed, &p.description) {
+                    Some(approved) => {
+                        let prev = std::mem::replace(
+                            &mut rs.phase,
+                            RunPhase::Running {
+                                last_id: String::new(),
+                                approved,
+                                by: ResolveBy::Voice,
+                            },
+                        );
+                        if let RunPhase::WaitingForUser(mut pending) = prev {
+                            let id = pending.id.clone();
+                            pending.send_decision(approved);
+                            rs.phase = RunPhase::Running {
+                                last_id: id.clone(),
+                                approved,
+                                by: ResolveBy::Voice,
+                            };
+                            Some((id, approved))
+                        } else {
+                            None
+                        }
+                    }
+                    None => {
+                        p.undecided_final = Some(trimmed.to_string());
                         None
                     }
-                }
-                None => {
-                    p.undecided_final = Some(trimmed.to_string());
-                    None
                 }
             }
         };
 
+        if let Some(id) = expired_id {
+            self.finish_expired(session_id, &run, id);
+            return;
+        }
         if let Some((id, approved)) = resolved {
             self.record_resolved_id(session_id, id.clone());
             self.emit_resolved(session_id, &id, approved, ResolveBy::Voice);
@@ -644,9 +901,13 @@ impl ConfirmRegistry {
         };
 
         if let Some(ref run) = run {
+            let mut expired_id = None;
             let matched = {
                 let mut rs = run.state.lock().expect("run state");
-                if let RunPhase::WaitingForUser(ref p) = rs.phase
+                if let Some(exp) = rs.expire_if_due() {
+                    expired_id = Some(exp);
+                    false
+                } else if let RunPhase::WaitingForUser(ref p) = rs.phase
                     && p.id == id
                 {
                     let prev = std::mem::replace(
@@ -665,6 +926,12 @@ impl ConfirmRegistry {
                     false
                 }
             };
+            if let Some(exp) = expired_id {
+                self.finish_expired(session_id, run, exp.clone());
+                if exp == id {
+                    return Err(TapError::AlreadyDecided);
+                }
+            }
             if matched {
                 self.record_resolved_id(session_id, id.to_string());
                 self.emit_resolved(session_id, id, approve, ResolveBy::Tap);
@@ -680,6 +947,18 @@ impl ConfirmRegistry {
         }
     }
 
+    fn has_live(&self, session_id: &str) -> bool {
+        let sessions = self.sessions.lock().expect("confirm sessions");
+        sessions.get(session_id).is_some_and(|s| s.live.is_some())
+    }
+
+    fn finish_expired(&self, session_id: &str, run: &Arc<ActiveRun>, id: String) {
+        self.record_resolved_id(session_id, id.clone());
+        self.emit_resolved(session_id, &id, false, ResolveBy::Timeout);
+        self.clear_active_if_same(session_id, run);
+        run.notify.notify_waiters();
+    }
+
     fn get_active(&self, session_id: &str) -> Option<Arc<ActiveRun>> {
         let sessions = self.sessions.lock().expect("confirm sessions");
         sessions.get(session_id).and_then(|s| s.active.clone())
@@ -687,6 +966,7 @@ impl ConfirmRegistry {
 
     fn set_active(&self, session_id: &str, run: Arc<ActiveRun>) {
         let mut sessions = self.sessions.lock().expect("confirm sessions");
+        prune_idle_sessions(&mut sessions);
         let slot = sessions.entry(session_id.to_string()).or_default();
         slot.active = Some(run);
     }
@@ -705,6 +985,7 @@ impl ConfirmRegistry {
 
     fn record_resolved_id(&self, session_id: &str, id: String) {
         let mut sessions = self.sessions.lock().expect("confirm sessions");
+        prune_idle_sessions(&mut sessions);
         sessions
             .entry(session_id.to_string())
             .or_default()
@@ -827,6 +1108,12 @@ impl ConfirmRegistry {
         events_tx: Option<mpsc::Sender<TurnEvent>>,
         meta: TurnMeta,
     ) -> StartTurnOutcome {
+        // Release `active_turns` even if the caller's future is dropped mid-select.
+        let mut turn_guard = TurnGuard::new(
+            Arc::clone(&state),
+            meta.session_id.clone(),
+            meta.turn_id.clone(),
+        );
         // Before any confirmation arrives, barge-in / client disconnect cancels the run as usual.
         if caller_cancel.is_cancelled() {
             run_cancel.cancel();
@@ -849,7 +1136,7 @@ impl ConfirmRegistry {
         let first_req = tokio::select! {
             join_res = &mut run_handle => {
                 cancel_link.abort();
-                state.release_turn(&meta.session_id, &meta.turn_id);
+                turn_guard.release();
                 let res = flatten_join(join_res);
                 return StartTurnOutcome::Finished(finalize_turn(&state, &meta, res));
             }
@@ -860,7 +1147,7 @@ impl ConfirmRegistry {
                         // Adapter dropped confirm_tx without asking for confirmation.
                         let join_res = run_handle.await;
                         cancel_link.abort();
-                        state.release_turn(&meta.session_id, &meta.turn_id);
+                        turn_guard.release();
                         let res = flatten_join(join_res);
                         return StartTurnOutcome::Finished(finalize_turn(&state, &meta, res));
                     }
@@ -870,19 +1157,23 @@ impl ConfirmRegistry {
 
         // Once confirmation is active, barge-in / toolCallCancellation must not cancel this run,
         // and the turn lock must be released so follow-up answers do not fail with Busy.
+        // Register the active confirmation before releasing `active_turns` so no concurrent turn
+        // can sneak into the gap and overwrite `slot.active`.
         cancel_link.abort();
-        state.release_turn(&meta.session_id, &meta.turn_id);
 
         let ttl = self.timing().ttl;
         let id = first_req.id.clone();
         let description = first_req.description.clone();
+        let origin_is_web = meta.caller_is_web || self.has_live(&meta.session_id);
         let run = Arc::new(ActiveRun::new(
             meta.turn_id.clone(),
             meta.sensitivity,
+            origin_is_web,
             run_cancel,
             PendingApproval::new(first_req, ttl),
         ));
         self.set_active(&meta.session_id, Arc::clone(&run));
+        turn_guard.release();
         self.emit_request(&meta.session_id, &id, &description, ttl);
 
         tokio::spawn(run_coordinator(state, run, run_handle, confirm_rx, meta));
@@ -912,6 +1203,8 @@ impl ConfirmRegistry {
 
             enum Step {
                 Supersede,
+                ProceedNewTurn,
+                WaitForTapFinish,
                 WaitUntil(TokioInstant),
                 WaitingPrompt(String),
                 Collect,
@@ -919,54 +1212,76 @@ impl ConfirmRegistry {
             }
 
             let mut resolved_event: Option<(String, bool)> = None;
+            let mut expired_id: Option<String> = None;
             let step = {
                 let mut rs = run.state.lock().expect("run state");
-                match &mut rs.phase {
-                    RunPhase::WaitingForUser(p) => {
-                        if p.undecided_final.is_some() {
-                            Step::Supersede
-                        } else if let (Some(partial), Some(updated_at)) =
-                            (p.partial_text.clone(), p.partial_updated_at)
-                        {
-                            let stable_at = updated_at + timing.partial_stable;
-                            if TokioInstant::now() >= stable_at {
-                                match parse_answer(&partial) {
-                                    Some(approved) => {
-                                        let prev = std::mem::replace(
-                                            &mut rs.phase,
-                                            RunPhase::Running {
-                                                last_id: String::new(),
-                                                approved,
-                                                by: ResolveBy::Voice,
-                                            },
-                                        );
-                                        if let RunPhase::WaitingForUser(mut pending) = prev {
-                                            let id = pending.id.clone();
-                                            pending.send_decision(approved);
-                                            rs.phase = RunPhase::Running {
-                                                last_id: id.clone(),
-                                                approved,
-                                                by: ResolveBy::Voice,
-                                            };
-                                            resolved_event = Some((id, approved));
+                if let Some(id) = rs.expire_if_due() {
+                    expired_id = Some(id);
+                    Step::Continue
+                } else {
+                    match &mut rs.phase {
+                        RunPhase::WaitingForUser(p) => {
+                            if !p.question_sent {
+                                // Never handed to the model yet (e.g. a newly promoted queued
+                                // approval): ask right away without burning `speech_wait`.
+                                Step::WaitingPrompt(p.description.clone())
+                            } else if p.undecided_final.is_some() {
+                                Step::Supersede
+                            } else if let (Some(partial), Some(updated_at)) =
+                                (p.partial_text.clone(), p.partial_updated_at)
+                            {
+                                let stable_at = updated_at + timing.partial_stable;
+                                if TokioInstant::now() >= stable_at {
+                                    match parse_answer(&partial, &p.description) {
+                                        Some(approved) => {
+                                            let prev = std::mem::replace(
+                                                &mut rs.phase,
+                                                RunPhase::Running {
+                                                    last_id: String::new(),
+                                                    approved,
+                                                    by: ResolveBy::Voice,
+                                                },
+                                            );
+                                            if let RunPhase::WaitingForUser(mut pending) = prev {
+                                                let id = pending.id.clone();
+                                                pending.send_decision(approved);
+                                                rs.phase = RunPhase::Running {
+                                                    last_id: id.clone(),
+                                                    approved,
+                                                    by: ResolveBy::Voice,
+                                                };
+                                                resolved_event = Some((id, approved));
+                                            }
+                                            Step::Continue
                                         }
-                                        Step::Continue
+                                        None => Step::Supersede,
                                     }
-                                    None => Step::Supersede,
+                                } else {
+                                    Step::WaitUntil(stable_at.min(p.expires_at))
                                 }
+                            } else if TokioInstant::now() >= speech_wait_deadline {
+                                Step::WaitingPrompt(p.description.clone())
                             } else {
-                                Step::WaitUntil(stable_at.min(p.expires_at))
+                                Step::WaitUntil(speech_wait_deadline.min(p.expires_at))
                             }
-                        } else if TokioInstant::now() >= speech_wait_deadline {
-                            Step::WaitingPrompt(p.description.clone())
-                        } else {
-                            Step::WaitUntil(speech_wait_deadline.min(p.expires_at))
                         }
+                        // A tapped run reports its outcome to the card via `confirm.done`; a new
+                        // spoken turn waits for it to finish so they do not run concurrently, then
+                        // proceeds as a fresh turn rather than swallowing the new request.
+                        RunPhase::Running {
+                            by: ResolveBy::Tap, ..
+                        } => Step::WaitForTapFinish,
+                        RunPhase::Finished {
+                            by: ResolveBy::Tap, ..
+                        } => Step::ProceedNewTurn,
+                        RunPhase::Running { .. } | RunPhase::Finished { .. } => Step::Collect,
                     }
-                    RunPhase::Running { .. } | RunPhase::Finished { .. } => Step::Collect,
                 }
             };
 
+            if let Some(id) = expired_id {
+                self.finish_expired(session_id, &run, id);
+            }
             if let Some((id, approved)) = resolved_event {
                 self.record_resolved_id(session_id, id.clone());
                 self.emit_resolved(session_id, &id, approved, ResolveBy::Voice);
@@ -975,6 +1290,20 @@ impl ConfirmRegistry {
 
             match step {
                 Step::Continue => continue,
+                Step::ProceedNewTurn => {
+                    self.clear_active_if_same(session_id, &run);
+                    return VoicePendingAction::ProceedNewTurn;
+                }
+                Step::WaitForTapFinish => {
+                    tokio::select! {
+                        _ = notified => {}
+                        _ = cancel.cancelled() => {
+                            return VoicePendingAction::Outcome(DelegationOutcome::Interrupted {
+                                turn_id: run.turn_id.clone(),
+                            });
+                        }
+                    }
+                }
                 Step::Supersede => {
                     self.deny_and_cancel_run(session_id, &run, ResolveBy::Superseded, true);
                     return VoicePendingAction::ProceedNewTurn;
@@ -1081,6 +1410,7 @@ impl ConfirmRegistry {
         &self,
         session_id: &str,
         raw_user_text: &str,
+        caller_is_web: bool,
         language: &str,
         cancel: CancellationToken,
     ) -> TextPendingAction {
@@ -1088,11 +1418,97 @@ impl ConfirmRegistry {
             return TextPendingAction::ProceedNewTurn;
         };
 
+        // If the active run was settled by a button tap, wait for it to finish so the new text
+        // turn neither swallows its result nor runs concurrently on the same backend session.
+        let mut waited_on_tap = false;
+        loop {
+            let notified = run.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            enum TapWait {
+                Wait,
+                ProceedNewTurn,
+                NewApproval(String, String),
+                NotTap,
+            }
+
+            let action = {
+                let rs = run.state.lock().expect("run state");
+                match &rs.phase {
+                    RunPhase::Running {
+                        by: ResolveBy::Tap, ..
+                    } => TapWait::Wait,
+                    RunPhase::Finished {
+                        by: ResolveBy::Tap, ..
+                    } => TapWait::ProceedNewTurn,
+                    RunPhase::WaitingForUser(p) if waited_on_tap => {
+                        TapWait::NewApproval(p.id.clone(), p.description.clone())
+                    }
+                    _ => TapWait::NotTap,
+                }
+            };
+
+            match action {
+                TapWait::NotTap => break,
+                TapWait::ProceedNewTurn => {
+                    self.clear_active_if_same(session_id, &run);
+                    return TextPendingAction::ProceedNewTurn;
+                }
+                TapWait::NewApproval(id, description) => {
+                    return TextPendingAction::Handled(TextTurnResult::NeedsConfirmation {
+                        id,
+                        description,
+                    });
+                }
+                TapWait::Wait => {
+                    waited_on_tap = true;
+                    tokio::select! {
+                        _ = notified => {}
+                        _ = cancel.cancelled() => {
+                            return TextPendingAction::Handled(TextTurnResult::Completed(
+                                CompletedTurn {
+                                    turn_id: run.turn_id.clone(),
+                                    sensitivity: run.sensitivity,
+                                    result: TurnResult {
+                                        text: String::new(),
+                                        backend_session_id: None,
+                                        interrupted: true,
+                                        status: "interrupted",
+                                    },
+                                    duration_ms: 0,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         let _guard = CollectorGuard::acquire(&run);
+        enum TextDecision {
+            Expired(String, Option<bool>),
+            Resolved(String, bool),
+            ReAsk(String, String),
+            Supersede,
+            None,
+        }
+
+        let has_live = self.has_live(session_id);
         let decision = {
             let mut rs = run.state.lock().expect("run state");
-            if matches!(rs.phase, RunPhase::WaitingForUser(_)) {
-                match parse_answer(raw_user_text) {
+            let parsed_if_waiting = match &rs.phase {
+                RunPhase::WaitingForUser(p) => Some(parse_answer(raw_user_text, &p.description)),
+                _ => None,
+            };
+            if let Some(exp_id) = rs.expire_if_due() {
+                TextDecision::Expired(exp_id, parsed_if_waiting.flatten())
+            } else if let RunPhase::WaitingForUser(ref p) = rs.phase {
+                match parse_answer(raw_user_text, &p.description) {
+                    Some(true) if !caller_is_web && (run.origin_is_web || has_live) => {
+                        // A bearer caller may deny a web/live confirmation but never approve it.
+                        TextDecision::ReAsk(p.id.clone(), p.description.clone())
+                    }
                     Some(approved) => {
                         let prev = std::mem::replace(
                             &mut rs.phase,
@@ -1110,30 +1526,44 @@ impl ConfirmRegistry {
                                 approved,
                                 by: ResolveBy::Voice,
                             };
-                            Some(Ok((id, approved)))
+                            TextDecision::Resolved(id, approved)
                         } else {
-                            None
+                            TextDecision::None
                         }
                     }
-                    None => Some(Err(())),
+                    None => TextDecision::Supersede,
                 }
             } else {
-                None
+                TextDecision::None
             }
         };
 
         match decision {
-            Some(Err(())) => {
+            TextDecision::Expired(exp_id, parsed) => {
+                self.finish_expired(session_id, &run, exp_id);
+                if parsed.is_none() {
+                    drop(_guard);
+                    return TextPendingAction::ProceedNewTurn;
+                }
+            }
+            TextDecision::ReAsk(id, description) => {
+                drop(_guard);
+                return TextPendingAction::Handled(TextTurnResult::NeedsConfirmation {
+                    id,
+                    description,
+                });
+            }
+            TextDecision::Supersede => {
                 drop(_guard);
                 self.deny_and_cancel_run(session_id, &run, ResolveBy::Superseded, true);
                 return TextPendingAction::ProceedNewTurn;
             }
-            Some(Ok((id, approved))) => {
+            TextDecision::Resolved(id, approved) => {
                 self.record_resolved_id(session_id, id.clone());
                 self.emit_resolved(session_id, &id, approved, ResolveBy::Voice);
                 run.notify.notify_waiters();
             }
-            None => {}
+            TextDecision::None => {}
         }
 
         loop {
@@ -1468,47 +1898,9 @@ async fn run_coordinator(
                 }
             }
             _ = sleep_until_opt(ttl_deadline), if ttl_deadline.is_some() => {
-                let expired_id = {
-                    let mut rs = run.state.lock().expect("run state");
-                    if let RunPhase::WaitingForUser(ref p) = rs.phase
-                        && TokioInstant::now() >= p.expires_at
-                    {
-                        let prev = std::mem::replace(
-                            &mut rs.phase,
-                            RunPhase::Running {
-                                last_id: String::new(),
-                                approved: false,
-                                by: ResolveBy::Timeout,
-                            },
-                        );
-                        let id = if let RunPhase::WaitingForUser(mut pending) = prev {
-                            let id = pending.id.clone();
-                            pending.send_decision(false);
-                            rs.phase = RunPhase::Running {
-                                last_id: id.clone(),
-                                approved: false,
-                                by: ResolveBy::Timeout,
-                            };
-                            Some(id)
-                        } else {
-                            None
-                        };
-                        while let Some(queued) = rs.queued.pop_front() {
-                            let _ = queued.reply.send(false);
-                        }
-                        id
-                    } else {
-                        None
-                    }
-                };
+                let expired_id = run.state.lock().expect("run state").expire_if_due();
                 if let Some(id) = expired_id {
-                    state.confirmations.record_resolved_id(&meta.session_id, id.clone());
-                    state
-                        .confirmations
-                        .emit_resolved(&meta.session_id, &id, false, ResolveBy::Timeout);
-                    // Release the session slot on expiry so later requests are not hijacked.
-                    state.confirmations.clear_active_if_same(&meta.session_id, &run);
-                    run.notify.notify_waiters();
+                    state.confirmations.finish_expired(&meta.session_id, &run, id);
                 }
             }
             _ = notified => {}
@@ -1516,7 +1908,7 @@ async fn run_coordinator(
     };
 
     let finalized = finalize_turn(&state, &meta, raw_outcome).map_err(|e| e.0);
-    let (last_id, by, done_text, collector_waiting) = {
+    let (last_id, by, done_text) = {
         let mut rs = run.state.lock().expect("run state");
         let (last_id, approved, by) = match &mut rs.phase {
             RunPhase::WaitingForUser(p) => {
@@ -1552,45 +1944,36 @@ async fn run_coordinator(
             outcome: finalized,
             collected: false,
         };
-        (last_id, by, done_text, rs.collector_waiting)
+        (last_id, by, done_text)
     };
-    run.notify.notify_waiters();
 
     match by {
         ResolveBy::Superseded | ResolveBy::Timeout => {
             state
                 .confirmations
                 .clear_active_if_same(&meta.session_id, &run);
+            run.notify.notify_waiters();
         }
         ResolveBy::Tap => {
-            if !collector_waiting {
-                let already_collected = {
-                    let rs = run.state.lock().expect("run state");
-                    matches!(
-                        rs.phase,
-                        RunPhase::Finished {
-                            collected: true,
-                            ..
-                        }
-                    )
-                };
-                if !already_collected {
-                    if !done_text.is_empty() {
-                        state
-                            .confirmations
-                            .emit_done(&meta.session_id, &last_id, &done_text);
-                    }
-                    state
-                        .confirmations
-                        .clear_active_if_same(&meta.session_id, &run);
-                }
+            // Tapped runs deliver their result directly to the card; clearing the slot before
+            // waking waiters lets a queued new turn proceed immediately without racing `active`.
+            if !done_text.is_empty() {
+                state
+                    .confirmations
+                    .emit_done(&meta.session_id, &last_id, &done_text);
             }
+            state
+                .confirmations
+                .clear_active_if_same(&meta.session_id, &run);
+            run.notify.notify_waiters();
         }
         ResolveBy::Voice => {
+            run.notify.notify_waiters();
             // Give an immediately following delegation a brief window to collect the result for
-            // speech playback; if none arrives (e.g. toolCallCancellation), emit `confirm.done`.
+            // speech playback; stay alive while a collector is waiting so cancelling it still
+            // falls back to `confirm.done` and clears `slot.active`.
             let grace = state.confirmations.timing().voice_done_grace;
-            let deadline = TokioInstant::now() + grace;
+            let mut deadline = TokioInstant::now() + grace;
             loop {
                 let notified = run.notify.notified();
                 tokio::pin!(notified);
@@ -1607,8 +1990,13 @@ async fn run_coordinator(
                     );
                     (c, rs.collector_waiting)
                 };
-                if collected || waiting {
+                if collected {
                     break;
+                }
+                if waiting {
+                    notified.await;
+                    deadline = TokioInstant::now() + grace;
+                    continue;
                 }
                 if TokioInstant::now() >= deadline {
                     if !done_text.is_empty() {
@@ -1630,74 +2018,170 @@ async fn run_coordinator(
     }
 }
 
+fn prune_idle_sessions(sessions: &mut HashMap<String, SessionSlot>) {
+    if sessions.len() <= MAX_IDLE_SESSIONS {
+        return;
+    }
+    sessions.retain(|_, slot| slot.live.is_some() || slot.active.is_some());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn parse_answer_handles_pt_and_en_approvals_refusals_and_ambiguities() {
+        let d = "";
         // Required cases
-        assert_eq!(parse_answer("não pode"), Some(false));
-        assert_eq!(parse_answer("pode sim"), Some(true));
-        assert_eq!(parse_answer("o que você pode fazer?"), None);
-        assert_eq!(parse_answer("sim, mas muda o horário"), None);
-        assert_eq!(parse_answer("sim, manda para ela"), Some(true));
+        assert_eq!(parse_answer("não pode", d), Some(false));
+        assert_eq!(parse_answer("pode sim", d), Some(true));
+        assert_eq!(parse_answer("o que você pode fazer?", d), None);
+        assert_eq!(parse_answer("sim, mas muda o horário", d), None);
+        assert_eq!(parse_answer("sim, manda para ela", d), Some(true));
         assert_eq!(
-            parse_answer("sim pode mandar isso agora mesmo depois do almoço amanhã"),
+            parse_answer(
+                "sim pode mandar isso agora mesmo depois do almoço amanhã",
+                d
+            ),
             None
         );
 
         // Refusals win over approvals
-        assert_eq!(parse_answer("sim, não faz isso"), Some(false));
-        assert_eq!(parse_answer("cancela"), Some(false));
-        assert_eq!(parse_answer("cancelar por favor"), Some(false));
-        assert_eq!(parse_answer("negativo"), Some(false));
-        assert_eq!(parse_answer("pare"), Some(false));
-        assert_eq!(parse_answer("espera aí"), Some(false));
-        assert_eq!(parse_answer("melhor esperar"), Some(false));
-        assert_eq!(parse_answer("deixa pra lá"), Some(false));
-        assert_eq!(parse_answer("deixa quieto"), Some(false));
-        assert_eq!(parse_answer("no, stop"), Some(false));
-        assert_eq!(parse_answer("cancel"), Some(false));
-        assert_eq!(parse_answer("don't do it"), Some(false));
+        for text in [
+            "sim, não faz isso",
+            "cancela",
+            "cancelar por favor",
+            "negativo",
+            "pare",
+            "para",
+            "para tudo",
+            "para com isso",
+            "espera aí",
+            "melhor esperar",
+            "melhor não",
+            "deixa pra lá",
+            "deixa quieto",
+            "nem pensar",
+            "de jeito nenhum",
+            "de forma alguma",
+            "esquece",
+            "desisto",
+            "desisti",
+            "nunca",
+            "jamais",
+            "aborta",
+            "abortar",
+            "peraí",
+            "calma",
+            "aguarda",
+            "sim, peraí",
+            "sim, calma aí",
+            "sim, esquece",
+            "sim, desisti",
+            "sim, eu mudei de ideia",
+            "no, stop",
+            "cancel",
+            "don't do it",
+            "yes, do not send it",
+            "yes, wait a second",
+            "yes, hold on",
+            "yes, never mind",
+            "yes, I changed my mind",
+            "nope",
+            "nah",
+            "wait",
+            "hold on",
+            "abort",
+            "deny",
+        ] {
+            assert_eq!(parse_answer(text, d), Some(false), "{text}");
+        }
 
-        // Ambiguous / questions / caveats
-        assert_eq!(parse_answer("sim?"), None);
-        assert_eq!(parse_answer("qual horário?"), None);
-        assert_eq!(parse_answer("quem vai receber"), None);
-        assert_eq!(parse_answer("como funciona isso"), None);
-        assert_eq!(parse_answer("quando você manda"), None);
-        assert_eq!(parse_answer("onde está salvo"), None);
-        assert_eq!(parse_answer("yes, but later"), None);
-        assert_eq!(parse_answer("isso aí"), None);
-        assert_eq!(parse_answer(""), None);
+        // Ambiguous / questions / caveats / non-leading lead-ins
+        for text in [
+            "sim?",
+            "qual horário?",
+            "quem vai receber",
+            "como funciona isso",
+            "quando você manda",
+            "onde está salvo",
+            "yes, but later",
+            "yes, why",
+            "yes, which one",
+            "yes, what event",
+            "sim, menos o de amanhã",
+            "sim, exceto o primeiro",
+            "sim, só muda o horário",
+            "sim, porém mais tarde",
+            "sim, na verdade era outro",
+            "tá claro",
+            "isso tá bom",
+            "ah, isso",
+            "ok, isso",
+            "pode ver",
+            "ok",
+            "tá",
+            "certo",
+            "",
+        ] {
+            assert_eq!(parse_answer(text, d), None, "{text}");
+        }
 
-        // Approvals
-        assert_eq!(parse_answer("sim"), Some(true));
-        assert_eq!(parse_answer("confirmo"), Some(true));
-        assert_eq!(parse_answer("confirmado"), Some(true));
-        assert_eq!(parse_answer("autorizo"), Some(true));
-        assert_eq!(parse_answer("autorizado"), Some(true));
-        assert_eq!(parse_answer("claro"), Some(true));
-        assert_eq!(parse_answer("isso mesmo"), Some(true));
-        assert_eq!(parse_answer("isso"), Some(true));
-        assert_eq!(parse_answer("yes"), Some(true));
-        assert_eq!(parse_answer("confirm"), Some(true));
-        assert_eq!(parse_answer("sure"), Some(true));
-        assert_eq!(parse_answer("go ahead"), Some(true));
-        assert_eq!(parse_answer("pode apagar"), Some(true));
-        assert_eq!(parse_answer("Emily, pode mandar sim"), Some(true));
-        assert_eq!(parse_answer("claro, com certeza"), Some(true));
+        // Approvals (explicit yes, go-ahead, natural PT/EN phrases)
+        for text in [
+            "sim",
+            "confirmo",
+            "confirmado",
+            "autorizo",
+            "autorizado",
+            "claro",
+            "isso mesmo",
+            "isso aí",
+            "isso",
+            "tá bom",
+            "beleza",
+            "com certeza",
+            "pode",
+            "pode ser",
+            "manda ver",
+            "vai lá",
+            "vai em frente",
+            "fechou",
+            "yes",
+            "yeah",
+            "yep",
+            "confirm",
+            "approve",
+            "sure",
+            "go ahead",
+            "pode apagar",
+            "Emily, pode mandar sim",
+            "claro, com certeza",
+        ] {
+            assert_eq!(parse_answer(text, d), Some(true), "{text}");
+        }
+
+        // Explicit yes may reference words from the pending description, but not unrelated words.
         assert_eq!(
-            parse_answer("sim, pode apagar o evento da Júlia"),
+            parse_answer(
+                "sim, pode apagar o evento da Alice",
+                "apagar um compromisso da agenda: Evento da Alice"
+            ),
             Some(true)
+        );
+        assert_eq!(
+            parse_answer(
+                "sim, pode apagar o evento da Alice",
+                "enviar um e-mail para Bob"
+            ),
+            None
         );
     }
 
     #[test]
     fn unrelated_requests_and_an_echoed_question_never_approve() {
         for text in [
-            "manda uma mensagem pra Júlia",
+            "manda uma mensagem pra Alice",
             "pode ver a previsão do tempo",
             "hoje o céu está claro",
             "ela disse sim",
@@ -1707,7 +2191,62 @@ mod tests {
             "pode confirmar",
             "sim, se der tempo",
         ] {
-            assert_eq!(parse_answer(text), None, "{text}");
+            assert_eq!(parse_answer(text, "apagar evento pilates"), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn sessions_map_evicts_empty_and_closed_slots() {
+        let reg = ConfirmRegistry::new();
+        for i in 0..50 {
+            let sid = format!("sess-{i}");
+            let (tx, _rx) = mpsc::channel(4);
+            let g = reg.begin_live(&sid, tx);
+            reg.end_live(&sid, g);
+        }
+        assert_eq!(reg.sessions.lock().unwrap().len(), 0);
+
+        for i in 0..50 {
+            let sid = format!("closed-{i}");
+            reg.record_resolved_id(&sid, format!("req-{i}"));
+            reg.close_session(&sid);
+        }
+        assert_eq!(reg.sessions.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn expired_pending_cannot_be_approved_by_voice_or_tap() {
+        let reg = ConfirmRegistry::new();
+        for by_tap in [false, true] {
+            let sid = if by_tap { "s_exp_tap" } else { "s_exp_voice" };
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            let req = ConfirmRequest {
+                id: "req_exp".into(),
+                description: "delete file".into(),
+                reply: reply_tx,
+            };
+            let mut p = PendingApproval::new(req, Duration::from_millis(15));
+            p.question_sent = true;
+            p.asked = true;
+            let run = Arc::new(ActiveRun::new(
+                "t1".into(),
+                Sensitivity::General,
+                true,
+                CancellationToken::new(),
+                p,
+            ));
+            reg.set_active(sid, Arc::clone(&run));
+            tokio::time::sleep(Duration::from_millis(35)).await;
+
+            if by_tap {
+                assert_eq!(
+                    reg.resolve_by_tap(sid, "req_exp", true),
+                    Err(TapError::AlreadyDecided)
+                );
+            } else {
+                reg.on_user_final(sid, "sim");
+            }
+            assert!(!reply_rx.await.unwrap());
         }
     }
 }

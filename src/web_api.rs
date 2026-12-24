@@ -262,31 +262,40 @@ pub async fn handle_messages_send(
         .store
         .insert_web_message(&session.subject, &record.agent, "user", &text, "[]")
         .map_err(store_error)?;
-    let Json(turn) = execute_json_turn(
-        state.clone(),
-        principal,
-        record.clone(),
-        adapter,
-        request,
-        cancel,
-    )
-    .await?;
-    let reply_text = turn["text"].as_str().unwrap_or_default().trim().to_string();
-    let reply_text = if reply_text.is_empty() {
-        "(sem resposta)".to_string()
-    } else {
-        reply_text
-    };
-    let reply = state
-        .store
-        .insert_web_message(
-            &session.subject,
-            &record.agent,
-            "assistant",
-            &reply_text,
-            "[]",
+    // Run the turn and inbox persistence in a spawned task so a dropped phone connection neither
+    // wedges `active_turns` nor drops the assistant's reply from the inbox.
+    let subject = session.subject.clone();
+    let agent_name = record.agent.clone();
+    let state_for_task = state.clone();
+    let reply = tokio::spawn(async move {
+        let Json(turn) = execute_json_turn(
+            state_for_task.clone(),
+            principal,
+            record,
+            adapter,
+            request,
+            cancel,
         )
-        .map_err(store_error)?;
+        .await?;
+        let reply_text = turn["text"].as_str().unwrap_or_default().trim().to_string();
+        let reply_text = if reply_text.is_empty() {
+            "(sem resposta)".to_string()
+        } else {
+            reply_text
+        };
+        state_for_task
+            .store
+            .insert_web_message(&subject, &agent_name, "assistant", &reply_text, "[]")
+            .map_err(store_error)
+    })
+    .await
+    .map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "turn_task_failed",
+            format!("Message turn task failed: {e}"),
+        )
+    })??;
     Ok(no_store(
         Json(json!({ "user": message_json(&user_msg), "reply": message_json(&reply) }))
             .into_response(),

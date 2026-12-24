@@ -42,6 +42,38 @@ use crate::voice::documents::{
 use crate::voice::meter::VoiceMeter;
 use crate::voice::orchestrator::EngineOrchestrator;
 
+/// Ensures `active_turns` is released even if the turn task panics or its future is dropped.
+pub(crate) struct TurnGuard {
+    state: Arc<GatewayState>,
+    session_id: String,
+    turn_id: String,
+    active: bool,
+}
+
+impl TurnGuard {
+    pub(crate) fn new(state: Arc<GatewayState>, session_id: String, turn_id: String) -> Self {
+        Self {
+            state,
+            session_id,
+            turn_id,
+            active: true,
+        }
+    }
+
+    pub(crate) fn release(&mut self) {
+        if self.active {
+            self.active = false;
+            self.state.release_turn(&self.session_id, &self.turn_id);
+        }
+    }
+}
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 #[derive(Clone)]
 struct ActiveTurn {
     turn_id: String,
@@ -891,7 +923,7 @@ async fn handle_delete_session(
     if let Some(active) = state.get_active_turn(&record.session_id) {
         active.cancel.cancel();
     }
-    state.confirmations.cancel_session(&record.session_id);
+    state.confirmations.close_session(&record.session_id);
     state.store.close_session(&record.session_id).map_err(|e| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1285,8 +1317,18 @@ async fn handle_turn(
                 .into_response(),
         )
     } else {
-        let json_resp =
-            execute_json_turn(state, principal, record, adapter, request, cancel).await?;
+        // Spawn so a dropped HTTP connection cannot wedge `active_turns` or drop turn recording.
+        let json_resp = tokio::spawn(execute_json_turn(
+            state, principal, record, adapter, request, cancel,
+        ))
+        .await
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "turn_task_failed",
+                format!("Turn task failed: {e}"),
+            )
+        })??;
         Ok(json_resp.into_response())
     }
 }
@@ -1312,27 +1354,41 @@ async fn execute_text_turn(
     principal: TokenPrincipal,
     record: SessionRecord,
     adapter: Arc<dyn AgentAdapter>,
-    request: TurnRequest,
+    mut request: TurnRequest,
     run_cancel: CancellationToken,
     caller_cancel: CancellationToken,
     events_tx: Option<mpsc::Sender<TurnEvent>>,
 ) -> TextTurnOutcome {
+    let mut turn_guard = TurnGuard::new(
+        Arc::clone(&state),
+        record.session_id.clone(),
+        request.turn_id.clone(),
+    );
     let started = Instant::now();
     let language = state.config.voice.default_language.clone();
+    let caller_is_web = CodingDispatchRegistry::is_web_session(&principal);
 
     match state
         .confirmations
         .handle_text_pending(
             &record.session_id,
             &request.raw_user_text,
+            caller_is_web,
             &language,
             caller_cancel.clone(),
         )
         .await
     {
-        TextPendingAction::ProceedNewTurn => {}
+        TextPendingAction::ProceedNewTurn => {
+            // A tapped confirmation may have just finalized a brand-new Hermes session id.
+            if let Ok(Some(fresh)) = state.store.get_session(&record.session_id)
+                && fresh.backend_session_id.is_some()
+            {
+                request.backend_session_id = fresh.backend_session_id;
+            }
+        }
         TextPendingAction::Handled(res) => {
-            state.release_turn(&record.session_id, &request.turn_id);
+            turn_guard.release();
             return match res {
                 TextTurnResult::Completed(done) => TextTurnOutcome::Finished {
                     turn_id: request.turn_id,
@@ -1367,11 +1423,12 @@ async fn execute_text_turn(
         user_text: request.raw_user_text.clone(),
         sensitivity: request.sensitivity,
         started,
+        caller_is_web,
         voice_documents: None,
         voice_format: None,
     };
 
-    match state
+    let outcome = state
         .confirmations
         .start_turn(
             Arc::clone(&state),
@@ -1382,8 +1439,10 @@ async fn execute_text_turn(
             events_tx,
             meta,
         )
-        .await
-    {
+        .await;
+    turn_guard.release();
+
+    match outcome {
         StartTurnOutcome::Finished(Ok(done)) => TextTurnOutcome::Finished {
             turn_id: done.turn_id,
             status: done.result.status,
@@ -1414,7 +1473,7 @@ pub(crate) async fn execute_json_turn(
     request: TurnRequest,
     cancel: CancellationToken,
 ) -> Result<Json<Value>, ApiError> {
-    let caller_cancel = CancellationToken::new();
+    let caller_cancel = cancel.clone();
     match execute_text_turn(
         state,
         principal,
@@ -1481,6 +1540,13 @@ fn execute_streaming_turn(
 
         let (ev_tx, mut ev_rx) = mpsc::channel::<TurnEvent>(64);
         let caller_cancel = CancellationToken::new();
+        // Also cancel if the SSE client disconnects before any event arrives.
+        let closed_tx = sse_tx.clone();
+        let closed_cancel = caller_cancel.clone();
+        let close_watch = tokio::spawn(async move {
+            closed_tx.closed().await;
+            closed_cancel.cancel();
+        });
         let forward_tx = sse_tx.clone();
         let forward_turn_id = request.turn_id.clone();
         let forward_cancel = caller_cancel.clone();
@@ -1513,6 +1579,7 @@ fn execute_streaming_turn(
             Some(ev_tx),
         )
         .await;
+        close_watch.abort();
 
         match outcome {
             TextTurnOutcome::Finished {

@@ -552,3 +552,191 @@ async fn cancel_while_waiting_for_approval_drops_stream_and_denies() {
     assert!(denial.body.contains(r#""request_id":"req4""#));
     assert!(denial.body.contains(r#""choice":"deny""#));
 }
+
+#[tokio::test]
+async fn failed_once_post_fails_turn_without_duplicate_deny_post() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let posts: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let posts_srv = std::sync::Arc::clone(&posts);
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let posts_c = std::sync::Arc::clone(&posts_srv);
+            tokio::spawn(async move {
+                let req = read_full_request(&mut sock).await;
+                if req.request_line.contains("/chat/completions") {
+                    let ev = serde_json::json!({
+                        "run_id": "r-fail",
+                        "request_id": "req-fail",
+                        "execution_generation": 1,
+                        "description": "Delete"
+                    });
+                    let frame = format!("{SSE_HEAD}event: approval.request\ndata: {ev}\n\n");
+                    let _ = sock.write_all(frame.as_bytes()).await;
+                    let mut tmp = [0u8; 64];
+                    let _ = sock.read(&mut tmp).await;
+                } else if req.request_line.contains("/approval") {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&req.body).unwrap_or(serde_json::Value::Null);
+                    posts_c.lock().unwrap().push(parsed);
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 2\r\n\r\n{}",
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+
+    let adapter = HermesAdapter::new(http_agent(base));
+    let (confirm_tx, mut confirm_rx) = mpsc::channel(4);
+    let mut req = turn(5.0);
+    req.confirm = Some(confirm_tx);
+
+    let handle =
+        tokio::spawn(async move { adapter.run_turn(req, CancellationToken::new(), None).await });
+    let c = confirm_rx.recv().await.unwrap();
+    c.reply.send(true).unwrap();
+
+    let err = handle
+        .await
+        .unwrap()
+        .expect_err("failed once must fail turn");
+    assert!(err.0.contains("approval POST"), "{}", err.0);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let seen = posts.lock().unwrap().clone();
+    assert_eq!(
+        seen.len(),
+        1,
+        "Drop must not double-POST after decided failure: {seen:?}"
+    );
+    assert_eq!(seen[0]["choice"], "once");
+}
+
+#[tokio::test]
+async fn cancel_while_once_post_is_in_flight_does_not_race_deny() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let posts: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let posts_srv = std::sync::Arc::clone(&posts);
+    let (once_tx, once_rx) = oneshot::channel::<()>();
+    let once_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(once_tx)));
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let posts_c = std::sync::Arc::clone(&posts_srv);
+            let once_tx_c = std::sync::Arc::clone(&once_tx);
+            tokio::spawn(async move {
+                let req = read_full_request(&mut sock).await;
+                if req.request_line.contains("/chat/completions") {
+                    let ev = serde_json::json!({
+                        "run_id": "r-race",
+                        "request_id": "req-race",
+                        "execution_generation": 1,
+                        "description": "Delete"
+                    });
+                    let frame = format!("{SSE_HEAD}event: approval.request\ndata: {ev}\n\n");
+                    let _ = sock.write_all(frame.as_bytes()).await;
+                    let mut tmp = [0u8; 64];
+                    let _ = sock.read(&mut tmp).await;
+                } else if req.request_line.contains("/approval") {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&req.body).unwrap_or(serde_json::Value::Null);
+                    let is_once = parsed["choice"] == "once";
+                    posts_c.lock().unwrap().push(parsed);
+                    if is_once {
+                        if let Some(tx) = once_tx_c.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                        .await;
+                }
+            });
+        }
+    });
+
+    let adapter = HermesAdapter::new(http_agent(base));
+    let (confirm_tx, mut confirm_rx) = mpsc::channel(4);
+    let cancel = CancellationToken::new();
+    let mut req = turn(5.0);
+    req.confirm = Some(confirm_tx);
+
+    let cancel_c = cancel.clone();
+    let handle = tokio::spawn(async move { adapter.run_turn(req, cancel_c, None).await.unwrap() });
+    let c = confirm_rx.recv().await.unwrap();
+    c.reply.send(true).unwrap();
+    once_rx.await.unwrap();
+    cancel.cancel();
+
+    let res = handle.await.unwrap();
+    assert!(res.interrupted);
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    let seen = posts.lock().unwrap().clone();
+    assert_eq!(
+        seen.len(),
+        1,
+        "Drop must not race deny against in-flight once: {seen:?}"
+    );
+    assert_eq!(seen[0]["choice"], "once");
+}
+
+#[tokio::test]
+async fn clean_done_after_backend_resolved_approval_does_not_post_deny() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let posts: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let posts_srv = std::sync::Arc::clone(&posts);
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let posts_c = std::sync::Arc::clone(&posts_srv);
+            tokio::spawn(async move {
+                let req = read_full_request(&mut sock).await;
+                if req.request_line.contains("/chat/completions") {
+                    let ev = serde_json::json!({
+                        "run_id": "r-done",
+                        "request_id": "req-done",
+                        "description": "Timed out on backend"
+                    });
+                    let body = format!(
+                        "{SSE_HEAD}event: approval.request\ndata: {ev}\n\n\
+                         data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"Expired.\"}}}}]}}\n\n\
+                         data: [DONE]\n\n"
+                    );
+                    let _ = sock.write_all(body.as_bytes()).await;
+                } else if req.request_line.contains("/approval") {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&req.body).unwrap_or(serde_json::Value::Null);
+                    posts_c.lock().unwrap().push(parsed);
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                        .await;
+                }
+            });
+        }
+    });
+
+    let adapter = HermesAdapter::new(http_agent(base));
+    let (confirm_tx, _confirm_rx) = mpsc::channel(4);
+    let mut req = turn(5.0);
+    req.confirm = Some(confirm_tx);
+
+    let res = adapter
+        .run_turn(req, CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(res.text, "Expired.");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        posts.lock().unwrap().is_empty(),
+        "must not post deny after clean [DONE]"
+    );
+}

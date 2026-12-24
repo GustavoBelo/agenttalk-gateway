@@ -19,6 +19,7 @@ use crate::confirm::{StartTurnOutcome, TurnMeta, VoicePendingAction, VoiceReplyF
 use crate::policy::{Sensitivity, authorize_turn_intent, build_adapter_prompt};
 use crate::server::GatewayState;
 use crate::store::random_id;
+use crate::voice::coding_dispatch::CodingDispatchRegistry;
 use crate::voice::documents::SessionDocument;
 
 pub const VOICE_LIVE_TURN_NOTE_PT: &str = "\
@@ -708,6 +709,15 @@ pub async fn execute_delegation(
         VoicePendingAction::ProceedNewTurn => {}
         VoicePendingAction::Outcome(outcome) => return outcome,
     }
+    // Re-read the session after waiting on a prior tapped confirmation so we inherit any new
+    // backend session id it persisted.
+    let backend_session_id = state
+        .store
+        .get_session(&record.session_id)
+        .ok()
+        .flatten()
+        .and_then(|r| r.backend_session_id)
+        .or_else(|| record.backend_session_id.clone());
 
     let sensitivity = match authorize_turn_intent(principal, trimmed, requested_intent) {
         Ok(s) => s,
@@ -789,7 +799,7 @@ pub async fn execute_delegation(
         prompt,
         raw_user_text: trimmed.to_string(),
         sensitivity,
-        backend_session_id: record.backend_session_id.clone(),
+        backend_session_id,
         timeout_seconds: state.config.voice.delegation_timeout_seconds,
         depth,
         confirm: None,
@@ -803,6 +813,7 @@ pub async fn execute_delegation(
         user_text: trimmed.to_string(),
         sensitivity,
         started: Instant::now(),
+        caller_is_web: CodingDispatchRegistry::is_web_session(principal),
         voice_documents: Some(documents),
         voice_format: Some(VoiceReplyFormat {
             language: language.to_string(),
