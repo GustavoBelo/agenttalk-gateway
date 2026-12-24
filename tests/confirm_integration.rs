@@ -1,0 +1,1079 @@
+//! End-to-end tests for human confirmation across voice delegations, text inbox,
+//! `/v1/sessions/{id}/turns` (JSON and SSE), live events, and the tap endpoint.
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use agenttalk_gateway::config::{AdapterKind, DelegationDepth, HermesTransport, TokenPrincipal};
+use agenttalk_gateway::confirm::ConfirmTiming;
+use agenttalk_gateway::voice::LiveServerEvent;
+use agenttalk_gateway::voice::delegation::{DelegationOutcome, execute_delegation};
+
+use common::{Fixture, Options, cookie, notify_token, spawn_with};
+
+const SSE_HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+X-Hermes-Session-Id: hs_confirm\r\nConnection: close\r\n\r\n";
+
+fn delta(text: &str) -> String {
+    format!(
+        "data: {}\n\n",
+        json!({"choices": [{"index": 0, "delta": {"content": text}}]})
+    )
+}
+
+async fn read_http(sock: &mut TcpStream) -> (String, String) {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        let n = sock.read(&mut tmp).await.expect("read request");
+        assert!(n > 0, "client closed before sending request");
+        buf.extend_from_slice(&tmp[..n]);
+        let text = String::from_utf8_lossy(&buf).to_string();
+        if let Some(head_end) = text.find("\r\n\r\n") {
+            let head = &text[..head_end];
+            let len = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            if buf.len() >= head_end + 4 + len {
+                let first_line = head.lines().next().unwrap_or("").to_string();
+                return (
+                    first_line,
+                    text[head_end + 4..head_end + 4 + len].to_string(),
+                );
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ScriptedApproval {
+    request_id: String,
+    description: String,
+    execution_generation: Option<u64>,
+}
+
+#[derive(Clone)]
+struct ScriptedTurn {
+    approvals: Vec<ScriptedApproval>,
+    reply_on_approve: String,
+    reply_on_deny: String,
+    /// Optional delay after receiving the approval POST before emitting the final reply.
+    post_approval_delay: Duration,
+}
+
+struct FakeHermes {
+    base_url: String,
+    approvals_seen: Arc<Mutex<Vec<Value>>>,
+    chat_prompts: Arc<Mutex<Vec<String>>>,
+}
+
+/// Multi-turn fake Hermes HTTP server that serves scripted `approval.request` SSE turns and
+/// handles `/v1/runs/{run_id}/approval` POSTs concurrently on separate connections.
+async fn spawn_fake_hermes(turns: Vec<ScriptedTurn>) -> FakeHermes {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let approvals_seen = Arc::new(Mutex::new(Vec::new()));
+    let chat_prompts = Arc::new(Mutex::new(Vec::new()));
+    let pending_waiters: Arc<Mutex<std::collections::HashMap<String, oneshot::Sender<String>>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let script = Arc::new(Mutex::new(std::collections::VecDeque::from(turns)));
+
+    let seen_clone = Arc::clone(&approvals_seen);
+    let prompts_clone = Arc::clone(&chat_prompts);
+    let waiters_clone = Arc::clone(&pending_waiters);
+
+    tokio::spawn(async move {
+        let mut run_seq = 0usize;
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen_clone);
+            let prompts = Arc::clone(&prompts_clone);
+            let waiters = Arc::clone(&waiters_clone);
+            let script = Arc::clone(&script);
+            tokio::spawn(async move {
+                let (line, body) = read_http(&mut sock).await;
+                if line.contains("/approval ") {
+                    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    seen.lock().unwrap().push(parsed.clone());
+                    let req_id = parsed["request_id"].as_str().unwrap_or("").to_string();
+                    let choice = parsed["choice"].as_str().unwrap_or("deny").to_string();
+                    if let Some(tx) = waiters.lock().unwrap().remove(&req_id) {
+                        let _ = tx.send(choice);
+                    }
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                        Content-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let prompt = parsed["messages"][0]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                prompts.lock().unwrap().push(prompt);
+
+                let turn = script.lock().unwrap().pop_front().unwrap_or(ScriptedTurn {
+                    approvals: vec![],
+                    reply_on_approve: "fallback".into(),
+                    reply_on_deny: "denied".into(),
+                    post_approval_delay: Duration::ZERO,
+                });
+
+                run_seq += 1;
+                let run_id = format!("chatcmpl-{run_seq}");
+                if sock.write_all(SSE_HEAD.as_bytes()).await.is_err() {
+                    return;
+                }
+
+                let mut all_approved = true;
+                for app in &turn.approvals {
+                    let (tx, rx) = oneshot::channel();
+                    waiters.lock().unwrap().insert(app.request_id.clone(), tx);
+                    let mut ev = json!({
+                        "event": "approval.request",
+                        "run_id": run_id,
+                        "request_id": app.request_id,
+                        "description": app.description,
+                        "choices": ["once", "deny", "session", "always"],
+                    });
+                    if let Some(g) = app.execution_generation {
+                        ev["execution_generation"] = json!(g);
+                    }
+                    let frame = format!("event: approval.request\ndata: {ev}\n\n");
+                    if sock.write_all(frame.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    match rx.await {
+                        Ok(choice) if choice == "once" => {}
+                        _ => {
+                            all_approved = false;
+                            break;
+                        }
+                    }
+                }
+
+                if !turn.post_approval_delay.is_zero() {
+                    tokio::time::sleep(turn.post_approval_delay).await;
+                }
+
+                let reply = if all_approved {
+                    &turn.reply_on_approve
+                } else {
+                    &turn.reply_on_deny
+                };
+                let tail = format!("{}data: [DONE]\n\n", delta(reply));
+                let _ = sock.write_all(tail.as_bytes()).await;
+            });
+        }
+    });
+
+    FakeHermes {
+        base_url,
+        approvals_seen,
+        chat_prompts,
+    }
+}
+
+fn fast_timing() -> ConfirmTiming {
+    ConfirmTiming {
+        ttl: Duration::from_secs(5),
+        partial_stable: Duration::from_millis(80),
+        speech_wait: Duration::from_millis(180),
+        voice_done_grace: Duration::from_millis(80),
+    }
+}
+
+async fn spawn_gateway_with_hermes(hermes_url: String, tokens: Vec<TokenPrincipal>) -> Fixture {
+    let fx = spawn_with(
+        Options {
+            push: false,
+            allow_private: false,
+            tokens,
+        },
+        move |cfg| {
+            let agent = cfg.agents.get_mut("assistant").unwrap();
+            agent.adapter = AdapterKind::Hermes;
+            agent.transport = HermesTransport::Http;
+            agent.base_url = hermes_url;
+        },
+    )
+    .await;
+    fx.state.confirmations.set_timing(fast_timing());
+    fx
+}
+
+fn web_principal(subject: &str) -> TokenPrincipal {
+    TokenPrincipal {
+        client_id: format!("web:{subject}"),
+        subject: subject.into(),
+        display_name: Some(subject.to_uppercase()),
+        token: String::new(),
+        channel: "voice-web".into(),
+        agent: "assistant".into(),
+        scopes: ["session:chat", "personal:read"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        allowed_context_sources: vec![],
+        allowed_notify_subjects: vec![],
+    }
+}
+
+async fn wait_for_meta_event(rx: &mut mpsc::Receiver<LiveServerEvent>, kind: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(ev) = rx.recv().await {
+            if let LiveServerEvent::Meta(v) = ev
+                && v["type"] == kind
+            {
+                return v;
+            }
+        }
+        panic!("live channel closed while waiting for {kind}");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {kind}"))
+}
+
+#[tokio::test]
+async fn voice_delegation_question_then_sim_returns_result_and_updates_session() {
+    let hermes = spawn_fake_hermes(vec![ScriptedTurn {
+        approvals: vec![ScriptedApproval {
+            request_id: "req_a1".into(),
+            description: "Enviar e-mail para Bob".into(),
+            execution_generation: Some(2),
+        }],
+        reply_on_approve: "E-mail enviado com sucesso.".into(),
+        reply_on_deny: "Cancelado.".into(),
+        post_approval_delay: Duration::ZERO,
+    }])
+    .await;
+    let fx = spawn_gateway_with_hermes(hermes.base_url, vec![]).await;
+    let principal = web_principal("alice");
+    let sess = fx
+        .state
+        .store
+        .create_session("alice", "voice-web", "assistant", "voice", &[])
+        .unwrap();
+
+    let (live_tx, mut live_rx) = mpsc::channel(32);
+    let _gen = fx.state.confirmations.begin_live(&sess.session_id, live_tx);
+
+    // 1. Initial delegation returns NeedsConfirmation early.
+    let first = execute_delegation(
+        Arc::clone(&fx.state),
+        &principal,
+        &sess.session_id,
+        "Manda um e-mail para o Bob",
+        "general",
+        None,
+        "pt-BR",
+        CancellationToken::new(),
+        None,
+        false,
+        DelegationDepth::Quick,
+    )
+    .await;
+    match &first {
+        DelegationOutcome::NeedsConfirmation { description } => {
+            assert_eq!(description, "Enviar e-mail para Bob");
+        }
+        other => panic!("expected NeedsConfirmation, got {other:?}"),
+    }
+    let prompt_text = first.to_voice_response_text("pt-BR");
+    assert!(prompt_text.contains("NÃO foi executada"));
+    assert!(prompt_text.contains("Enviar e-mail para Bob"));
+
+    let req_ev = wait_for_meta_event(&mut live_rx, "confirm.request").await;
+    assert_eq!(req_ev["id"], "req_a1");
+    assert_eq!(req_ev["text"], "Enviar e-mail para Bob");
+
+    // 2. Assistant asks, user says "sim", second delegation collects the final text.
+    fx.state
+        .confirmations
+        .on_assistant_transcript(&sess.session_id);
+    fx.state
+        .confirmations
+        .on_user_final(&sess.session_id, "sim");
+
+    let res_ev = wait_for_meta_event(&mut live_rx, "confirm.resolved").await;
+    assert_eq!(res_ev["approved"], true);
+    assert_eq!(res_ev["by"], "voice");
+
+    let second = execute_delegation(
+        Arc::clone(&fx.state),
+        &principal,
+        &sess.session_id,
+        "sim",
+        "general",
+        None,
+        "pt-BR",
+        CancellationToken::new(),
+        None,
+        false,
+        DelegationDepth::Quick,
+    )
+    .await;
+    match second {
+        DelegationOutcome::Completed { text, .. } => {
+            assert_eq!(text, "E-mail enviado com sucesso.");
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+
+    let updated = fx
+        .state
+        .store
+        .get_session(&sess.session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.backend_session_id.as_deref(), Some("hs_confirm"));
+    assert_eq!(hermes.approvals_seen.lock().unwrap().len(), 1);
+    assert_eq!(hermes.approvals_seen.lock().unwrap()[0]["choice"], "once");
+}
+
+#[tokio::test]
+async fn speech_before_question_does_not_approve_and_partial_must_stabilize() {
+    let hermes = spawn_fake_hermes(vec![ScriptedTurn {
+        approvals: vec![ScriptedApproval {
+            request_id: "req_pre".into(),
+            description: "Apagar evento da agenda".into(),
+            execution_generation: Some(1),
+        }],
+        reply_on_approve: "Evento apagado.".into(),
+        reply_on_deny: "Evento mantido.".into(),
+        post_approval_delay: Duration::ZERO,
+    }])
+    .await;
+    let fx = spawn_gateway_with_hermes(hermes.base_url, vec![]).await;
+    let principal = web_principal("alice");
+    let sess = fx
+        .state
+        .store
+        .create_session("alice", "voice-web", "assistant", "voice", &[])
+        .unwrap();
+
+    let first = execute_delegation(
+        Arc::clone(&fx.state),
+        &principal,
+        &sess.session_id,
+        "Apaga o evento",
+        "general",
+        None,
+        "pt-BR",
+        CancellationToken::new(),
+        None,
+        false,
+        DelegationDepth::Quick,
+    )
+    .await;
+    assert!(matches!(first, DelegationOutcome::NeedsConfirmation { .. }));
+
+    // User says "sim" BEFORE assistant transcript arrives -> must NOT count!
+    fx.state
+        .confirmations
+        .on_user_final(&sess.session_id, "sim");
+    assert!(hermes.approvals_seen.lock().unwrap().is_empty());
+
+    // Follow-up delegation with no post-question speech waits speech_wait and stays pending.
+    let still_waiting = execute_delegation(
+        Arc::clone(&fx.state),
+        &principal,
+        &sess.session_id,
+        "sim",
+        "general",
+        None,
+        "pt-BR",
+        CancellationToken::new(),
+        None,
+        false,
+        DelegationDepth::Quick,
+    )
+    .await;
+    let msg = still_waiting.to_voice_response_text("pt-BR");
+    assert!(msg.contains("Ainda aguardando"), "{msg}");
+    assert!(hermes.approvals_seen.lock().unwrap().is_empty());
+
+    // Now assistant asks; a partial "pode" sitting past partial_stable must NEVER decide on its own.
+    fx.state
+        .confirmations
+        .on_assistant_transcript(&sess.session_id);
+    fx.state
+        .confirmations
+        .on_user_partial(&sess.session_id, "pode");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(hermes.approvals_seen.lock().unwrap().is_empty());
+
+    // Refresh partial right as the follow-up delegation starts, then change it to "não pode"
+    // before partial_stable elapses: the stability timer must reset and evaluate "não pode".
+    fx.state
+        .confirmations
+        .on_user_partial(&sess.session_id, "pode sim");
+    let state_clone = Arc::clone(&fx.state);
+    let sid_clone = sess.session_id.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        state_clone
+            .confirmations
+            .on_user_partial(&sid_clone, "não pode");
+    });
+
+    let denied = execute_delegation(
+        Arc::clone(&fx.state),
+        &principal,
+        &sess.session_id,
+        "não pode",
+        "general",
+        None,
+        "pt-BR",
+        CancellationToken::new(),
+        None,
+        false,
+        DelegationDepth::Quick,
+    )
+    .await;
+    match denied {
+        DelegationOutcome::Completed { text, .. } => assert_eq!(text, "Evento mantido."),
+        other => panic!("expected Completed after deny, got {other:?}"),
+    }
+    assert_eq!(hermes.approvals_seen.lock().unwrap()[0]["choice"], "deny");
+}
+
+#[tokio::test]
+async fn undecided_speech_and_new_request_denies_pending_and_runs_new_turn() {
+    let hermes = spawn_fake_hermes(vec![
+        ScriptedTurn {
+            approvals: vec![ScriptedApproval {
+                request_id: "req_old".into(),
+                description: "Transferir saldo".into(),
+                execution_generation: Some(1),
+            }],
+            reply_on_approve: "Transferido.".into(),
+            reply_on_deny: "Não transferido.".into(),
+            post_approval_delay: Duration::ZERO,
+        },
+        ScriptedTurn {
+            approvals: vec![],
+            reply_on_approve: "Vai fazer sol amanhã.".into(),
+            reply_on_deny: String::new(),
+            post_approval_delay: Duration::ZERO,
+        },
+    ])
+    .await;
+    let fx = spawn_gateway_with_hermes(hermes.base_url, vec![]).await;
+    let principal = web_principal("alice");
+    let sess = fx
+        .state
+        .store
+        .create_session("alice", "voice-web", "assistant", "voice", &[])
+        .unwrap();
+    let (live_tx, mut live_rx) = mpsc::channel(32);
+    let _gen = fx.state.confirmations.begin_live(&sess.session_id, live_tx);
+
+    let first = execute_delegation(
+        Arc::clone(&fx.state),
+        &principal,
+        &sess.session_id,
+        "Transfere o saldo",
+        "general",
+        None,
+        "pt-BR",
+        CancellationToken::new(),
+        None,
+        false,
+        DelegationDepth::Quick,
+    )
+    .await;
+    assert!(matches!(first, DelegationOutcome::NeedsConfirmation { .. }));
+    wait_for_meta_event(&mut live_rx, "confirm.request").await;
+
+    fx.state
+        .confirmations
+        .on_assistant_transcript(&sess.session_id);
+    // Neither yes nor no: a completely different question.
+    fx.state
+        .confirmations
+        .on_user_final(&sess.session_id, "Qual a previsão do tempo amanhã?");
+
+    let second = execute_delegation(
+        Arc::clone(&fx.state),
+        &principal,
+        &sess.session_id,
+        "Qual a previsão do tempo amanhã?",
+        "general",
+        None,
+        "pt-BR",
+        CancellationToken::new(),
+        None,
+        false,
+        DelegationDepth::Quick,
+    )
+    .await;
+    match second {
+        DelegationOutcome::Completed { text, .. } => assert_eq!(text, "Vai fazer sol amanhã."),
+        other => panic!("expected new turn result, got {other:?}"),
+    }
+
+    let resolved = wait_for_meta_event(&mut live_rx, "confirm.resolved").await;
+    assert_eq!(resolved["approved"], false);
+    assert_eq!(resolved["by"], "superseded");
+    assert_eq!(hermes.chat_prompts.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn confirmation_expiry_denies_and_emits_timeout() {
+    let hermes = spawn_fake_hermes(vec![ScriptedTurn {
+        approvals: vec![ScriptedApproval {
+            request_id: "req_ttl".into(),
+            description: "Reiniciar servidor".into(),
+            execution_generation: Some(1),
+        }],
+        reply_on_approve: "Reiniciado.".into(),
+        reply_on_deny: "Não reiniciado.".into(),
+        post_approval_delay: Duration::ZERO,
+    }])
+    .await;
+    let fx = spawn_gateway_with_hermes(hermes.base_url, vec![]).await;
+    fx.state.confirmations.set_timing(ConfirmTiming {
+        ttl: Duration::from_millis(120),
+        ..fast_timing()
+    });
+    let principal = web_principal("alice");
+    let sess = fx
+        .state
+        .store
+        .create_session("alice", "voice-web", "assistant", "voice", &[])
+        .unwrap();
+    let (live_tx, mut live_rx) = mpsc::channel(32);
+    let _gen = fx.state.confirmations.begin_live(&sess.session_id, live_tx);
+
+    let first = execute_delegation(
+        Arc::clone(&fx.state),
+        &principal,
+        &sess.session_id,
+        "Reinicia o servidor",
+        "general",
+        None,
+        "pt-BR",
+        CancellationToken::new(),
+        None,
+        false,
+        DelegationDepth::Quick,
+    )
+    .await;
+    assert!(matches!(first, DelegationOutcome::NeedsConfirmation { .. }));
+
+    let resolved = wait_for_meta_event(&mut live_rx, "confirm.resolved").await;
+    assert_eq!(resolved["id"], "req_ttl");
+    assert_eq!(resolved["approved"], false);
+    assert_eq!(resolved["by"], "timeout");
+
+    // Wait briefly for Hermes approval POST to be recorded.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if !hermes.approvals_seen.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(hermes.approvals_seen.lock().unwrap()[0]["choice"], "deny");
+}
+
+#[tokio::test]
+async fn voice_bridge_ending_denies_pending_confirmation() {
+    let hermes = spawn_fake_hermes(vec![ScriptedTurn {
+        approvals: vec![ScriptedApproval {
+            request_id: "req_end".into(),
+            description: "Enviar arquivo".into(),
+            execution_generation: Some(1),
+        }],
+        reply_on_approve: "Enviado.".into(),
+        reply_on_deny: "Cancelado.".into(),
+        post_approval_delay: Duration::ZERO,
+    }])
+    .await;
+    let fx = spawn_gateway_with_hermes(hermes.base_url, vec![]).await;
+    let principal = web_principal("alice");
+    let sess = fx
+        .state
+        .store
+        .create_session("alice", "voice-web", "assistant", "voice", &[])
+        .unwrap();
+    let (live_tx, _live_rx) = mpsc::channel(32);
+    let live_gen = fx.state.confirmations.begin_live(&sess.session_id, live_tx);
+
+    let first = execute_delegation(
+        Arc::clone(&fx.state),
+        &principal,
+        &sess.session_id,
+        "Envia o arquivo",
+        "general",
+        None,
+        "pt-BR",
+        CancellationToken::new(),
+        None,
+        false,
+        DelegationDepth::Quick,
+    )
+    .await;
+    assert!(matches!(first, DelegationOutcome::NeedsConfirmation { .. }));
+
+    fx.state.confirmations.end_live(&sess.session_id, live_gen);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if !hermes.approvals_seen.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(hermes.approvals_seen.lock().unwrap()[0]["choice"], "deny");
+}
+
+#[tokio::test]
+async fn text_inbox_and_turns_endpoints_handle_confirmation_and_follow_up() {
+    let hermes = spawn_fake_hermes(vec![
+        // Turn 1: text inbox
+        ScriptedTurn {
+            approvals: vec![ScriptedApproval {
+                request_id: "req_inbox".into(),
+                description: "Pagar conta de luz".into(),
+                execution_generation: Some(1),
+            }],
+            reply_on_approve: "Conta paga.".into(),
+            reply_on_deny: "Pagamento cancelado.".into(),
+            post_approval_delay: Duration::ZERO,
+        },
+        // Turn 2: /v1/sessions/{id}/turns JSON
+        ScriptedTurn {
+            approvals: vec![ScriptedApproval {
+                request_id: "req_json".into(),
+                description: "Apagar rascunho".into(),
+                execution_generation: Some(2),
+            }],
+            reply_on_approve: "Rascunho apagado.".into(),
+            reply_on_deny: "Rascunho mantido.".into(),
+            post_approval_delay: Duration::ZERO,
+        },
+        // Turn 3: /v1/sessions/{id}/turns SSE
+        ScriptedTurn {
+            approvals: vec![ScriptedApproval {
+                request_id: "req_sse".into(),
+                description: "Publicar nota".into(),
+                execution_generation: Some(3),
+            }],
+            reply_on_approve: "Nota publicada.".into(),
+            reply_on_deny: "Nota não publicada.".into(),
+            post_approval_delay: Duration::ZERO,
+        },
+    ])
+    .await;
+
+    let mut chat_tok = notify_token("cli", "tok-cli", "alice", "session:chat");
+    chat_tok.channel = "voice-web".into();
+    let fx = spawn_gateway_with_hermes(hermes.base_url, vec![chat_tok]).await;
+    let alice_cookie = cookie(&fx.base, "alice", "alice-pass").await;
+    let client = reqwest::Client::new();
+
+    // 1. Text inbox: question, then "sim"
+    let first: Value = client
+        .post(format!("{}/v1/web/messages", fx.base))
+        .header("Cookie", &alice_cookie)
+        .json(&json!({ "text": "Paga a conta de luz" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        first["reply"]["body"],
+        "Preciso da sua confirmação: Pagar conta de luz. Responda sim ou não."
+    );
+
+    let second: Value = client
+        .post(format!("{}/v1/web/messages", fx.base))
+        .header("Cookie", &alice_cookie)
+        .json(&json!({ "text": "sim" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(second["reply"]["body"], "Conta paga.");
+
+    // 2. /v1/sessions/{id}/turns JSON: question with status "needs_confirmation", then "não"
+    let created: Value = client
+        .post(format!("{}/v1/sessions", fx.base))
+        .header("Authorization", "Bearer tok-cli")
+        .json(&json!({ "channel": "voice-web" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = created["session_id"].as_str().unwrap();
+
+    let json_q: Value = client
+        .post(format!("{}/v1/sessions/{sid}/turns", fx.base))
+        .header("Authorization", "Bearer tok-cli")
+        .json(&json!({ "text": "Apaga o rascunho" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(json_q["status"], "needs_confirmation");
+    assert_eq!(
+        json_q["text"],
+        "Preciso da sua confirmação: Apagar rascunho. Responda sim ou não."
+    );
+
+    let json_no: Value = client
+        .post(format!("{}/v1/sessions/{sid}/turns", fx.base))
+        .header("Authorization", "Bearer tok-cli")
+        .json(&json!({ "text": "não" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(json_no["status"], "completed");
+    assert_eq!(json_no["text"], "Rascunho mantido.");
+
+    // 3. /v1/sessions/{id}/turns SSE: question with status "needs_confirmation", then "sim"
+    let sse_q = client
+        .post(format!("{}/v1/sessions/{sid}/turns", fx.base))
+        .header("Authorization", "Bearer tok-cli")
+        .json(&json!({ "text": "Publica a nota", "stream": true }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        sse_q.contains("\"status\":\"needs_confirmation\""),
+        "{sse_q}"
+    );
+    assert!(sse_q.contains("Publicar nota"), "{sse_q}");
+
+    let sse_yes = client
+        .post(format!("{}/v1/sessions/{sid}/turns", fx.base))
+        .header("Authorization", "Bearer tok-cli")
+        .json(&json!({ "text": "sim", "stream": true }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(sse_yes.contains("Nota publicada."), "{sse_yes}");
+    assert!(sse_yes.contains("\"status\":\"completed\""), "{sse_yes}");
+}
+
+#[tokio::test]
+async fn tap_endpoint_enforces_cookie_ownership_origin_and_emits_done() {
+    let hermes = spawn_fake_hermes(vec![ScriptedTurn {
+        approvals: vec![ScriptedApproval {
+            request_id: "req_tap".into(),
+            description: "Destrancar porta".into(),
+            execution_generation: Some(4),
+        }],
+        reply_on_approve: "Porta destrancada.".into(),
+        reply_on_deny: "Mantida trancada.".into(),
+        post_approval_delay: Duration::from_millis(30),
+    }])
+    .await;
+
+    let mut bearer = notify_token("cli", "tok-alice", "alice", "session:chat");
+    bearer.channel = "voice-web".into();
+    let fx = spawn_gateway_with_hermes(hermes.base_url, vec![bearer]).await;
+    let alice_cookie = cookie(&fx.base, "alice", "alice-pass").await;
+    let bob_cookie = cookie(&fx.base, "bob", "bob-pass").await;
+    let client = reqwest::Client::new();
+
+    let created: Value = client
+        .post(format!("{}/v1/sessions", fx.base))
+        .header("Cookie", &alice_cookie)
+        .json(&json!({ "channel": "voice-web" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = created["session_id"].as_str().unwrap().to_string();
+
+    let (live_tx, mut live_rx) = mpsc::channel(32);
+    let _gen = fx.state.confirmations.begin_live(&sid, live_tx);
+
+    let principal = web_principal("alice");
+    let first = execute_delegation(
+        Arc::clone(&fx.state),
+        &principal,
+        &sid,
+        "Destranca a porta",
+        "general",
+        None,
+        "pt-BR",
+        CancellationToken::new(),
+        None,
+        false,
+        DelegationDepth::Quick,
+    )
+    .await;
+    assert!(matches!(first, DelegationOutcome::NeedsConfirmation { .. }));
+    let req_ev = wait_for_meta_event(&mut live_rx, "confirm.request").await;
+    assert_eq!(req_ev["id"], "req_tap");
+
+    let url = format!("{}/v1/sessions/{sid}/confirmations/req_tap", fx.base);
+
+    // Bearer token is refused (401/403).
+    let bearer_resp = client
+        .post(&url)
+        .header("Authorization", "Bearer tok-alice")
+        .json(&json!({ "approve": true }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        bearer_resp.status() == StatusCode::UNAUTHORIZED
+            || bearer_resp.status() == StatusCode::FORBIDDEN,
+        "got {}",
+        bearer_resp.status()
+    );
+
+    // Other user's session is refused (403).
+    let bob_resp = client
+        .post(&url)
+        .header("Cookie", &bob_cookie)
+        .json(&json!({ "approve": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_resp.status(), StatusCode::FORBIDDEN);
+
+    // Cross-origin cookie request is refused (403).
+    let xorigin_resp = client
+        .post(&url)
+        .header("Cookie", &alice_cookie)
+        .header("Origin", "https://evil.example")
+        .json(&json!({ "approve": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(xorigin_resp.status(), StatusCode::FORBIDDEN);
+
+    // Unknown confirmation id -> 404.
+    let unknown = client
+        .post(format!("{}/v1/sessions/{sid}/confirmations/nope", fx.base))
+        .header("Cookie", &alice_cookie)
+        .json(&json!({ "approve": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+    // Legitimate owner tap approves -> 200 OK.
+    let ok = client
+        .post(&url)
+        .header("Cookie", &alice_cookie)
+        .json(&json!({ "approve": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    // Second tap on already-decided id -> 409 Conflict.
+    let again = client
+        .post(&url)
+        .header("Cookie", &alice_cookie)
+        .json(&json!({ "approve": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), StatusCode::CONFLICT);
+
+    let res_ev = wait_for_meta_event(&mut live_rx, "confirm.resolved").await;
+    assert_eq!(res_ev["id"], "req_tap");
+    assert_eq!(res_ev["approved"], true);
+    assert_eq!(res_ev["by"], "tap");
+
+    let done_ev = wait_for_meta_event(&mut live_rx, "confirm.done").await;
+    assert_eq!(done_ev["id"], "req_tap");
+    assert_eq!(done_ev["text"], "Porta destrancada.");
+}
+
+#[tokio::test]
+async fn multiple_sequential_approvals_in_one_turn_complete_cleanly() {
+    let hermes = spawn_fake_hermes(vec![ScriptedTurn {
+        approvals: vec![
+            ScriptedApproval {
+                request_id: "req_step1".into(),
+                description: "Baixar anexo".into(),
+                execution_generation: Some(1),
+            },
+            ScriptedApproval {
+                request_id: "req_step2".into(),
+                description: "Enviar anexo para Carol".into(),
+                execution_generation: Some(2),
+            },
+        ],
+        reply_on_approve: "Tudo enviado.".into(),
+        reply_on_deny: "Interrompido.".into(),
+        post_approval_delay: Duration::ZERO,
+    }])
+    .await;
+    let fx = spawn_gateway_with_hermes(hermes.base_url, vec![]).await;
+    let alice_cookie = cookie(&fx.base, "alice", "alice-pass").await;
+    let client = reqwest::Client::new();
+
+    let first: Value = client
+        .post(format!("{}/v1/web/messages", fx.base))
+        .header("Cookie", &alice_cookie)
+        .json(&json!({ "text": "Encaminha o anexo para a Carol" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        first["reply"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Baixar anexo")
+    );
+
+    let second: Value = client
+        .post(format!("{}/v1/web/messages", fx.base))
+        .header("Cookie", &alice_cookie)
+        .json(&json!({ "text": "sim" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        second["reply"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Enviar anexo para Carol")
+    );
+
+    let third: Value = client
+        .post(format!("{}/v1/web/messages", fx.base))
+        .header("Cookie", &alice_cookie)
+        .json(&json!({ "text": "confirmo" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(third["reply"]["body"], "Tudo enviado.");
+}
+
+#[tokio::test]
+async fn cancelling_follow_up_delegation_does_not_cancel_approved_run_and_emits_done() {
+    let hermes = spawn_fake_hermes(vec![ScriptedTurn {
+        approvals: vec![ScriptedApproval {
+            request_id: "req_barge".into(),
+            description: "Agendar pagamento".into(),
+            execution_generation: Some(1),
+        }],
+        reply_on_approve: "Pagamento agendado.".into(),
+        reply_on_deny: "Cancelado.".into(),
+        post_approval_delay: Duration::from_millis(120),
+    }])
+    .await;
+    let fx = spawn_gateway_with_hermes(hermes.base_url, vec![]).await;
+    let principal = web_principal("alice");
+    let sess = fx
+        .state
+        .store
+        .create_session("alice", "voice-web", "assistant", "voice", &[])
+        .unwrap();
+    let (live_tx, mut live_rx) = mpsc::channel(32);
+    let _live_gen = fx.state.confirmations.begin_live(&sess.session_id, live_tx);
+
+    let first = execute_delegation(
+        Arc::clone(&fx.state),
+        &principal,
+        &sess.session_id,
+        "Agenda o pagamento",
+        "general",
+        None,
+        "pt-BR",
+        CancellationToken::new(),
+        None,
+        false,
+        DelegationDepth::Quick,
+    )
+    .await;
+    assert!(matches!(first, DelegationOutcome::NeedsConfirmation { .. }));
+    wait_for_meta_event(&mut live_rx, "confirm.request").await;
+
+    fx.state
+        .confirmations
+        .on_assistant_transcript(&sess.session_id);
+    fx.state
+        .confirmations
+        .on_user_final(&sess.session_id, "sim");
+    wait_for_meta_event(&mut live_rx, "confirm.resolved").await;
+
+    // Simulate toolCallCancellation cancelling the follow-up delegation while the approved run
+    // is still executing: the backend run must still finish and emit `confirm.done`.
+    let follow_cancel = CancellationToken::new();
+    let cancel_trigger = follow_cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cancel_trigger.cancel();
+    });
+
+    let interrupted = execute_delegation(
+        Arc::clone(&fx.state),
+        &principal,
+        &sess.session_id,
+        "sim",
+        "general",
+        None,
+        "pt-BR",
+        follow_cancel,
+        None,
+        false,
+        DelegationDepth::Quick,
+    )
+    .await;
+    assert!(matches!(interrupted, DelegationOutcome::Interrupted { .. }));
+
+    let done = wait_for_meta_event(&mut live_rx, "confirm.done").await;
+    assert_eq!(done["id"], "req_barge");
+    assert_eq!(done["text"], "Pagamento agendado.");
+}
