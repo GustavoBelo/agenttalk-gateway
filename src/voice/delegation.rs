@@ -740,6 +740,7 @@ pub async fn execute_delegation(
         backend_session_id: record.backend_session_id.clone(),
         timeout_seconds: state.config.voice.delegation_timeout_seconds,
         depth,
+        confirm: None,
     };
 
     let started = Instant::now();

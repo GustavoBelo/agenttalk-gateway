@@ -560,6 +560,7 @@ fn depth_request(depth: DelegationDepth) -> TurnRequest {
         backend_session_id: None,
         timeout_seconds: 10.0,
         depth,
+        confirm: None,
     }
 }
 
@@ -627,6 +628,7 @@ async fn hermes_cli_command_stream_json_and_interruption() {
         backend_session_id: None,
         timeout_seconds: 10.0,
         depth: DelegationDepth::Quick,
+        confirm: None,
     };
     let (program, args) = ssh_adapter.build_cli_command(&general_req);
     assert_eq!(program, "ssh");
@@ -704,6 +706,7 @@ printf '{"type":"result","session_id":"hs_abc","exit_code":0,"text":"Olá mundo"
         backend_session_id: None,
         timeout_seconds: 10.0,
         depth: DelegationDepth::Quick,
+        confirm: None,
     };
     let res = local_adapter
         .run_turn(fast_req.clone(), CancellationToken::new(), Some(ev_tx))

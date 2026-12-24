@@ -4,14 +4,14 @@
 use std::time::{Duration, Instant};
 
 use agenttalk_gateway::adapters::hermes::HermesAdapter;
-use agenttalk_gateway::adapters::{AgentAdapter, TurnRequest};
+use agenttalk_gateway::adapters::{AgentAdapter, ConfirmRequest, TurnRequest};
 use agenttalk_gateway::config::{
     AdapterKind, AgentConfig, AgentModelsConfig, AgentVoiceConfig, DelegationDepth, HermesTransport,
 };
 use agenttalk_gateway::policy::Sensitivity;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 fn http_agent(base_url: String) -> AgentConfig {
@@ -49,6 +49,7 @@ fn turn(timeout_seconds: f64) -> TurnRequest {
         backend_session_id: Some("hs_old".into()),
         timeout_seconds,
         depth: DelegationDepth::Quick,
+        confirm: None,
     }
 }
 
@@ -233,4 +234,309 @@ async fn a_null_error_field_and_a_final_chunk_without_done_complete_the_turn() {
         .expect("turn");
     assert_eq!(res.text, "Pronto.");
     assert_eq!(res.status, "completed");
+}
+
+struct RawHttpRequest {
+    request_line: String,
+    headers: String,
+    body: String,
+}
+
+async fn read_full_request(sock: &mut TcpStream) -> RawHttpRequest {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        let n = sock.read(&mut tmp).await.expect("read request");
+        assert!(n > 0, "client closed before sending the request");
+        buf.extend_from_slice(&tmp[..n]);
+        let text = String::from_utf8_lossy(&buf).to_string();
+        if let Some(head_end) = text.find("\r\n\r\n") {
+            let head = &text[..head_end];
+            let len = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            if buf.len() >= head_end + 4 + len {
+                let mut lines = head.lines();
+                let request_line = lines.next().unwrap_or("").to_string();
+                let headers = lines.collect::<Vec<_>>().join("\n");
+                return RawHttpRequest {
+                    request_line,
+                    headers,
+                    body: text[head_end + 4..head_end + 4 + len].to_string(),
+                };
+            }
+        }
+    }
+}
+
+/// Fake Hermes HTTP server that streams an `approval.request`, accepts the approval POST on a
+/// second connection, and then resumes the SSE stream with `final_reply`.
+async fn spawn_approval_server(
+    approval_event: serde_json::Value,
+    approval_status: &'static str,
+    final_reply: &'static str,
+) -> (String, oneshot::Receiver<RawHttpRequest>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (post_tx, post_rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let (mut stream_sock, _) = listener.accept().await.unwrap();
+        let _ = read_full_request(&mut stream_sock).await;
+        let head_and_event = format!(
+            "{SSE_HEAD}{}event: approval.request\ndata: {approval_event}\n\n",
+            delta("Vou executar o comando.")
+        );
+        stream_sock
+            .write_all(head_and_event.as_bytes())
+            .await
+            .unwrap();
+
+        let (mut post_sock, _) = listener.accept().await.unwrap();
+        let post_req = read_full_request(&mut post_sock).await;
+        let _ = post_tx.send(post_req);
+        let post_resp = format!(
+            "HTTP/1.1 {approval_status}\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{{\"ok\":true}}"
+        );
+        post_sock.write_all(post_resp.as_bytes()).await.unwrap();
+        drop(post_sock);
+
+        let tail = format!("{}data: [DONE]\n\n", delta(final_reply));
+        let _ = stream_sock.write_all(tail.as_bytes()).await;
+    });
+    (base, post_rx)
+}
+
+#[tokio::test]
+async fn approval_approve_posts_exact_three_keys_and_returns_final_text() {
+    let long_cmd = "x".repeat(250);
+    let event = serde_json::json!({
+        "event": "approval.request",
+        "run_id": "chatcmpl-123",
+        "request_id": "deadbeef",
+        "execution_generation": 3,
+        "command": long_cmd,
+        "description": "  ",
+        "choices": ["once", "deny", "session", "always"]
+    });
+    let (base, post_rx) = spawn_approval_server(event, "200 OK", "Ação concluída.").await;
+    let mut cfg = http_agent(base);
+    cfg.profile = "home".into();
+    cfg.api_key = "secret-tok".into();
+    let adapter = HermesAdapter::new(cfg);
+
+    let (confirm_tx, mut confirm_rx) = mpsc::channel::<ConfirmRequest>(4);
+    let mut req = turn(10.0);
+    req.confirm = Some(confirm_tx);
+
+    let handle = tokio::spawn(async move {
+        adapter
+            .run_turn(req, CancellationToken::new(), None)
+            .await
+            .expect("turn")
+    });
+
+    let c = confirm_rx.recv().await.expect("confirm request");
+    assert_eq!(c.id, "deadbeef");
+    assert_eq!(c.description.chars().count(), 200);
+    c.reply.send(true).unwrap();
+
+    let res = handle.await.unwrap();
+    assert_eq!(res.text, "Ação concluída.");
+    assert_eq!(res.backend_session_id.as_deref(), Some("hs_new"));
+
+    let post = post_rx.await.unwrap();
+    assert_eq!(
+        post.request_line,
+        "POST /p/home/v1/runs/chatcmpl-123/approval HTTP/1.1"
+    );
+    assert!(
+        post.headers
+            .to_ascii_lowercase()
+            .contains("authorization: bearer secret-tok"),
+        "{}",
+        post.headers
+    );
+    let body: serde_json::Value = serde_json::from_str(&post.body).unwrap();
+    let obj = body.as_object().unwrap();
+    assert_eq!(obj.len(), 3, "exact keys only: {obj:?}");
+    assert_eq!(obj["request_id"], "deadbeef");
+    assert_eq!(obj["execution_generation"], 3);
+    assert_eq!(obj["choice"], "once");
+}
+
+#[tokio::test]
+async fn approval_without_execution_generation_omits_that_key() {
+    let event = serde_json::json!({
+        "event": "approval.request",
+        "run_id": "chatcmpl-456",
+        "request_id": "abcd",
+        "description": "Send message to Alice"
+    });
+    let (base, post_rx) = spawn_approval_server(event, "200 OK", "Sent.").await;
+    let adapter = HermesAdapter::new(http_agent(base));
+    let (confirm_tx, mut confirm_rx) = mpsc::channel::<ConfirmRequest>(4);
+    let mut req = turn(10.0);
+    req.confirm = Some(confirm_tx);
+
+    let handle = tokio::spawn(async move {
+        adapter
+            .run_turn(req, CancellationToken::new(), None)
+            .await
+            .expect("turn")
+    });
+
+    let c = confirm_rx.recv().await.unwrap();
+    assert_eq!(c.description, "Send message to Alice");
+    c.reply.send(true).unwrap();
+    let res = handle.await.unwrap();
+    assert_eq!(res.text, "Sent.");
+
+    let body: serde_json::Value = serde_json::from_str(&post_rx.await.unwrap().body).unwrap();
+    let obj = body.as_object().unwrap();
+    assert_eq!(obj.len(), 2, "must omit execution_generation: {obj:?}");
+    assert_eq!(obj["request_id"], "abcd");
+    assert_eq!(obj["choice"], "once");
+}
+
+#[tokio::test]
+async fn approval_deny_and_missing_confirm_channel_post_deny() {
+    for with_channel in [true, false] {
+        let event = serde_json::json!({
+            "event": "approval.request",
+            "run_id": "chatcmpl-deny",
+            "request_id": "req1",
+            "execution_generation": 1,
+            "description": "Delete record"
+        });
+        let (base, post_rx) = spawn_approval_server(event, "200 OK", "Cancelled.").await;
+        let adapter = HermesAdapter::new(http_agent(base));
+        let mut req = turn(10.0);
+        let confirm_rx = if with_channel {
+            let (tx, rx) = mpsc::channel::<ConfirmRequest>(4);
+            req.confirm = Some(tx);
+            Some(rx)
+        } else {
+            None
+        };
+
+        let handle = tokio::spawn(async move {
+            adapter
+                .run_turn(req, CancellationToken::new(), None)
+                .await
+                .expect("turn")
+        });
+
+        if let Some(mut rx) = confirm_rx {
+            let c = rx.recv().await.unwrap();
+            c.reply.send(false).unwrap();
+        }
+
+        let res = handle.await.unwrap();
+        assert_eq!(res.text, "Cancelled.");
+        let body: serde_json::Value = serde_json::from_str(&post_rx.await.unwrap().body).unwrap();
+        assert_eq!(body["choice"], "deny");
+    }
+}
+
+#[tokio::test]
+async fn approval_wait_longer_than_timeout_seconds_still_succeeds() {
+    let event = serde_json::json!({
+        "event": "approval.request",
+        "run_id": "chatcmpl-wait",
+        "request_id": "req2",
+        "execution_generation": 2,
+        "description": "Restart service"
+    });
+    let (base, _post_rx) = spawn_approval_server(event, "200 OK", "Restarted.").await;
+    let adapter = HermesAdapter::new(http_agent(base));
+    let (confirm_tx, mut confirm_rx) = mpsc::channel::<ConfirmRequest>(4);
+    let mut req = turn(0.35);
+    req.confirm = Some(confirm_tx);
+
+    let handle = tokio::spawn(async move {
+        adapter
+            .run_turn(req, CancellationToken::new(), None)
+            .await
+            .expect("must not time out while waiting for user")
+    });
+
+    let c = confirm_rx.recv().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    c.reply.send(true).unwrap();
+
+    let res = handle.await.unwrap();
+    assert_eq!(res.text, "Restarted.");
+}
+
+#[tokio::test]
+async fn approval_post_failure_fails_closed() {
+    let event = serde_json::json!({
+        "event": "approval.request",
+        "run_id": "chatcmpl-err",
+        "request_id": "req3",
+        "execution_generation": 1,
+        "description": "Action"
+    });
+    let (base, _post_rx) =
+        spawn_approval_server(event, "500 Internal Server Error", "Should not succeed").await;
+    let adapter = HermesAdapter::new(http_agent(base));
+    let (confirm_tx, mut confirm_rx) = mpsc::channel::<ConfirmRequest>(4);
+    let mut req = turn(10.0);
+    req.confirm = Some(confirm_tx);
+
+    let handle =
+        tokio::spawn(async move { adapter.run_turn(req, CancellationToken::new(), None).await });
+
+    let c = confirm_rx.recv().await.unwrap();
+    c.reply.send(true).unwrap();
+
+    let err = handle.await.unwrap().expect_err("must fail closed");
+    assert!(err.0.contains("approval POST"), "{}", err.0);
+}
+
+#[tokio::test]
+async fn cancel_while_waiting_for_approval_drops_stream() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (gone_tx, gone_rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let _ = read_full_request(&mut sock).await;
+        let ev = serde_json::json!({
+            "event": "approval.request",
+            "run_id": "chatcmpl-cancel",
+            "request_id": "req4",
+            "description": "Wait forever"
+        });
+        let start = format!("{SSE_HEAD}event: approval.request\ndata: {ev}\n\n");
+        sock.write_all(start.as_bytes()).await.unwrap();
+        let mut tmp = [0u8; 64];
+        while matches!(sock.read(&mut tmp).await, Ok(n) if n > 0) {}
+        let _ = gone_tx.send(());
+    });
+
+    let adapter = HermesAdapter::new(http_agent(base));
+    let (confirm_tx, mut confirm_rx) = mpsc::channel::<ConfirmRequest>(4);
+    let mut req = turn(10.0);
+    req.confirm = Some(confirm_tx);
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+
+    let handle = tokio::spawn(async move { adapter.run_turn(req, cancel, None).await.unwrap() });
+    let _c = confirm_rx.recv().await.unwrap();
+    trigger.cancel();
+
+    let res = handle.await.unwrap();
+    assert!(res.interrupted);
+    assert_eq!(res.status, "interrupted");
+    tokio::time::timeout(Duration::from_secs(3), gone_rx)
+        .await
+        .expect("backend saw disconnect")
+        .unwrap();
 }

@@ -255,6 +255,7 @@ pub async fn handle_messages_send(
         backend_session_id: record.backend_session_id.clone(),
         timeout_seconds: state.config.server.turn_timeout_seconds,
         depth: DelegationDepth::Quick,
+        confirm: None,
     };
 
     let user_msg = state

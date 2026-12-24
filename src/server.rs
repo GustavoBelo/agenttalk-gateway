@@ -1195,6 +1195,7 @@ async fn handle_turn(
         backend_session_id: record.backend_session_id.clone(),
         timeout_seconds: state.config.server.turn_timeout_seconds,
         depth: DelegationDepth::Quick,
+        confirm: None,
     };
 
     if wants_stream {

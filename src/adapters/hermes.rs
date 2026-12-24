@@ -1,17 +1,24 @@
 //! Hermes Agent adapter supporting CLI (`stream-json`, local or SSH) and HTTP API.
 
 use std::env;
+use std::future::Future;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::adapters::{AdapterError, AgentAdapter, TurnEvent, TurnRequest, TurnResult};
+use crate::adapters::{
+    AdapterError, AgentAdapter, ConfirmRequest, TurnEvent, TurnRequest, TurnResult,
+};
 use crate::config::{AgentConfig, HermesTransport};
 use crate::policy::Sensitivity;
 
@@ -335,7 +342,7 @@ impl HermesAdapter {
             String::new()
         };
         if !api_key.is_empty() {
-            req = req.bearer_auth(api_key);
+            req = req.bearer_auth(&api_key);
         }
         if let Some(ref sid) = request.backend_session_id {
             req = req.header("X-Hermes-Session-Id", sid);
@@ -353,33 +360,64 @@ impl HermesAdapter {
             body["model"] = json!(model);
         }
 
-        // Filled as soon as the headers arrive, so a cancel still keeps a new session's id.
-        let header_sid = std::sync::Mutex::new(None::<String>);
-        let exchange = read_streamed_reply(req.json(&body), &header_sid);
-        let outcome = tokio::select! {
-            res = exchange => res?,
+        let mut remaining = Duration::from_secs_f64(request.timeout_seconds.max(0.0));
+        let connect_started = Instant::now();
+        let resp = tokio::select! {
+            res = req.json(&body).send() => {
+                res.map_err(|e| AdapterError(format!("Hermes HTTP connection failed: {e}")))?
+            }
             _ = cancel.cancelled() => {
-                let sid = header_sid.lock().ok().and_then(|g| g.clone());
                 return Ok(TurnResult {
                     text: String::new(),
-                    backend_session_id: sid.or(request.backend_session_id),
+                    backend_session_id: request.backend_session_id,
                     interrupted: true,
                     status: "interrupted",
                 });
             }
-            _ = tokio::time::sleep(Duration::from_secs_f64(request.timeout_seconds)) => {
+            _ = tokio::time::sleep(remaining) => {
                 return Err(AdapterError(format!(
                     "Hermes turn timed out after {:.0}s.",
                     request.timeout_seconds
                 )));
             }
         };
-        let text = outcome;
-        let returned_sid = header_sid
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
+        remaining = remaining.saturating_sub(connect_started.elapsed());
+
+        let status = resp.status();
+        // Filled as soon as the headers arrive, so a cancel still keeps a new session's id.
+        let returned_sid = resp
+            .headers()
+            .get("X-Hermes-Session-Id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
             .or(request.backend_session_id);
+        if !status.is_success() {
+            return Err(AdapterError(format!("Hermes HTTP {status}")));
+        }
+
+        let approval_ctx = ApprovalPostContext {
+            http: self.http.clone(),
+            base_url: self.config.base_url.clone(),
+            prefix,
+            api_key,
+        };
+        let Some(text) = read_streamed_reply(
+            resp,
+            remaining,
+            request.timeout_seconds,
+            request.confirm,
+            approval_ctx,
+            &cancel,
+        )
+        .await?
+        else {
+            return Ok(TurnResult {
+                text: String::new(),
+                backend_session_id: returned_sid,
+                interrupted: true,
+                status: "interrupted",
+            });
+        };
 
         if let Some(tx) = &events_tx
             && !text.is_empty()
@@ -401,45 +439,179 @@ impl HermesAdapter {
     }
 }
 
-/// Sends the request and gathers the streamed `chat.completion.chunk` deltas into the reply.
-async fn read_streamed_reply(
-    req: reqwest::RequestBuilder,
-    header_sid: &std::sync::Mutex<Option<String>>,
-) -> Result<String, AdapterError> {
-    let mut resp = req
+struct ApprovalMeta {
+    run_id: String,
+    request_id: String,
+    execution_generation: Option<Value>,
+}
+
+#[derive(Clone)]
+struct ApprovalPostContext {
+    http: reqwest::Client,
+    base_url: String,
+    prefix: String,
+    api_key: String,
+}
+
+async fn post_approval(
+    ctx: ApprovalPostContext,
+    meta: ApprovalMeta,
+    approved: bool,
+) -> Result<(), AdapterError> {
+    let url = format!(
+        "{}{}/v1/runs/{}/approval",
+        ctx.base_url, ctx.prefix, meta.run_id
+    );
+    let mut body = serde_json::Map::new();
+    body.insert("request_id".into(), json!(meta.request_id));
+    if let Some(exec_gen) = meta.execution_generation {
+        body.insert("execution_generation".into(), exec_gen);
+    }
+    body.insert(
+        "choice".into(),
+        json!(if approved { "once" } else { "deny" }),
+    );
+
+    let mut req = ctx.http.post(&url);
+    if !ctx.api_key.is_empty() {
+        req = req.bearer_auth(&ctx.api_key);
+    }
+    let resp = req
+        .json(&Value::Object(body))
         .send()
         .await
-        .map_err(|e| AdapterError(format!("Hermes HTTP connection failed: {e}")))?;
+        .map_err(|e| AdapterError(format!("Hermes approval POST failed: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(AdapterError(format!(
+            "Hermes approval POST returned HTTP {}",
+            resp.status()
+        )));
+    }
+    Ok(())
+}
 
-    let status = resp.status();
-    if let Some(sid) = resp
-        .headers()
-        .get("X-Hermes-Session-Id")
-        .and_then(|v| v.to_str().ok())
-        && let Ok(mut slot) = header_sid.lock()
-    {
-        *slot = Some(sid.to_string());
+fn parse_approval_request(data: &str) -> Result<(ApprovalMeta, String), AdapterError> {
+    let frame: Value = serde_json::from_str(data)
+        .map_err(|e| AdapterError(format!("Malformed Hermes approval.request event: {e}")))?;
+    let run_id = frame
+        .get("run_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !s.contains('/')
+                && !s.contains('?')
+                && !s.contains('#')
+                && !s.contains("..")
+        })
+        .ok_or_else(|| AdapterError("Hermes approval.request missing valid run_id.".into()))?
+        .to_string();
+    let request_id = frame
+        .get("request_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AdapterError("Hermes approval.request missing request_id.".into()))?
+        .to_string();
+    let execution_generation = frame
+        .get("execution_generation")
+        .filter(|v| !v.is_null())
+        .cloned();
+    let raw_desc = frame
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            frame
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("");
+    let description: String = raw_desc.chars().take(200).collect();
+    Ok((
+        ApprovalMeta {
+            run_id,
+            request_id,
+            execution_generation,
+        },
+        description,
+    ))
+}
+
+async fn sleep_until_opt(deadline: Option<Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending().await,
     }
-    if !status.is_success() {
-        return Err(AdapterError(format!("Hermes HTTP {status}")));
-    }
+}
+
+/// Gathers streamed `chat.completion.chunk` deltas into the final reply while handling any
+/// `approval.request` events inline. Returns `Ok(None)` when cancelled.
+///
+/// Time spent waiting for a human confirmation does not burn `remaining_budget`, so a user taking
+/// a minute to confirm does not time out a turn with a shorter backend timeout.
+async fn read_streamed_reply(
+    mut resp: reqwest::Response,
+    mut remaining_budget: Duration,
+    timeout_seconds: f64,
+    confirm_tx: Option<mpsc::Sender<ConfirmRequest>>,
+    approval_ctx: ApprovalPostContext,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, AdapterError> {
+    type WaitingFut = Pin<Box<dyn Future<Output = (ApprovalMeta, bool)> + Send>>;
+    type PostingFut = Pin<Box<dyn Future<Output = Result<(), AdapterError>> + Send>>;
+
+    let mut waiting_replies: FuturesUnordered<WaitingFut> = FuturesUnordered::new();
+    let mut posting_replies: FuturesUnordered<PostingFut> = FuturesUnordered::new();
+    let mut timer_started: Option<Instant> = None;
 
     let mut pending: Vec<u8> = Vec::new();
     let mut text = String::new();
     let mut event: Option<String> = None;
     let mut finished = false;
     let mut eof = false;
+
     'read: loop {
         if !eof {
-            match resp
-                .chunk()
-                .await
-                .map_err(|e| AdapterError(format!("Hermes HTTP stream failed: {e}")))?
-            {
-                Some(chunk) => pending.extend_from_slice(&chunk),
-                None => {
-                    eof = true;
-                    pending.push(b'\n');
+            if waiting_replies.is_empty() {
+                if timer_started.is_none() {
+                    timer_started = Some(Instant::now());
+                }
+            } else if let Some(started) = timer_started.take() {
+                remaining_budget = remaining_budget.saturating_sub(started.elapsed());
+            }
+            let deadline = timer_started.map(|s| s + remaining_budget);
+
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(None),
+                _ = sleep_until_opt(deadline), if deadline.is_some() => {
+                    return Err(AdapterError(format!(
+                        "Hermes turn timed out after {:.0}s.",
+                        timeout_seconds
+                    )));
+                }
+                Some((meta, approved)) = waiting_replies.next(), if !waiting_replies.is_empty() => {
+                    let ctx = approval_ctx.clone();
+                    posting_replies.push(Box::pin(post_approval(ctx, meta, approved)));
+                    continue 'read;
+                }
+                Some(post_res) = posting_replies.next(), if !posting_replies.is_empty() => {
+                    post_res?;
+                    continue 'read;
+                }
+                chunk_res = resp.chunk() => {
+                    match chunk_res
+                        .map_err(|e| AdapterError(format!("Hermes HTTP stream failed: {e}")))?
+                    {
+                        Some(chunk) => pending.extend_from_slice(&chunk),
+                        None => {
+                            eof = true;
+                            pending.push(b'\n');
+                        }
+                    }
                 }
             }
         }
@@ -462,6 +634,35 @@ async fn read_streamed_reply(
             // non-streaming reply carried only the final message, so keep just that.
             if event.as_deref() == Some("hermes.tool.progress") {
                 text.clear();
+                continue;
+            }
+            if event.as_deref() == Some("approval.request") {
+                text.clear();
+                let (meta, description) = parse_approval_request(data)?;
+                if let Some(tx) = confirm_tx.clone() {
+                    if let Some(started) = timer_started.take() {
+                        remaining_budget = remaining_budget.saturating_sub(started.elapsed());
+                    }
+                    let id = meta.request_id.clone();
+                    waiting_replies.push(Box::pin(async move {
+                        let (reply_tx, reply_rx) = oneshot::channel();
+                        let approved = match tx
+                            .send(ConfirmRequest {
+                                id,
+                                description,
+                                reply: reply_tx,
+                            })
+                            .await
+                        {
+                            Ok(()) => reply_rx.await.unwrap_or(false),
+                            Err(_) => false,
+                        };
+                        (meta, approved)
+                    }));
+                } else {
+                    let ctx = approval_ctx.clone();
+                    posting_replies.push(Box::pin(post_approval(ctx, meta, false)));
+                }
                 continue;
             }
             if event.is_some() {
@@ -499,13 +700,38 @@ async fn read_streamed_reply(
             break;
         }
     }
+
+    if let Some(started) = timer_started.take() {
+        remaining_budget = remaining_budget.saturating_sub(started.elapsed());
+    }
+    // Fail closed if an approval POST errored just as the stream closed.
+    if !posting_replies.is_empty() {
+        let drain_deadline = Instant::now() + remaining_budget;
+        while !posting_replies.is_empty() {
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(None),
+                _ = tokio::time::sleep_until(drain_deadline) => {
+                    return Err(AdapterError(format!(
+                        "Hermes turn timed out after {:.0}s.",
+                        timeout_seconds
+                    )));
+                }
+                res = posting_replies.next() => {
+                    if let Some(res) = res {
+                        res?;
+                    }
+                }
+            }
+        }
+    }
+
     // A stream cut short would otherwise pass off a half answer, or nothing, as complete.
     if !finished {
         return Err(AdapterError(
             "Hermes stream ended before the reply was complete.".into(),
         ));
     }
-    Ok(text.trim().to_string())
+    Ok(Some(text.trim().to_string()))
 }
 
 #[async_trait]

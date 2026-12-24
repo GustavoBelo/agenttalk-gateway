@@ -8,7 +8,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::Value;
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{AdapterKind, AgentConfig, DelegationDepth};
@@ -17,6 +17,14 @@ use crate::policy::Sensitivity;
 #[derive(Debug, Error)]
 #[error("{0}")]
 pub struct AdapterError(pub String);
+
+/// A backend tool call waiting on explicit human approval before it can run.
+#[derive(Debug)]
+pub struct ConfirmRequest {
+    pub id: String,
+    pub description: String,
+    pub reply: oneshot::Sender<bool>,
+}
 
 #[derive(Debug, Clone)]
 pub struct TurnRequest {
@@ -30,6 +38,8 @@ pub struct TurnRequest {
     pub timeout_seconds: f64,
     /// How much work the turn needs; the adapter picks the model and reasoning effort for it.
     pub depth: DelegationDepth,
+    /// When set, backend approval requests are forwarded here; absent or closed denies.
+    pub confirm: Option<mpsc::Sender<ConfirmRequest>>,
 }
 
 #[derive(Debug, Clone)]
