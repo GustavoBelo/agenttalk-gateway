@@ -4,6 +4,7 @@ pub mod adapters;
 pub mod auth;
 pub mod cards;
 pub mod config;
+pub mod confirm;
 pub mod policy;
 pub mod push;
 pub mod server;

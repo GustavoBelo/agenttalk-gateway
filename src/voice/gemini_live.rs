@@ -19,6 +19,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{DelegationDepth, GeminiBackendKind, TokenPrincipal, VoiceEngineId};
+use crate::confirm::ConfirmRegistry;
 use crate::server::GatewayState;
 use crate::voice::coding_dispatch::{self, CODING_PLAN_TOOL, CODING_STATUS_TOOL, SessionDispatch};
 use crate::voice::delegation::{
@@ -443,11 +444,11 @@ async fn flush_role(
     transcript_buf: &Arc<Mutex<TranscriptRingBuffer>>,
     server_tx: &mpsc::Sender<LiveServerEvent>,
     skip_transcript_buf: bool,
-) {
+) -> Option<String> {
     let text = acc.trim().to_string();
     acc.clear();
     if text.is_empty() {
-        return;
+        return None;
     }
     if !skip_transcript_buf {
         transcript_buf
@@ -458,10 +459,11 @@ async fn flush_role(
     let _ = server_tx
         .send(LiveServerEvent::Transcript {
             role: role.into(),
-            text,
+            text: text.clone(),
             is_final: true,
         })
         .await;
+    Some(text)
 }
 
 impl TurnTranscript {
@@ -470,11 +472,16 @@ impl TurnTranscript {
         buf: &Arc<Mutex<TranscriptRingBuffer>>,
         tx: &mpsc::Sender<LiveServerEvent>,
         dispatch: Option<&SessionDispatch>,
+        confirm: &ConfirmRegistry,
+        session_id: &str,
     ) {
         let skip_buf = std::mem::take(&mut self.user_approved_coding);
-        flush_role("user", &mut self.user, buf, tx, skip_buf).await;
+        let flushed = flush_role("user", &mut self.user, buf, tx, skip_buf).await;
         if let Some(d) = dispatch {
             d.end_user_turn();
+        }
+        if let Some(ref text) = flushed {
+            confirm.on_user_final(session_id, text);
         }
     }
 
@@ -484,8 +491,11 @@ impl TurnTranscript {
         buf: &Arc<Mutex<TranscriptRingBuffer>>,
         tx: &mpsc::Sender<LiveServerEvent>,
         dispatch: Option<&SessionDispatch>,
+        confirm: &ConfirmRegistry,
+        session_id: &str,
     ) {
-        self.flush_user(buf, tx, dispatch).await;
+        self.flush_user(buf, tx, dispatch, confirm, session_id)
+            .await;
         flush_role("assistant", &mut self.assistant, buf, tx, false).await;
     }
 }
@@ -572,6 +582,8 @@ pub async fn run_gemini_live_session_with_timing(
                         &transcript_buf,
                         server_tx,
                         state.coding_dispatch.get(&params.session_id).as_deref(),
+                        &state.confirmations,
+                        &params.session_id,
                     )
                     .await;
                 return EngineExitReason::Fallback {
@@ -591,6 +603,8 @@ pub async fn run_gemini_live_session_with_timing(
                         &transcript_buf,
                         server_tx,
                         state.coding_dispatch.get(&params.session_id).as_deref(),
+                        &state.confirmations,
+                        &params.session_id,
                     )
                     .await;
                 return EngineExitReason::Fallback {
@@ -636,6 +650,8 @@ pub async fn run_gemini_live_session_with_timing(
                     &transcript_buf,
                     server_tx,
                     state.coding_dispatch.get(&params.session_id).as_deref(),
+                    &state.confirmations,
+                    &params.session_id,
                 )
                 .await;
             return EngineExitReason::Fallback {
@@ -664,22 +680,32 @@ pub async fn run_gemini_live_session_with_timing(
                         }
                         Some(LiveClientEvent::SwitchEngine { engine }) => {
                             cancel_active_calls(&mut active_calls);
-                            transcripts.flush_all(
-                &transcript_buf,
-                server_tx,
-                state.coding_dispatch.get(&params.session_id).as_deref(),
-            ).await;
+                            transcripts
+                                .flush_all(
+                                    &transcript_buf,
+                                    server_tx,
+                                    state.coding_dispatch.get(&params.session_id).as_deref(),
+                                    &state.confirmations,
+                                    &params.session_id,
+                                )
+                                .await;
                             let _ = ws_write.send(WsMessage::Close(None)).await;
                             return EngineExitReason::SwitchRequested { target: engine };
                         }
                         Some(LiveClientEvent::BargeIn) => {
-                            cancel_active_calls(&mut active_calls);
+                            if !state.confirmations.has_active(&params.session_id) {
+                                cancel_active_calls(&mut active_calls);
+                            }
                             bot_speaking = false;
-                            transcripts.flush_all(
-                &transcript_buf,
-                server_tx,
-                state.coding_dispatch.get(&params.session_id).as_deref(),
-            ).await;
+                            transcripts
+                                .flush_all(
+                                    &transcript_buf,
+                                    server_tx,
+                                    state.coding_dispatch.get(&params.session_id).as_deref(),
+                                    &state.confirmations,
+                                    &params.session_id,
+                                )
+                                .await;
                             let _ = server_tx.send(LiveServerEvent::PlaybackFlush).await;
                             let _ = server_tx.send(LiveServerEvent::State { state: "listening" }).await;
                             if let Some((_, reason)) = pending_stop {
@@ -937,12 +963,18 @@ pub async fn run_gemini_live_session_with_timing(
                     if let Some(sc) = val.get("serverContent") {
                         if sc.get("interrupted").and_then(Value::as_bool).unwrap_or(false) {
                             bot_speaking = false;
-                            cancel_active_calls(&mut active_calls);
-                            transcripts.flush_all(
-                &transcript_buf,
-                server_tx,
-                state.coding_dispatch.get(&params.session_id).as_deref(),
-            ).await;
+                            if !state.confirmations.has_active(&params.session_id) {
+                                cancel_active_calls(&mut active_calls);
+                            }
+                            transcripts
+                                .flush_all(
+                                    &transcript_buf,
+                                    server_tx,
+                                    state.coding_dispatch.get(&params.session_id).as_deref(),
+                                    &state.confirmations,
+                                    &params.session_id,
+                                )
+                                .await;
                             let _ = server_tx.send(LiveServerEvent::PlaybackFlush).await;
                             let _ = server_tx
                                 .send(LiveServerEvent::State { state: "listening" })
@@ -963,6 +995,9 @@ pub async fn run_gemini_live_session_with_timing(
                         {
                             transcripts.user.push_str(frag);
                             emit_partial("user", &transcripts.user, server_tx).await;
+                            state
+                                .confirmations
+                                .on_user_partial(&params.session_id, &transcripts.user);
                             // Approval is the user's own voice only: assistant text never gets here.
                             // Do not push clientContent into Gemini Live while realtimeInput audio
                             // is streaming (it can stall the session); the PWA shows the Meta event
@@ -987,13 +1022,18 @@ pub async fn run_gemini_live_session_with_timing(
                             .filter(|s| !s.is_empty())
                         {
                             // The user finished speaking once the bot starts answering.
-                            transcripts.flush_user(
-                                &transcript_buf,
-                                server_tx,
-                                state.coding_dispatch.get(&params.session_id).as_deref(),
-                            ).await;
+                            transcripts
+                                .flush_user(
+                                    &transcript_buf,
+                                    server_tx,
+                                    state.coding_dispatch.get(&params.session_id).as_deref(),
+                                    &state.confirmations,
+                                    &params.session_id,
+                                )
+                                .await;
                             transcripts.assistant.push_str(frag);
                             emit_partial("assistant", &transcripts.assistant, server_tx).await;
+                            state.confirmations.on_assistant_transcript(&params.session_id);
                         }
 
                         if let Some(parts) = sc
@@ -1021,11 +1061,15 @@ pub async fn run_gemini_live_session_with_timing(
                                 };
                                 if !bot_speaking {
                                     bot_speaking = true;
-                                    transcripts.flush_user(
-                                &transcript_buf,
-                                server_tx,
-                                state.coding_dispatch.get(&params.session_id).as_deref(),
-                            ).await;
+                                    transcripts
+                                        .flush_user(
+                                            &transcript_buf,
+                                            server_tx,
+                                            state.coding_dispatch.get(&params.session_id).as_deref(),
+                                            &state.confirmations,
+                                            &params.session_id,
+                                        )
+                                        .await;
                                     let _ = server_tx
                                         .send(LiveServerEvent::State { state: "speaking" })
                                         .await;
@@ -1041,11 +1085,15 @@ pub async fn run_gemini_live_session_with_timing(
 
                         if sc.get("turnComplete").and_then(Value::as_bool).unwrap_or(false) {
                             bot_speaking = false;
-                            transcripts.flush_all(
-                &transcript_buf,
-                server_tx,
-                state.coding_dispatch.get(&params.session_id).as_deref(),
-            ).await;
+                            transcripts
+                                .flush_all(
+                                    &transcript_buf,
+                                    server_tx,
+                                    state.coding_dispatch.get(&params.session_id).as_deref(),
+                                    &state.confirmations,
+                                    &params.session_id,
+                                )
+                                .await;
                             // The spoken "let me check" ends before the delegation does: keep
                             // showing work until its result has been answered.
                             let ui_state = if active_calls.is_empty() { "listening" } else { "processing" };
@@ -1064,11 +1112,15 @@ pub async fn run_gemini_live_session_with_timing(
                         .and_then(Value::as_array)
                     {
                         // The user turn that triggered the call is complete.
-                        transcripts.flush_user(
+                        transcripts
+                            .flush_user(
                                 &transcript_buf,
                                 server_tx,
                                 state.coding_dispatch.get(&params.session_id).as_deref(),
-                            ).await;
+                                &state.confirmations,
+                                &params.session_id,
+                            )
+                            .await;
                         for call in fcalls {
                             let call_id = call
                                 .get("id")
@@ -1257,6 +1309,8 @@ pub async fn run_gemini_live_session_with_timing(
                 &transcript_buf,
                 server_tx,
                 state.coding_dispatch.get(&params.session_id).as_deref(),
+                &state.confirmations,
+                &params.session_id,
             )
             .await;
 

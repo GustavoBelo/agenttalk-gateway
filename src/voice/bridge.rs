@@ -149,6 +149,7 @@ struct DocumentSlot<'a> {
     session_id: String,
     doc_generation: u64,
     dispatch_generation: Option<u64>,
+    confirm_generation: u64,
 }
 
 impl Drop for DocumentSlot<'_> {
@@ -159,6 +160,9 @@ impl Drop for DocumentSlot<'_> {
         if let Some(generation) = self.dispatch_generation {
             self.state.coding_dispatch.end(&self.session_id, generation);
         }
+        self.state
+            .confirmations
+            .end_live(&self.session_id, self.confirm_generation);
     }
 }
 
@@ -180,16 +184,20 @@ async fn run_live_bridge(
             .begin(&session_id, &principal.subject, &principal.channel);
     // Only a logged-in web user on the allowlist gets coding dispatch; the slot's Drop ends it.
     let dispatch_generation = state.coding_dispatch.begin(&session_id, &principal);
+
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (client_tx, mut client_rx) = mpsc::channel::<LiveClientEvent>(128);
+    let (server_tx, mut server_rx) = mpsc::channel::<LiveServerEvent>(128);
+    let confirm_generation = state
+        .confirmations
+        .begin_live(&session_id, server_tx.clone());
     let _document_slot = DocumentSlot {
         state: &state,
         session_id: session_id.clone(),
         doc_generation,
         dispatch_generation,
+        confirm_generation,
     };
-
-    let (mut ws_tx, mut ws_rx) = socket.split();
-    let (client_tx, mut client_rx) = mpsc::channel::<LiveClientEvent>(128);
-    let (server_tx, mut server_rx) = mpsc::channel::<LiveServerEvent>(128);
 
     // Pump incoming client WebSocket frames into LiveClientEvent channel
     let reader_task = tokio::spawn(async move {

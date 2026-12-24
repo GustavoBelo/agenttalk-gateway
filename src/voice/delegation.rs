@@ -15,9 +15,10 @@ use unicode_normalization::UnicodeNormalization;
 use crate::adapters::{TurnEvent, TurnRequest};
 use crate::auth::{require_session_ownership, validate_shared_context_channels};
 use crate::config::{DelegationDepth, TokenPrincipal};
+use crate::confirm::{StartTurnOutcome, TurnMeta, VoicePendingAction, VoiceReplyFormat};
 use crate::policy::{Sensitivity, authorize_turn_intent, build_adapter_prompt};
 use crate::server::GatewayState;
-use crate::store::{TurnInsert, random_id};
+use crate::store::random_id;
 use crate::voice::documents::SessionDocument;
 
 pub const VOICE_LIVE_TURN_NOTE_PT: &str = "\
@@ -451,6 +452,9 @@ pub enum DelegationOutcome {
         sensitivity: Sensitivity,
         duration_ms: u64,
     },
+    NeedsConfirmation {
+        description: String,
+    },
     Interrupted {
         turn_id: String,
     },
@@ -467,8 +471,42 @@ pub enum DelegationOutcome {
 
 impl DelegationOutcome {
     pub fn to_voice_response_text(&self, language: &str) -> String {
+        self.to_voice_response_text_for(language, false)
+    }
+
+    pub fn to_voice_response_text_for(&self, language: &str, codex_handoff: bool) -> String {
         match self {
             Self::Completed { text, .. } => text.clone(),
+            Self::NeedsConfirmation { description } => {
+                let pt = is_portuguese(language);
+                match (pt, codex_handoff) {
+                    (true, false) => format!(
+                        "A ação ainda NÃO foi executada. Pergunte agora à pessoa em uma frase \
+                         curta se ela confirma, dizendo o que é: {description}. Depois que ela \
+                         responder, chame esta mesma ferramenta novamente com a resposta dela \
+                         para concluir e saber o resultado. Nunca diga que já foi feito antes \
+                         disso."
+                    ),
+                    (true, true) => format!(
+                        "A ação ainda NÃO foi executada. Pergunte agora à pessoa em uma frase \
+                         curta se ela confirma, dizendo o que é: {description}. Depois que ela \
+                         responder, delegue novamente com a resposta dela para concluir e saber \
+                         o resultado. Nunca diga que já foi feito antes disso."
+                    ),
+                    (false, false) => format!(
+                        "The action has NOT been done yet. Ask the person now in one short \
+                         sentence whether they confirm it, saying what it is: {description}. \
+                         After they answer, call this same tool again with their answer to \
+                         finish and learn the result. Never say it is done before that."
+                    ),
+                    (false, true) => format!(
+                        "The action has NOT been done yet. Ask the person now in one short \
+                         sentence whether they confirm it, saying what it is: {description}. \
+                         After they answer, hand off again with their answer to finish and \
+                         learn the result. Never say it is done before that."
+                    ),
+                }
+            }
             Self::Interrupted { .. } => {
                 if is_portuguese(language) {
                     "Pedido cancelado porque você interrompeu.".into()
@@ -656,6 +694,21 @@ pub async fn execute_delegation(
         };
     }
 
+    match state
+        .confirmations
+        .handle_voice_pending(
+            &state,
+            &record.session_id,
+            language,
+            principal.speaker_label(),
+            cancel.clone(),
+        )
+        .await
+    {
+        VoicePendingAction::ProceedNewTurn => {}
+        VoicePendingAction::Outcome(outcome) => return outcome,
+    }
+
     let sensitivity = match authorize_turn_intent(principal, trimmed, requested_intent) {
         Ok(s) => s,
         Err(_) => {
@@ -710,24 +763,23 @@ pub async fn execute_delegation(
     );
 
     let turn_id = random_id("turn");
-    let turn_cancel =
-        match state.acquire_turn_with_token(&record.session_id, turn_id.clone(), cancel) {
-            Ok(tok) => tok,
-            Err(err) if err.status == StatusCode::CONFLICT => {
-                return DelegationOutcome::Busy {
-                    message: if is_portuguese(language) {
-                        "Já existe um pedido em andamento; aguarde terminar.".into()
-                    } else {
-                        "Another request is already in progress; please wait.".into()
-                    },
-                };
-            }
-            Err(err) => {
-                return DelegationOutcome::Failed {
-                    message: err.message,
-                };
-            }
-        };
+    let run_cancel = match state.acquire_turn(&record.session_id, turn_id.clone()) {
+        Ok(tok) => tok,
+        Err(err) if err.status == StatusCode::CONFLICT => {
+            return DelegationOutcome::Busy {
+                message: if is_portuguese(language) {
+                    "Já existe um pedido em andamento; aguarde terminar.".into()
+                } else {
+                    "Another request is already in progress; please wait.".into()
+                },
+            };
+        }
+        Err(err) => {
+            return DelegationOutcome::Failed {
+                message: err.message,
+            };
+        }
+    };
 
     let adapter = Arc::clone(&state.adapters[&record.agent]);
     let turn_req = TurnRequest {
@@ -743,62 +795,71 @@ pub async fn execute_delegation(
         confirm: None,
     };
 
-    let started = Instant::now();
-    let result = adapter
-        .run_turn(turn_req.clone(), turn_cancel, events_tx)
-        .await;
-    state.release_turn(&record.session_id, &turn_id);
+    let meta = TurnMeta {
+        turn_id: turn_id.clone(),
+        session_id: record.session_id.clone(),
+        subject: principal.subject.clone(),
+        channel: record.channel.clone(),
+        user_text: trimmed.to_string(),
+        sensitivity,
+        started: Instant::now(),
+        voice_documents: Some(documents),
+        voice_format: Some(VoiceReplyFormat {
+            language: language.to_string(),
+            max_chars: state.config.voice.max_delegation_reply_chars,
+            speaker_label: principal.speaker_label().to_string(),
+        }),
+    };
 
-    let duration_ms = started.elapsed().as_millis() as u64;
-    match result {
-        Ok(res) => {
-            if let Some(ref bsid) = res.backend_session_id {
-                let _ = state
-                    .store
-                    .update_backend_session_id(&record.session_id, bsid);
-            }
-            let _ = state.store.record_turn(TurnInsert {
-                turn_id: &turn_id,
-                session_id: &record.session_id,
-                subject: &principal.subject,
-                channel: &record.channel,
-                user_text: trimmed,
-                reply_text: &res.text,
-                sensitivity: sensitivity.as_str(),
-                status: res.status,
-                interrupted: res.interrupted,
-                duration_ms,
-            });
-
-            if res.interrupted {
-                DelegationOutcome::Interrupted { turn_id }
+    match state
+        .confirmations
+        .start_turn(
+            Arc::clone(&state),
+            adapter,
+            turn_req,
+            run_cancel,
+            cancel,
+            events_tx,
+            meta,
+        )
+        .await
+    {
+        StartTurnOutcome::NeedsConfirmation { description, .. } => {
+            DelegationOutcome::NeedsConfirmation { description }
+        }
+        StartTurnOutcome::Finished(Ok(done)) => {
+            if done.result.interrupted {
+                DelegationOutcome::Interrupted {
+                    turn_id: done.turn_id,
+                }
             } else {
-                state
-                    .session_documents
-                    .mark_delivered(&record.session_id, &documents);
                 let clean = plain_for_voice(
-                    &res.text,
+                    &done.result.text,
                     state.config.voice.max_delegation_reply_chars,
                     language,
                 );
                 let clean = strip_leading_address(&clean, principal.speaker_label());
                 DelegationOutcome::Completed {
-                    turn_id,
+                    turn_id: done.turn_id,
                     text: clean,
-                    sensitivity,
-                    duration_ms,
+                    sensitivity: done.sensitivity,
+                    duration_ms: done.duration_ms,
                 }
             }
         }
-        Err(err) if err.0.starts_with("Hermes turn timed out after") => DelegationOutcome::Failed {
-            message: if is_portuguese(language) {
-                "Demorou demais, então cancelei esse pedido. Diga se quer que eu tente de novo."
-                    .into()
-            } else {
-                "That took too long, so I cancelled it. Say if you want me to try again.".into()
-            },
-        },
-        Err(err) => DelegationOutcome::Failed {
+        StartTurnOutcome::Finished(Err(err))
+            if err.0.starts_with("Hermes turn timed out after") =>
+        {
+            DelegationOutcome::Failed {
+                message: if is_portuguese(language) {
+                    "Demorou demais, então cancelei esse pedido. Diga se quer que eu tente de novo."
+                        .into()
+                } else {
+                    "That took too long, so I cancelled it. Say if you want me to try again.".into()
+                },
+            }
+        }
+        StartTurnOutcome::Finished(Err(err)) => DelegationOutcome::Failed {
             message: if is_portuguese(language) {
                 format!("O agente falhou ao processar o pedido: {}", err.0)
             } else {

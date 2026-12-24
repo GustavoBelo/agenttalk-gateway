@@ -33,8 +33,8 @@ use crate::config::{
 use crate::server::GatewayState;
 use crate::voice::coding_dispatch;
 use crate::voice::delegation::{
-    TranscriptRingBuffer, build_voice_system_prompt, execute_delegation, is_junk_delegation,
-    is_portuguese,
+    DelegationOutcome, TranscriptRingBuffer, build_voice_system_prompt, execute_delegation,
+    is_junk_delegation, is_portuguese,
 };
 use crate::voice::meter::{CodexRateLimitSnapshot, VoiceMeter};
 use crate::voice::show_link;
@@ -779,6 +779,7 @@ impl WebRtcHelperProcess {
 struct DelegationDone {
     item_id: String,
     response_text: String,
+    needs_confirmation: bool,
     via_oai_dc: bool,
     /// Token of the task that produced this result; cancelled means a barge-in discarded it.
     cancel: CancellationToken,
@@ -1218,7 +1219,9 @@ pub async fn run_codex_live_session_with_timing(
                         break EngineExitReason::SwitchRequested { target: engine };
                     }
                     Some(LiveClientEvent::BargeIn) => {
-                        if let Some(tok) = active_deleg_cancel.take() {
+                        if !state.confirmations.has_active(&params.session_id)
+                            && let Some(tok) = active_deleg_cancel.take()
+                        {
                             tok.cancel();
                         }
                         bot_speech = BotSpeech::default();
@@ -1276,12 +1279,16 @@ pub async fn run_codex_live_session_with_timing(
                     // bookkeeping of a newer delegation started after the barge-in.
                     if !delegation_done_is_stale(&done) {
                         active_deleg_cancel = None;
-                        let prefix = if is_portuguese(&params.language) {
-                            "Resultado da tarefa (responda ao usuário de forma breve e natural): "
+                        let msg_text = if done.needs_confirmation {
+                            done.response_text
                         } else {
-                            "Task result (answer the user briefly and naturally): "
+                            let prefix = if is_portuguese(&params.language) {
+                                "Resultado da tarefa (responda ao usuário de forma breve e natural): "
+                            } else {
+                                "Task result (answer the user briefly and naturally): "
+                            };
+                            format!("{prefix}{}", done.response_text)
                         };
-                        let msg_text = format!("{prefix}{}", done.response_text);
                         let _ = send_delegation_response(
                             &server,
                             &mut helper_opt,
@@ -1599,6 +1606,13 @@ async fn record_utterance(
     }
     if repeat {
         return;
+    }
+    if role == "assistant" {
+        state
+            .confirmations
+            .on_assistant_transcript(&params.session_id);
+    } else if role == "user" && !approved {
+        state.confirmations.on_user_final(&params.session_id, text);
     }
     if !approved {
         transcript_buf
@@ -1918,7 +1932,7 @@ async fn handle_delegation_item(
         return;
     }
 
-    if is_junk_delegation(&req_text) {
+    if !state.confirmations.has_active(&params.session_id) && is_junk_delegation(&req_text) {
         let reply = if is_portuguese(&params.language) {
             "O usuário estava apenas conversando, não pedindo uma tarefa. Responda de forma breve e natural; não há nada a executar."
         } else {
@@ -2011,6 +2025,7 @@ fn spawn_delegation_task(
                 .send(DelegationDone {
                     item_id,
                     response_text,
+                    needs_confirmation: false,
                     via_oai_dc,
                     cancel: cancel_done,
                 })
@@ -2034,11 +2049,13 @@ fn spawn_delegation_task(
             DelegationDepth::Quick,
         )
         .await;
-        let response_text = outcome.to_voice_response_text(&lang);
+        let needs_confirmation = matches!(outcome, DelegationOutcome::NeedsConfirmation { .. });
+        let response_text = outcome.to_voice_response_text_for(&lang, true);
         let _ = deleg_tx
             .send(DelegationDone {
                 item_id,
                 response_text,
+                needs_confirmation,
                 via_oai_dc,
                 cancel: cancel_done,
             })
@@ -2342,6 +2359,7 @@ mod tests {
         let done = |cancel: CancellationToken| DelegationDone {
             item_id: "i".into(),
             response_text: String::new(),
+            needs_confirmation: false,
             via_oai_dc: true,
             cancel,
         };

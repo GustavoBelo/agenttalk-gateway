@@ -28,11 +28,13 @@ use crate::auth::{
     validate_shared_context_channels, verify_password, verify_password_dummy,
 };
 use crate::config::{DelegationDepth, GatewayConfig, GeminiBackendKind, TokenPrincipal};
+use crate::confirm::{
+    ConfirmRegistry, StartTurnOutcome, TapError, TextPendingAction, TextTurnResult, TurnMeta,
+    text_question,
+};
 use crate::policy::{authorize_turn_intent, build_adapter_prompt};
 use crate::push::{VapidKeyPair, WebPushSender};
-use crate::store::{
-    SessionRecord, SessionStore, TurnInsert, WebSessionInsert, WebSessionRecord, random_id,
-};
+use crate::store::{SessionRecord, SessionStore, WebSessionInsert, WebSessionRecord, random_id};
 use crate::voice::coding_dispatch::CodingDispatchRegistry;
 use crate::voice::documents::{
     DocumentKind, SessionDocuments, unsupported_type_error, upload_too_large_error,
@@ -60,6 +62,7 @@ pub struct GatewayState {
     pub voice_orchestrator: EngineOrchestrator,
     pub session_documents: SessionDocuments,
     pub coding_dispatch: CodingDispatchRegistry,
+    pub confirmations: ConfirmRegistry,
     pub adapters: BTreeMap<String, Arc<dyn AgentAdapter>>,
     /// `None` unless `[web.push]` is enabled and its key loads.
     pub push: Option<WebPushSender>,
@@ -93,6 +96,7 @@ impl GatewayState {
         let voice_orchestrator = EngineOrchestrator::new();
         let session_documents = SessionDocuments::new(config.voice.documents.clone());
         let coding_dispatch = CodingDispatchRegistry::new(&config.voice.coding_dispatch);
+        let confirmations = ConfirmRegistry::new();
         let authenticator = Authenticator::new(config.tokens.clone());
         let login_limiter = LoginRateLimiter::default();
         let adapters = config
@@ -111,6 +115,7 @@ impl GatewayState {
             voice_orchestrator,
             session_documents,
             coding_dispatch,
+            confirmations,
             adapters,
             push,
             active_turns: Mutex::new(HashMap::new()),
@@ -227,6 +232,7 @@ impl GatewayState {
         for turn in active {
             turn.cancel.cancel();
         }
+        self.confirmations.cancel_all();
     }
 
     fn get_active_turn(&self, session_id: &str) -> Option<ActiveTurn> {
@@ -348,6 +354,10 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route(
             "/v1/sessions/{session_id}/interrupt",
             post(handle_interrupt),
+        )
+        .route(
+            "/v1/sessions/{session_id}/confirmations/{id}",
+            post(handle_confirm_decision),
         )
         .route(
             "/v1/sessions/{session_id}/live",
@@ -881,6 +891,7 @@ async fn handle_delete_session(
     if let Some(active) = state.get_active_turn(&record.session_id) {
         active.cancel.cancel();
     }
+    state.confirmations.cancel_session(&record.session_id);
     state.store.close_session(&record.session_id).map_err(|e| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -952,6 +963,60 @@ async fn handle_interrupt(
         "supported": true,
         "status": "interrupted",
     })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ConfirmDecisionBody {
+    approve: bool,
+}
+
+/// `POST /v1/sessions/{session_id}/confirmations/{id}`: explicit human approval from the web
+/// app. Restricted to cookie sessions with same-origin headers and session ownership; bearer
+/// tokens are always rejected so an automation client cannot self-approve.
+async fn handle_confirm_decision(
+    State(state): State<Arc<GatewayState>>,
+    Path((session_id, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<ConfirmDecisionBody>,
+) -> Result<Response, ApiError> {
+    if auth_header(&headers).is_some() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Confirmation endpoint requires a web session cookie, not a bearer token.",
+        ));
+    }
+    let (_session, principal) = state.authenticate_cookie_session(&headers)?;
+    require_same_origin(&headers, false)?;
+    require_scope(&principal, "session:chat", None)?;
+    let record = load_owned_session(&state, &principal, &session_id)?;
+
+    match state
+        .confirmations
+        .resolve_by_tap(&record.session_id, &id, body.approve)
+    {
+        Ok(()) => {
+            let mut resp = Json(json!({
+                "id": id,
+                "approved": body.approve,
+                "by": "tap",
+            }))
+            .into_response();
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            Ok(resp)
+        }
+        Err(TapError::NotFound) => Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Confirmation not found.",
+        )),
+        Err(TapError::AlreadyDecided) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "already_decided",
+            "Confirmation was already decided.",
+        )),
+    }
 }
 
 /// Decodes percent-escapes as `encodeURIComponent` produces them. An invalid escape or non-UTF-8
@@ -1210,6 +1275,121 @@ async fn handle_turn(
     }
 }
 
+enum TextTurnOutcome {
+    Finished {
+        turn_id: String,
+        status: &'static str,
+        text: String,
+        sensitivity: &'static str,
+        interrupted: bool,
+        duration_ms: u64,
+        /// True when the response text came from the confirmation flow (no prior `text.delta`).
+        needs_delta: bool,
+    },
+    Error(crate::adapters::AdapterError),
+}
+
+/// Shared execution path for text turns: `handle_messages_send`, JSON `/turns`, and SSE `/turns`.
+#[allow(clippy::too_many_arguments)]
+async fn execute_text_turn(
+    state: Arc<GatewayState>,
+    principal: TokenPrincipal,
+    record: SessionRecord,
+    adapter: Arc<dyn AgentAdapter>,
+    request: TurnRequest,
+    run_cancel: CancellationToken,
+    caller_cancel: CancellationToken,
+    events_tx: Option<mpsc::Sender<TurnEvent>>,
+) -> TextTurnOutcome {
+    let started = Instant::now();
+    let language = state.config.voice.default_language.clone();
+
+    match state
+        .confirmations
+        .handle_text_pending(
+            &record.session_id,
+            &request.raw_user_text,
+            &language,
+            caller_cancel.clone(),
+        )
+        .await
+    {
+        TextPendingAction::ProceedNewTurn => {}
+        TextPendingAction::Handled(res) => {
+            state.release_turn(&record.session_id, &request.turn_id);
+            return match res {
+                TextTurnResult::Completed(done) => TextTurnOutcome::Finished {
+                    turn_id: request.turn_id,
+                    status: done.result.status,
+                    text: done.result.text,
+                    sensitivity: request.sensitivity.as_str(),
+                    interrupted: done.result.interrupted,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    needs_delta: true,
+                },
+                TextTurnResult::NeedsConfirmation { description, .. } => {
+                    TextTurnOutcome::Finished {
+                        turn_id: request.turn_id,
+                        status: "needs_confirmation",
+                        text: text_question(&description, &language),
+                        sensitivity: request.sensitivity.as_str(),
+                        interrupted: false,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        needs_delta: true,
+                    }
+                }
+                TextTurnResult::Error(err) => TextTurnOutcome::Error(err),
+            };
+        }
+    }
+
+    let meta = TurnMeta {
+        turn_id: request.turn_id.clone(),
+        session_id: record.session_id.clone(),
+        subject: principal.subject.clone(),
+        channel: record.channel.clone(),
+        user_text: request.raw_user_text.clone(),
+        sensitivity: request.sensitivity,
+        started,
+        voice_documents: None,
+        voice_format: None,
+    };
+
+    match state
+        .confirmations
+        .start_turn(
+            Arc::clone(&state),
+            adapter,
+            request.clone(),
+            run_cancel,
+            caller_cancel,
+            events_tx,
+            meta,
+        )
+        .await
+    {
+        StartTurnOutcome::Finished(Ok(done)) => TextTurnOutcome::Finished {
+            turn_id: done.turn_id,
+            status: done.result.status,
+            text: done.result.text,
+            sensitivity: done.sensitivity.as_str(),
+            interrupted: done.result.interrupted,
+            duration_ms: done.duration_ms,
+            needs_delta: false,
+        },
+        StartTurnOutcome::Finished(Err(err)) => TextTurnOutcome::Error(err),
+        StartTurnOutcome::NeedsConfirmation { description, .. } => TextTurnOutcome::Finished {
+            turn_id: request.turn_id,
+            status: "needs_confirmation",
+            text: text_question(&description, &language),
+            sensitivity: request.sensitivity.as_str(),
+            interrupted: false,
+            duration_ms: started.elapsed().as_millis() as u64,
+            needs_delta: true,
+        },
+    }
+}
+
 pub(crate) async fn execute_json_turn(
     state: Arc<GatewayState>,
     principal: TokenPrincipal,
@@ -1218,41 +1398,42 @@ pub(crate) async fn execute_json_turn(
     request: TurnRequest,
     cancel: CancellationToken,
 ) -> Result<Json<Value>, ApiError> {
-    let started = Instant::now();
-    let result = adapter.run_turn(request.clone(), cancel, None).await;
-    state.release_turn(&record.session_id, &request.turn_id);
-
-    let result =
-        result.map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "adapter_error", e.0))?;
-    let duration_ms = started.elapsed().as_millis() as u64;
-
-    if let Some(ref bsid) = result.backend_session_id {
-        let _ = state
-            .store
-            .update_backend_session_id(&record.session_id, bsid);
+    let caller_cancel = CancellationToken::new();
+    match execute_text_turn(
+        state,
+        principal,
+        record.clone(),
+        adapter,
+        request,
+        cancel,
+        caller_cancel,
+        None,
+    )
+    .await
+    {
+        TextTurnOutcome::Finished {
+            turn_id,
+            status,
+            text,
+            sensitivity,
+            interrupted,
+            duration_ms,
+            ..
+        } => Ok(Json(json!({
+            "turn_id": turn_id,
+            "session_id": record.session_id,
+            "status": status,
+            "text": text,
+            "sensitivity": sensitivity,
+            "interrupted": interrupted,
+            "duration_ms": duration_ms,
+        }))),
+        TextTurnOutcome::Error(err) => Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "adapter_error",
+            err.0,
+        )),
     }
-    let _ = state.store.record_turn(TurnInsert {
-        turn_id: &request.turn_id,
-        session_id: &record.session_id,
-        subject: &principal.subject,
-        channel: &record.channel,
-        user_text: &request.raw_user_text,
-        reply_text: &result.text,
-        sensitivity: request.sensitivity.as_str(),
-        status: result.status,
-        interrupted: result.interrupted,
-        duration_ms,
-    });
-
-    Ok(Json(json!({
-        "turn_id": request.turn_id,
-        "session_id": record.session_id,
-        "status": result.status,
-        "text": result.text,
-        "sensitivity": request.sensitivity.as_str(),
-        "interrupted": result.interrupted,
-        "duration_ms": duration_ms,
-    })))
 }
 
 fn sse_event(name: &str, payload: &Value) -> Result<Event, Infallible> {
@@ -1271,7 +1452,6 @@ fn execute_streaming_turn(
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
 
     tokio::spawn(async move {
-        let started = Instant::now();
         let _ = sse_tx
             .send(sse_event(
                 "turn.started",
@@ -1284,9 +1464,10 @@ fn execute_streaming_turn(
             .await;
 
         let (ev_tx, mut ev_rx) = mpsc::channel::<TurnEvent>(64);
+        let caller_cancel = CancellationToken::new();
         let forward_tx = sse_tx.clone();
         let forward_turn_id = request.turn_id.clone();
-        let forward_cancel = cancel.clone();
+        let forward_cancel = caller_cancel.clone();
         let forwarder = tokio::spawn(async move {
             while let Some(ev) = ev_rx.recv().await {
                 let mut payload = ev.payload;
@@ -1304,31 +1485,44 @@ fn execute_streaming_turn(
             }
         });
 
-        let result = adapter.run_turn(request.clone(), cancel, Some(ev_tx)).await;
-        let _ = forwarder.await;
-        state.release_turn(&record.session_id, &request.turn_id);
+        let turn_id_for_err = request.turn_id.clone();
+        let outcome = execute_text_turn(
+            state,
+            principal,
+            record.clone(),
+            adapter,
+            request,
+            cancel,
+            caller_cancel,
+            Some(ev_tx),
+        )
+        .await;
 
-        match result {
-            Ok(res) => {
-                let duration_ms = started.elapsed().as_millis() as u64;
-                if let Some(ref bsid) = res.backend_session_id {
-                    let _ = state
-                        .store
-                        .update_backend_session_id(&record.session_id, bsid);
+        match outcome {
+            TextTurnOutcome::Finished {
+                turn_id,
+                status,
+                text,
+                sensitivity,
+                interrupted,
+                duration_ms,
+                needs_delta,
+            } => {
+                if status == "needs_confirmation" {
+                    // The background run still owns `ev_tx`; do not wait for it before returning.
+                    forwarder.abort();
+                } else {
+                    let _ = forwarder.await;
                 }
-                let _ = state.store.record_turn(TurnInsert {
-                    turn_id: &request.turn_id,
-                    session_id: &record.session_id,
-                    subject: &principal.subject,
-                    channel: &record.channel,
-                    user_text: &request.raw_user_text,
-                    reply_text: &res.text,
-                    sensitivity: request.sensitivity.as_str(),
-                    status: res.status,
-                    interrupted: res.interrupted,
-                    duration_ms,
-                });
-                let terminal = if res.interrupted {
+                if needs_delta && !text.is_empty() {
+                    let _ = sse_tx
+                        .send(sse_event(
+                            "text.delta",
+                            &json!({ "turn_id": turn_id, "text": text }),
+                        ))
+                        .await;
+                }
+                let terminal = if interrupted {
                     "turn.interrupted"
                 } else {
                     "turn.completed"
@@ -1337,23 +1531,24 @@ fn execute_streaming_turn(
                     .send(sse_event(
                         terminal,
                         &json!({
-                            "turn_id": request.turn_id,
+                            "turn_id": turn_id,
                             "session_id": record.session_id,
-                            "status": res.status,
-                            "text": res.text,
-                            "sensitivity": request.sensitivity.as_str(),
-                            "interrupted": res.interrupted,
+                            "status": status,
+                            "text": text,
+                            "sensitivity": sensitivity,
+                            "interrupted": interrupted,
                             "duration_ms": duration_ms,
                         }),
                     ))
                     .await;
             }
-            Err(err) => {
+            TextTurnOutcome::Error(err) => {
+                let _ = forwarder.await;
                 let _ = sse_tx
                     .send(sse_event(
                         "turn.error",
                         &json!({
-                            "turn_id": request.turn_id,
+                            "turn_id": turn_id_for_err,
                             "code": "adapter_error",
                             "message": err.0,
                         }),
