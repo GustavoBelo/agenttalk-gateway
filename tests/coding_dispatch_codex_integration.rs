@@ -75,9 +75,16 @@ async fn marked_handoff_plans_and_the_users_spoken_phrase_executes() {
         &fake_codex,
         &format!(
             r#"#!/usr/bin/env python3
-import json, sys
+import json, os, sys, threading, time
 def emit(obj):
     sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
+def report_speech():
+    # Like the real app-server, reports the same speech as the data channel, punctuated its way.
+    while not (os.path.exists({helper_log:?}) and '"item_plan"' in open({helper_log:?}).read()):
+        time.sleep(0.01)
+    for text in ("pode mandar lua azul de cobre", "Mais nada."):
+        emit({{"jsonrpc": "2.0", "method": "thread/realtime/transcript/done", "params": {{
+            "threadId": "thr_1", "role": "user", "text": text}}}})
 for line in sys.stdin:
     line = line.strip()
     if not line: continue
@@ -97,10 +104,12 @@ for line in sys.stdin:
         emit({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
         emit({{"jsonrpc": "2.0", "method": "thread/realtime/started", "params": {{"threadId": "thr_1"}}}})
         emit({{"jsonrpc": "2.0", "method": "thread/realtime/sdp", "params": {{"threadId": "thr_1", "sdp": "v=0\r\n"}}}})
+        threading.Thread(target=report_speech, daemon=True).start()
     elif m in ("turn/interrupt", "thread/realtime/stop", "account/voiceSettings/write"):
         emit({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
 "#,
-            log = codex_log.to_string_lossy()
+            log = codex_log.to_string_lossy(),
+            helper_log = helper_log.to_string_lossy()
         ),
     );
 
@@ -261,6 +270,14 @@ for line in sys.stdin:
     .await
     .expect("CODING_STATUS handoff answered");
     assert!(status_answer.contains("APROVADA"), "{status_answer}");
+    // Both sources must have reported the approval before the buffer is checked.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while transcript_buf.lock().unwrap().last_user_text().as_deref() != Some("Mais nada.") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("app-server reports processed");
     client_tx.send(LiveClientEvent::Close).await.unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(5), runner).await;
     assert_eq!(seen, ["coding.planned", "coding.executed"]);
@@ -293,7 +310,7 @@ for line in sys.stdin:
     assert!(
         !entries
             .iter()
-            .any(|e| e.role == "user" && e.text.contains("Pode mandar")),
+            .any(|e| e.role == "user" && e.text.to_lowercase().contains("lua azul")),
         "confirmation utterance must not enter transcript_buf: {entries:?}"
     );
 }
