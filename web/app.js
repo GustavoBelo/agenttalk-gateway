@@ -57,7 +57,8 @@
   // Gemini native audio goes quiet during a delegation and ignores interim tool responses, so
   // the app speaks for it: a soft tick when work starts, a short pre-recorded acknowledgement
   // in the same voice (Aoede) if she stays silent, then an occasional "still on it". Clips play
-  // only on Gemini, whose voice they match; every engine gets the tick.
+  // only on Gemini, whose voice they match. The other engines acknowledge out loud by
+  // themselves, so for them the tick just repeats until the answer comes.
   const FILLERS = {
     ack: [[0, 125532], [125532, 169762], [295294, 84714], [380008, 104770]],
     still: [[484778, 174020], [658798, 113440], [772238, 126264], [898502, 97820]],
@@ -66,6 +67,7 @@
   const ACK_AFTER_MS = 1500;
   const STILL_EVERY_MS = 12000;
   const MAX_FILLERS = 4;
+  const TICK_EVERY_MS = 5000;
   const USER_VOICE_RMS = 0.03;
   let fillerPcm = null; // Promise<ArrayBuffer|null>, fetched on first use
   let currentEngine = '';
@@ -129,6 +131,15 @@
     }, delay);
   }
 
+  function scheduleTick() {
+    clearTimeout(work.timer);
+    work.timer = setTimeout(() => {
+      if (!work || els.orb.dataset.state !== 'thinking') return;
+      if (performance.now() - lastUserVoiceAt >= 1500 && sources.size === 0) playTick();
+      scheduleTick();
+    }, TICK_EVERY_MS);
+  }
+
   function workCue(prev, state) {
     if (state === 'thinking') {
       if (!work) {
@@ -138,11 +149,17 @@
         if (currentEngine === 'gemini-live') {
           loadFillers();
           scheduleFiller(ACK_AFTER_MS);
+        } else {
+          scheduleTick();
         }
-      } else if (prev === 'speaking' && currentEngine === 'gemini-live') {
+      } else if (prev === 'speaking') {
         // Back to work after she spoke (her own acknowledgement counts as one).
-        work.fillers = Math.max(work.fillers, 1);
-        scheduleFiller(STILL_EVERY_MS);
+        if (currentEngine === 'gemini-live') {
+          work.fillers = Math.max(work.fillers, 1);
+          scheduleFiller(STILL_EVERY_MS);
+        } else {
+          scheduleTick();
+        }
       }
     } else if (state === 'speaking') {
       if (work) clearTimeout(work.timer);
