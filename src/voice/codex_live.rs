@@ -1442,10 +1442,10 @@ pub async fn run_codex_live_session_with_timing(
                     "thread/realtime/transcript/done" => {
                         let role = p.get("role").and_then(Value::as_str).unwrap_or("assistant");
                         let text = p.get("text").and_then(Value::as_str).unwrap_or("").trim();
-                        if !text.is_empty()
-                            && !utterances.is_repeat(UtteranceSource::AppServer, role, text)
-                        {
+                        if !text.is_empty() {
                             record_utterance(
+                                &mut utterances,
+                                UtteranceSource::AppServer,
                                 role,
                                 text,
                                 &state,
@@ -1526,8 +1526,9 @@ enum UtteranceSource {
     DataChannel,
 }
 
-/// The two reports of one utterance arrive about 0.1 s apart.
-const UTTERANCE_REPEAT_WINDOW: Duration = Duration::from_secs(3);
+/// The two reports of one utterance arrive about 0.1 s apart. Kept short because a report whose
+/// pair never came would otherwise hide the same words said again.
+const UTTERANCE_REPEAT_WINDOW: Duration = Duration::from_secs(1);
 
 /// Over WebRTC every utterance is reported twice, by the app-server and on the data channel.
 /// Recording both would leave room for only half the conversation in the buffer that a reconnect
@@ -1541,29 +1542,36 @@ struct Utterances {
 impl Utterances {
     fn is_repeat(&mut self, source: UtteranceSource, role: &str, text: &str) -> bool {
         let now = tokio::time::Instant::now();
+        // The sources may punctuate differently.
+        let words = match coding_dispatch::normalize_phrase(text) {
+            words if words.is_empty() => text.to_string(),
+            words => words,
+        };
         self.unpaired
             .retain(|(.., at)| now.duration_since(*at) < UTTERANCE_REPEAT_WINDOW);
         let first = self
             .unpaired
             .iter()
-            .position(|(s, r, t, _)| *s != source && r == role && t == text);
+            .position(|(s, r, w, _)| *s != source && r == role && *w == words);
         match first {
             Some(i) => {
                 self.unpaired.remove(i);
                 true
             }
             None => {
-                self.unpaired
-                    .push((source, role.to_string(), text.to_string(), now));
+                self.unpaired.push((source, role.to_string(), words, now));
                 false
             }
         }
     }
 }
 
-/// Takes in one finished utterance: a spoken approval runs the pending coding plan, anything else
-/// joins the conversation buffer.
+/// Takes in one report of a finished utterance: a spoken approval runs the pending coding plan,
+/// anything else joins the conversation buffer.
+#[allow(clippy::too_many_arguments)]
 async fn record_utterance(
+    utterances: &mut Utterances,
+    source: UtteranceSource,
     role: &str,
     text: &str,
     state: &Arc<GatewayState>,
@@ -1572,6 +1580,9 @@ async fn record_utterance(
     server_tx: &mpsc::Sender<LiveServerEvent>,
     coding_notice_tx: &mpsc::Sender<String>,
 ) {
+    let repeat = utterances.is_repeat(source, role, text);
+    // Repeats are still checked: an approval runs only once anyway, and must not be missed because
+    // an earlier report was left unpaired.
     let mut approved = false;
     if role == "user"
         && let Some(dispatch) = state.coding_dispatch.get(&params.session_id)
@@ -1585,6 +1596,9 @@ async fn record_utterance(
             Some(coding_notice_tx),
         );
         dispatch.end_user_turn();
+    }
+    if repeat {
+        return;
     }
     if !approved {
         transcript_buf
@@ -1748,11 +1762,10 @@ async fn handle_oai_event(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();
-                if !text.is_empty()
-                    && (role == "user" || role == "assistant")
-                    && !utterances.is_repeat(UtteranceSource::DataChannel, role, text)
-                {
+                if !text.is_empty() && (role == "user" || role == "assistant") {
                     record_utterance(
+                        utterances,
+                        UtteranceSource::DataChannel,
                         role,
                         text,
                         state,
@@ -2087,6 +2100,22 @@ mod tests {
         // One source alone never hides anything.
         assert!(!heard.is_repeat(DataChannel, "user", "sim"));
         assert!(!heard.is_repeat(DataChannel, "user", "sim"));
+    }
+
+    #[test]
+    fn utterances_pair_by_words_and_only_while_fresh() {
+        use UtteranceSource::{AppServer, DataChannel};
+        let mut heard = Utterances::default();
+        assert!(!heard.is_repeat(DataChannel, "user", "Sim, pode mandar."));
+        assert!(heard.is_repeat(AppServer, "user", "sim pode mandar"));
+        assert!(!heard.is_repeat(DataChannel, "user", "?"));
+        assert!(!heard.is_repeat(AppServer, "user", "!"));
+
+        // The other report never came, and the user says it again a little later.
+        let mut heard = Utterances::default();
+        assert!(!heard.is_repeat(DataChannel, "user", "sim"));
+        heard.unpaired[0].3 -= UTTERANCE_REPEAT_WINDOW;
+        assert!(!heard.is_repeat(AppServer, "user", "sim"));
     }
 
     #[test]

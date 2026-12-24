@@ -901,8 +901,7 @@ for line in sys.stdin:
             heard.push(text);
         }
     }
-    heard.sort();
-    assert_eq!(heard, ["Canberra.", "capital da Austrália?", "obrigado"]);
+    assert_eq!(heard, ["capital da Austrália?", "Canberra.", "obrigado"]);
 
     session
         .client_tx
