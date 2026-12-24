@@ -439,6 +439,7 @@ impl HermesAdapter {
     }
 }
 
+#[derive(Clone)]
 struct ApprovalMeta {
     run_id: String,
     request_id: String,
@@ -453,17 +454,38 @@ struct ApprovalPostContext {
     api_key: String,
 }
 
+/// Denies whatever is still unanswered when the turn is abandoned. Hermes keeps a run blocked on
+/// its approval long after the stream is gone, which holds a run slot and its own restart.
+struct UnansweredApprovals {
+    ctx: ApprovalPostContext,
+    open: Vec<ApprovalMeta>,
+}
+
+impl Drop for UnansweredApprovals {
+    fn drop(&mut self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        for meta in self.open.drain(..) {
+            let ctx = self.ctx.clone();
+            // Best effort: if this fails Hermes still denies on its own timeout.
+            runtime.spawn(async move { post_approval(ctx, meta, false).await });
+        }
+    }
+}
+
+/// Posts the decision and returns the `request_id` it settled.
 async fn post_approval(
     ctx: ApprovalPostContext,
     meta: ApprovalMeta,
     approved: bool,
-) -> Result<(), AdapterError> {
+) -> Result<String, AdapterError> {
     let url = format!(
         "{}{}/v1/runs/{}/approval",
         ctx.base_url, ctx.prefix, meta.run_id
     );
     let mut body = serde_json::Map::new();
-    body.insert("request_id".into(), json!(meta.request_id));
+    body.insert("request_id".into(), json!(&meta.request_id));
     if let Some(exec_gen) = meta.execution_generation {
         body.insert("execution_generation".into(), exec_gen);
     }
@@ -487,7 +509,7 @@ async fn post_approval(
             resp.status()
         )));
     }
-    Ok(())
+    Ok(meta.request_id)
 }
 
 fn parse_approval_request(data: &str) -> Result<(ApprovalMeta, String), AdapterError> {
@@ -562,10 +584,14 @@ async fn read_streamed_reply(
     cancel: &CancellationToken,
 ) -> Result<Option<String>, AdapterError> {
     type WaitingFut = Pin<Box<dyn Future<Output = (ApprovalMeta, bool)> + Send>>;
-    type PostingFut = Pin<Box<dyn Future<Output = Result<(), AdapterError>> + Send>>;
+    type PostingFut = Pin<Box<dyn Future<Output = Result<String, AdapterError>> + Send>>;
 
     let mut waiting_replies: FuturesUnordered<WaitingFut> = FuturesUnordered::new();
     let mut posting_replies: FuturesUnordered<PostingFut> = FuturesUnordered::new();
+    let mut unanswered = UnansweredApprovals {
+        ctx: approval_ctx.clone(),
+        open: Vec::new(),
+    };
     let mut timer_started: Option<Instant> = None;
 
     let mut pending: Vec<u8> = Vec::new();
@@ -599,7 +625,8 @@ async fn read_streamed_reply(
                     continue 'read;
                 }
                 Some(post_res) = posting_replies.next(), if !posting_replies.is_empty() => {
-                    post_res?;
+                    let settled = post_res?;
+                    unanswered.open.retain(|m| m.request_id != settled);
                     continue 'read;
                 }
                 chunk_res = resp.chunk() => {
@@ -639,6 +666,7 @@ async fn read_streamed_reply(
             if event.as_deref() == Some("approval.request") {
                 text.clear();
                 let (meta, description) = parse_approval_request(data)?;
+                unanswered.open.push(meta.clone());
                 if let Some(tx) = confirm_tx.clone() {
                     if let Some(started) = timer_started.take() {
                         remaining_budget = remaining_budget.saturating_sub(started.elapsed());
@@ -718,7 +746,8 @@ async fn read_streamed_reply(
                 }
                 res = posting_replies.next() => {
                     if let Some(res) = res {
-                        res?;
+                        let settled = res?;
+                        unanswered.open.retain(|m| m.request_id != settled);
                     }
                 }
             }

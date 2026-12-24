@@ -501,7 +501,7 @@ async fn approval_post_failure_fails_closed() {
 }
 
 #[tokio::test]
-async fn cancel_while_waiting_for_approval_drops_stream() {
+async fn cancel_while_waiting_for_approval_drops_stream_and_denies() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let (gone_tx, gone_rx) = oneshot::channel();
@@ -518,7 +518,12 @@ async fn cancel_while_waiting_for_approval_drops_stream() {
         sock.write_all(start.as_bytes()).await.unwrap();
         let mut tmp = [0u8; 64];
         while matches!(sock.read(&mut tmp).await, Ok(n) if n > 0) {}
-        let _ = gone_tx.send(());
+        let (mut post, _) = listener.accept().await.unwrap();
+        let denial = read_full_request(&mut post).await;
+        let _ = post
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+            .await;
+        let _ = gone_tx.send(denial);
     });
 
     let adapter = HermesAdapter::new(http_agent(base));
@@ -535,8 +540,15 @@ async fn cancel_while_waiting_for_approval_drops_stream() {
     let res = handle.await.unwrap();
     assert!(res.interrupted);
     assert_eq!(res.status, "interrupted");
-    tokio::time::timeout(Duration::from_secs(3), gone_rx)
+    let denial = tokio::time::timeout(Duration::from_secs(3), gone_rx)
         .await
-        .expect("backend saw disconnect")
+        .expect("backend saw disconnect and denial")
         .unwrap();
+    assert!(
+        denial
+            .request_line
+            .contains("/v1/runs/chatcmpl-cancel/approval")
+    );
+    assert!(denial.body.contains(r#""request_id":"req4""#));
+    assert!(denial.body.contains(r#""choice":"deny""#));
 }
