@@ -606,7 +606,7 @@ async fn speaking_state_is_emitted_once_per_bot_turn_not_per_chunk() {
     let mut codex = FakeCodex::websocket();
     codex.after_start = r#"        time.sleep(0.2)
         for _ in range(4):
-            emit({"jsonrpc": "2.0", "method": "thread/realtime/outputAudio/delta", "params": {"threadId": "thr_g", "audio": {"data": "AQACAAMA", "sampleRate": 24000}}})"#.into();
+            emit({"jsonrpc": "2.0", "method": "thread/realtime/outputAudio/delta", "params": {"threadId": "thr_g", "audio": {"data": "ABAAIAAw", "sampleRate": 24000}}})"#.into();
     codex.write(&fake, &log);
 
     let state = build_gateway(&tmp, ws_cfg(&tmp, &fake), 0);
@@ -758,6 +758,91 @@ for line in sys.stdin:
         !delivered("item_A"),
         "the barged-in task's late result must not be spoken"
     );
+
+    session
+        .client_tx
+        .send(LiveClientEvent::Close)
+        .await
+        .unwrap();
+    let _ = session.finish(Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn silence_on_the_webrtc_track_is_not_speech() {
+    let tmp = TempDir::new().unwrap();
+    let fake = tmp.path().join("fake_codex.py");
+    let helper = tmp.path().join("fake_helper.py");
+    FakeCodex::webrtc().write(&fake, &tmp.path().join("codex.jsonl"));
+    // Like the real track: audio nonstop, mostly zeros, with two short spoken parts.
+    write_executable(
+        &helper,
+        r#"#!/usr/bin/env python3
+import base64, json, struct, sys, time
+def emit(o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+def play(peak, frames):
+    data = base64.b64encode(struct.pack("<480h", *([0, peak] * 240))).decode()
+    for _ in range(frames):
+        emit({"type": "audio_out", "data": data})
+        time.sleep(0.02)
+def turn_done():
+    emit({"type": "oai_event", "event": {"type": "turn.done", "turn": {"id": "t", "role": "assistant", "transcript": "ok"}}})
+emit({"type": "offer", "sdp": "v=0\r\ns=offer\r\n"})
+for line in sys.stdin:
+    t = json.loads(line).get("type")
+    if t == "answer":
+        emit({"type": "ready"})
+        play(0, 10)
+        play(8000, 5)
+        play(1, 5)  # a pause between words
+        play(8000, 5)
+        play(1, 50)
+        turn_done()
+        emit({"type": "oai_event", "event": {"type": "delegation.created", "item": {"id": "a", "type": "delegation", "content": [{"type": "input_text", "text": "Check my schedule for tomorrow"}]}}})
+        play(8000, 5)
+        turn_done()  # reported while the last words are still playing
+        play(1, 50)
+    elif t == "close":
+        break
+"#,
+    );
+    let cfg = CodexLiveConfig {
+        transport: CodexTransport::WebRtc,
+        webrtc_helper: Some(helper),
+        webrtc_python_bin: Some("python3".into()),
+        ..ws_cfg(&tmp, &fake)
+    };
+    let state = build_gateway(&tmp, cfg, 5_000);
+    let mut session = start(&state, CodexLiveTiming::default());
+    session.wait_ready().await;
+
+    let mut states = vec![];
+    let mut audio_before_speech = 0;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline
+        && let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(1_500), session.server_rx.recv()).await
+    {
+        match ev {
+            LiveServerEvent::State { state } => states.push(state),
+            LiveServerEvent::AudioChunk(_) if states == ["listening"] => audio_before_speech += 1,
+            _ => {}
+        }
+    }
+    states.dedup();
+    assert_eq!(
+        states,
+        [
+            "listening",
+            "speaking",
+            "listening",
+            "processing",
+            "speaking",
+            "processing"
+        ]
+    );
+    assert_eq!(audio_before_speech, 0, "idle silence must not be played");
 
     session
         .client_tx

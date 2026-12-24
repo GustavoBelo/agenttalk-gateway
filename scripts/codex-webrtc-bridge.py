@@ -33,6 +33,7 @@ import asyncio
 import base64
 import collections
 import fractions
+import itertools
 import json
 import sys
 import time
@@ -53,6 +54,71 @@ def emit(obj: dict) -> None:
     sys.stdout.flush()
 
 
+class MicBacklog:
+    """Microphone audio waiting to be sent, as 20 ms frames.
+
+    Codex takes several seconds to connect and the user may already be talking, so all of that
+    speech is kept. The track plays in real time, though: left alone, the wait would delay every
+    later reply by the same amount. The backlog is worked off by shortening pauses instead.
+    """
+
+    MAX_FRAMES = 1500  # 30 s
+    TARGET_FRAMES = 10  # 200 ms: normal jitter, nothing to catch up on
+    PAUSE_FRAMES = 10  # keep 200 ms of each pause so words and turns stay apart
+    ONSET_FRAMES = 5  # and the 100 ms before speech, where soft consonants are
+    # A pause is told by the background noise, not by the loudest sound: measured against a bump
+    # on the microphone or a louder person, soft speech would pass for silence and be dropped.
+    NOISE_PERCENTILE = 10
+    NOISE_MARGIN = 2.0
+    MIN_CONTRAST = 4.0  # below this the sound is steady: all noise or all speech, so keep it
+    QUIET_FLOOR = 30.0  # for microphones that send digital silence
+    # With changing noise there may be no pauses to shorten. Being seconds late for the whole
+    # call is worse than losing the oldest audio, so after 10 s only the last 2 s are kept.
+    LATE_FRAMES = 100
+    LATE_LIMIT = 500
+
+    def __init__(self) -> None:
+        self._frames: Deque[tuple[np.ndarray, float]] = collections.deque(maxlen=self.MAX_FRAMES)
+        self._levels: Deque[float] = collections.deque(maxlen=self.MAX_FRAMES)
+        self._partial = np.zeros(0, dtype=np.int16)
+        self._pause = 0
+        self._late = 0
+
+    def push(self, samples: np.ndarray) -> None:
+        data = np.concatenate((self._partial, samples))
+        whole = data.size - data.size % WEBRTC_FRAME_SAMPLES
+        self._partial = data[whole:]
+        for frame in data[:whole].reshape(-1, WEBRTC_FRAME_SAMPLES):
+            level = float(np.sqrt(np.mean(frame.astype(np.float32) ** 2)))
+            self._levels.append(level)
+            self._frames.append((frame, level))
+
+    def _quiet_level(self) -> float:
+        noise = float(np.percentile(self._levels, self.NOISE_PERCENTILE))
+        if max(self._levels) < noise * self.MIN_CONTRAST:
+            return self.QUIET_FLOOR
+        return max(self.QUIET_FLOOR, noise * self.NOISE_MARGIN)
+
+    def pop(self) -> np.ndarray | None:
+        self._late = self._late + 1 if len(self._frames) > self.LATE_FRAMES else 0
+        if self._late > self.LATE_LIMIT:
+            while len(self._frames) > self.LATE_FRAMES:
+                self._frames.popleft()
+        if not self._frames:
+            return None
+        if len(self._frames) <= self.TARGET_FRAMES:
+            self._pause = 0
+            return self._frames.popleft()[0]
+        quiet = self._quiet_level()
+        while True:
+            frame, level = self._frames.popleft()
+            self._pause = self._pause + 1 if level <= quiet else 0
+            if self._pause <= self.PAUSE_FRAMES or len(self._frames) < self.TARGET_FRAMES:
+                return frame
+            if any(ahead > quiet for _, ahead in itertools.islice(self._frames, self.ONSET_FRAMES)):
+                return frame
+
+
 class PcmInputAudioTrack(MediaStreamTrack):
     """Upsamples incoming 16 kHz mono PCM16LE chunks to 48 kHz 20ms frames for Opus/WebRTC."""
 
@@ -60,7 +126,7 @@ class PcmInputAudioTrack(MediaStreamTrack):
 
     def __init__(self) -> None:
         super().__init__()
-        self._queue: Deque[int] = collections.deque(maxlen=WEBRTC_RATE * 2)
+        self._backlog = MicBacklog()
         self._pts = 0
         self._start: float | None = None
 
@@ -77,7 +143,7 @@ class PcmInputAudioTrack(MediaStreamTrack):
         x_new = np.linspace(0.0, max(0, n - 1), n * 3, dtype=np.float32)
         up = np.interp(x_new, x_old, samples_16k.astype(np.float32))
         up_i16 = np.clip(np.rint(up), -32768, 32767).astype(np.int16)
-        self._queue.extend(up_i16.tolist())
+        self._backlog.push(up_i16)
 
     async def recv(self) -> av.AudioFrame:
         if self._start is None:
@@ -88,10 +154,9 @@ class PcmInputAudioTrack(MediaStreamTrack):
             if delay > 0:
                 await asyncio.sleep(delay)
 
-        buf = np.zeros(WEBRTC_FRAME_SAMPLES, dtype=np.int16)
-        avail = min(len(self._queue), WEBRTC_FRAME_SAMPLES)
-        for i in range(avail):
-            buf[i] = self._queue.popleft()
+        buf = self._backlog.pop()
+        if buf is None:
+            buf = np.zeros(WEBRTC_FRAME_SAMPLES, dtype=np.int16)
 
         frame = av.AudioFrame.from_ndarray(buf.reshape(1, -1), format="s16", layout="mono")
         frame.sample_rate = WEBRTC_RATE
