@@ -627,6 +627,9 @@
     connected = false;
     unstable = false;
     flushPlayback();
+    // Dropping the WebSocket ends the live bridge on the server, which denies any open
+    // confirmation, so unresolved cards must stop offering buttons across reconnects.
+    cancelOpenConfirmCards();
     // Never retry a call that never opened, the server ended on purpose, or that is out of tries.
     if (!wasConnected || serverError || !sessionId || reconnectAttempt >= RECONNECT_DELAYS_MS.length) {
       const failedRetry = reconnectAttempt > 0;
@@ -987,6 +990,20 @@
     }
   }
 
+  function cancelOpenConfirmCards() {
+    for (const entry of confirmCards.values()) {
+      if (entry.resolved) continue;
+      entry.resolved = true;
+      entry.approveBtn.disabled = true;
+      entry.cancelBtn.disabled = true;
+      entry.actions.hidden = true;
+      if (entry.hintEl) entry.hintEl.hidden = true;
+      entry.statusEl.className = 'confirm-status warn';
+      entry.statusEl.textContent = 'Cancelado (conexão perdida)';
+      entry.statusEl.hidden = false;
+    }
+  }
+
   function showConfirmCard(msg) {
     if (!msg || typeof msg !== 'object' || !msg.id) return;
     const box = els['confirm-cards'];
@@ -994,13 +1011,21 @@
     if (confirmCards.has(msg.id)) return;
 
     const card = document.createElement('div');
-    card.className = 'card confirm-card';
+    card.className = msg.strong ? 'card confirm-card strong' : 'card confirm-card';
     card.dataset.confirmId = msg.id;
 
     const title = document.createElement('span');
     title.className = 'card-title';
     title.textContent = msg.text || 'Confirmar ação';
     card.appendChild(title);
+
+    let hintEl = null;
+    if (msg.strong) {
+      hintEl = document.createElement('span');
+      hintEl.className = 'card-sub confirm-hint';
+      hintEl.textContent = 'Diga a sua frase de confirmação ou toque em Confirmar.';
+      card.appendChild(hintEl);
+    }
 
     const statusEl = document.createElement('span');
     statusEl.className = 'confirm-status';
@@ -1029,7 +1054,16 @@
     actions.appendChild(cancelBtn);
     card.appendChild(actions);
 
-    const entry = { card, approveBtn, cancelBtn, actions, statusEl, resultEl };
+    const entry = {
+      card,
+      hintEl,
+      approveBtn,
+      cancelBtn,
+      actions,
+      statusEl,
+      resultEl,
+      resolved: false,
+    };
     confirmCards.set(msg.id, entry);
 
     approveBtn.addEventListener('click', () => sendConfirmDecision(msg.id, true, entry));
@@ -1047,21 +1081,32 @@
   }
 
   async function sendConfirmDecision(id, approve, entry) {
-    if (!sessionId) return;
+    if (!sessionId || entry.resolved) return;
+    const targetSession = sessionId;
     entry.approveBtn.disabled = true;
     entry.cancelBtn.disabled = true;
     try {
       const r = await api(
-        '/v1/sessions/' + encodeURIComponent(sessionId) + '/confirmations/' + encodeURIComponent(id),
+        '/v1/sessions/' + encodeURIComponent(targetSession) + '/confirmations/' + encodeURIComponent(id),
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ approve }),
         },
       );
+      if (targetSession !== sessionId) return;
       if (r.ok) {
         resolveConfirmCard({ id, approved: approve, by: 'tap' });
-      } else if (r.status !== 409) {
+      } else if (r.status === 409) {
+        if (!entry.resolved) {
+          entry.resolved = true;
+          entry.actions.hidden = true;
+          if (entry.hintEl) entry.hintEl.hidden = true;
+          entry.statusEl.className = 'confirm-status warn';
+          entry.statusEl.textContent = 'Já respondida';
+          entry.statusEl.hidden = false;
+        }
+      } else if (!entry.resolved) {
         entry.approveBtn.disabled = false;
         entry.cancelBtn.disabled = false;
         entry.statusEl.className = 'confirm-status danger';
@@ -1069,6 +1114,7 @@
         entry.statusEl.hidden = false;
       }
     } catch (_) {
+      if (targetSession !== sessionId || entry.resolved) return;
       entry.approveBtn.disabled = false;
       entry.cancelBtn.disabled = false;
       entry.statusEl.className = 'confirm-status danger';
@@ -1081,9 +1127,11 @@
     if (!msg || !msg.id) return;
     const entry = confirmCards.get(msg.id);
     if (!entry) return;
+    entry.resolved = true;
     entry.approveBtn.disabled = true;
     entry.cancelBtn.disabled = true;
     entry.actions.hidden = true;
+    if (entry.hintEl) entry.hintEl.hidden = true;
     if (msg.by === 'timeout') {
       entry.statusEl.className = 'confirm-status warn';
       entry.statusEl.textContent = 'Expirou';

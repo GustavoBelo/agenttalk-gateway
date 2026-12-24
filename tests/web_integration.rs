@@ -334,6 +334,8 @@ async fn pwa_routes_serve_expected_content_types_and_csp() {
     assert!(app_js.contains("wakeLock.request('screen')"));
     assert!(app_js.contains("noopener noreferrer"));
     assert!(app_js.contains("CARD_SCHEMES"));
+    assert!(app_js.contains("Diga a sua frase de confirmação ou toque em Confirmar."));
+    assert!(app_js.contains("cancelOpenConfirmCards"));
     assert!(!app_js.contains("innerHTML"));
     let sw = client
         .get(format!("{base}/sw.js"))

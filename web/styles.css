@@ -143,6 +143,8 @@ input, select {
 .card-action { color: var(--accent); font-size: .85rem; font-weight: 600; }
 .live-cards { width: 100%; }
 .confirm-card { gap: 8px; }
+.confirm-card.strong { border-color: color-mix(in srgb, #f5b942 55%, var(--line)); }
+.confirm-hint { color: #f5b942; }
 .confirm-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 2px; }
 .confirm-actions button { min-height: 44px; border-radius: 12px; font-weight: 600; }
 .confirm-actions .ghost { color: var(--text); }
