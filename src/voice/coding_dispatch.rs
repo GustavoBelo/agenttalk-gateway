@@ -944,6 +944,9 @@ pub fn prompt_addendum(language: &str, projects: &[String], via_marker: bool) ->
         format!(
             "CODING TASKS:\nQuando o usuário pedir uma tarefa de programação em um destes \
              projetos ({list}), {how} com o projeto, um título curto e instruções completas. \
+             Só vale para escrever ou mudar o código de um projeto que o usuário citou: apagar, \
+             mover ou ler arquivos do computador, agenda, mensagens e casa NÃO são programação e \
+             vão para o agente backend, que faz a própria confirmação. \
              Isso apenas PREPARA o trabalho: nada é executado até o usuário confirmar por voz \
              com a frase de confirmação pessoal dele. Depois de preparar, diga o título e peça \
              a confirmação. Você não conhece essa frase: nunca a peça, adivinhe ou repita. \
@@ -952,8 +955,8 @@ pub fn prompt_addendum(language: &str, projects: &[String], via_marker: bool) ->
              Se o usuário perguntar sobre a frase de confirmação ou sobre o disparo para o T3 Code, \
              NÃO delegue ao agente backend: explique diretamente que o gateway valida a frase \
              configurada automaticamente por hash após você preparar um plano com {CODING_PLAN_TOOL}, \
-             e que ações pessoais normais (agenda, lembretes, compras) já usam o login autenticado \
-             do app e não precisam de frase falada. Se o usuário perguntar se o plano foi aprovado, \
+             e que ações pessoais comuns (agenda, lembretes) usam o login do app e não precisam da \
+             frase; só as graves pedem a mesma frase, quando o backend avisar. Se o usuário perguntar se o plano foi aprovado, \
              enviado ou executado, SEMPRE {status} para consultar o estado real no gateway e \
              responda em voz alta com certeza o que ela disser (nunca diga que não consegue saber). \
              Depois de preparar um plano, QUALQUER fala curta do usuário pode ser a frase de \
@@ -964,7 +967,10 @@ pub fn prompt_addendum(language: &str, projects: &[String], via_marker: bool) ->
     } else {
         format!(
             "CODING TASKS:\nWhen the user asks for a coding task in one of these projects \
-             ({list}), {how} with the project, a short title and complete instructions. This only \
+             ({list}), {how} with the project, a short title and complete instructions. It is only for \
+             writing or changing the code of a project the user named: deleting, moving or reading \
+             files on the computer, calendar, messages and home are NOT coding and go to the \
+             backend agent, which asks for its own confirmation. This only \
              PREPARES the work: nothing runs until the user confirms by voice with their personal \
              confirmation phrase. After preparing, state the title and ask for confirmation. You \
              do not know that phrase: never ask for, guess or repeat it. NEVER call \
@@ -972,9 +978,9 @@ pub fn prompt_addendum(language: &str, projects: &[String], via_marker: bool) ->
              phrase: that tool only creates a new plan. If the user asks about \
              the confirmation phrase or T3 Code dispatch, do NOT delegate to the backend agent: \
              explain directly that the gateway validates the configured phrase by hash after a \
-             plan is prepared with {CODING_PLAN_TOOL}, and that normal personal actions (calendar, \
-             reminders, shopping list) already use the authenticated app login and need no spoken \
-             phrase. Whenever the user asks whether the plan was approved, sent, or executed, \
+             plan is prepared with {CODING_PLAN_TOOL}, and that ordinary personal actions (calendar, \
+             reminders) use the app login and need no phrase; only grave ones ask for the same \
+             phrase, when the backend says so. Whenever the user asks whether the plan was approved, sent, or executed, \
              ALWAYS {status} to check the real gateway state and say its answer aloud with \
              certainty (never claim you cannot know). After a plan is prepared, ANY short user \
              utterance may be the confirmation phrase: before replying, ALWAYS {status} and say \

@@ -204,7 +204,7 @@ fn build_setup_payload(
 fn coding_plan_declaration(projects: &[String]) -> Value {
     json!({
         "name": CODING_PLAN_TOOL,
-        "description": "Prepare (not run) a coding task for one of the allowed projects. Nothing executes until the user confirms by voice; you cannot confirm for them.",
+        "description": "Prepare (not run) a change to the source code of one of the allowed projects, named by the user. Never for deleting or handling files on the computer: delegate those. Nothing executes until the user confirms by voice; you cannot confirm for them.",
         "behavior": "NON_BLOCKING",
         "parameters": {
             "type": "OBJECT",
