@@ -1539,18 +1539,28 @@ const BOT_SPEECH_HANGOVER: Duration = Duration::from_millis(700);
 /// turns, so receiving audio says nothing about speech.
 #[derive(Default)]
 struct BotSpeech {
-    /// When the audio heard so far will have finished playing, plus the hangover.
+    /// When everything forwarded so far will have finished playing. The WebSocket transport
+    /// delivers faster than real time, so chunks queue up in the client.
+    played_at: Option<tokio::time::Instant>,
+    /// When the last audible part will have finished playing, plus the hangover.
     over_at: Option<tokio::time::Instant>,
 }
 
 impl BotSpeech {
-    fn heard(&mut self, duration: Duration) {
+    /// Accounts for the next chunk and returns whether to forward it. Pauses inside her speech
+    /// are; silence that would start after her turn is over is not.
+    fn queue(&mut self, duration: Duration, audible: bool) -> bool {
         let now = tokio::time::Instant::now();
-        // The WebSocket transport delivers faster than real time, so chunks queue up.
-        let playing_until = self
-            .over_at
-            .map_or(now, |t| now.max(t - BOT_SPEECH_HANGOVER));
-        self.over_at = Some(playing_until + duration + BOT_SPEECH_HANGOVER);
+        let starts_at = self.played_at.map_or(now, |t| t.max(now));
+        if !audible && self.over_at.is_none_or(|t| starts_at >= t) {
+            return false;
+        }
+        let ends_at = starts_at + duration;
+        self.played_at = Some(ends_at);
+        if audible {
+            self.over_at = Some(ends_at + BOT_SPEECH_HANGOVER);
+        }
+        true
     }
 
     async fn finished(&self) {
@@ -1586,15 +1596,15 @@ async fn emit_bot_audio(
     pcm24: Vec<u8>,
     bot_speech: &mut BotSpeech,
 ) {
-    if is_audible(&pcm24) {
-        if bot_speech.over_at.is_none() {
-            let _ = server_tx
-                .send(LiveServerEvent::State { state: "speaking" })
-                .await;
-        }
-        bot_speech.heard(Duration::from_secs_f64(pcm24.len() as f64 / 48_000.0));
-    } else if bot_speech.over_at.is_none() {
+    let was_speaking = bot_speech.over_at.is_some();
+    let duration = Duration::from_secs_f64(pcm24.len() as f64 / 48_000.0);
+    if !bot_speech.queue(duration, is_audible(&pcm24)) {
         return;
+    }
+    if !was_speaking {
+        let _ = server_tx
+            .send(LiveServerEvent::State { state: "speaking" })
+            .await;
     }
     let out = if output_sample_rate == 16_000 {
         resample_pcm16_24k_to_16k(&pcm24)
@@ -2004,6 +2014,28 @@ async fn send_delegation_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pauses_in_a_burst_count_towards_the_end_of_speech() {
+        let ms = Duration::from_millis;
+        let mut speech = BotSpeech::default();
+        assert!(!speech.queue(ms(100), false), "idle silence is dropped");
+        assert!(speech.over_at.is_none());
+
+        // Delivered at once: 0.5 s of speech, a 0.4 s pause, 0.5 s of speech, a long silence.
+        let start = tokio::time::Instant::now();
+        assert!(speech.queue(ms(500), true));
+        for _ in 0..4 {
+            assert!(speech.queue(ms(100), false));
+        }
+        assert!(speech.queue(ms(500), true));
+        let tail = (0..50).filter(|_| speech.queue(ms(100), false)).count();
+
+        let over = speech.over_at.unwrap() - start;
+        assert!(over >= ms(1_400) + BOT_SPEECH_HANGOVER, "{over:?}");
+        assert!(over < ms(1_600) + BOT_SPEECH_HANGOVER, "{over:?}");
+        assert_eq!(tail, 7, "only the hangover is played after her last word");
+    }
 
     fn os(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
         pairs

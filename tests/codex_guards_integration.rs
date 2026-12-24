@@ -795,7 +795,7 @@ for line in sys.stdin:
         emit({"type": "ready"})
         play(0, 10)
         play(8000, 5)
-        play(1, 15)  # a pause between words
+        play(1, 5)  # a pause between words
         play(8000, 5)
         play(1, 50)
         turn_done()
