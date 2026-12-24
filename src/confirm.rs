@@ -90,8 +90,10 @@ pub enum TapError {
 
 /// Parses a user's natural-language reply to a confirmation question.
 ///
-/// Refusal always wins over yes. Questions, caveats (`mas`/`but`), and sentences longer than 8
-/// words return `None` so an unrelated or qualified utterance never approves an action.
+/// Refusal always wins over yes. Everything else must be recognisably an answer: it opens with an
+/// explicit yes, or it is made up only of go-ahead words. A looser match would let an unrelated
+/// request ("manda uma mensagem...") or the question echoed back by a loudspeaker ("confirma
+/// apagar...") approve an irreversible action, while a missed yes only costs one more question.
 pub fn parse_answer(text: &str) -> Option<bool> {
     const REFUSAL_WORDS: &[&str] = &[
         "nao", "cancela", "cancelar", "negativo", "pare", "espera", "esperar", "no", "cancel",
@@ -99,30 +101,49 @@ pub fn parse_answer(text: &str) -> Option<bool> {
     ];
     const REFUSAL_PHRASES: &[&[&str]] = &[&["deixa", "pra", "la"], &["deixa", "quieto"]];
     const AMBIGUOUS_WORDS: &[&str] = &[
-        "que", "qual", "quem", "como", "quando", "onde", "mas", "but",
+        "que", "qual", "quem", "como", "quando", "onde", "mas", "se", "but", "if",
     ];
-    const APPROVAL_WORDS: &[&str] = &[
+    /// May open a longer sentence.
+    const EXPLICIT_YES: &[&str] = &[
         "sim",
         "confirmo",
-        "confirma",
         "confirmado",
         "autorizo",
         "autorizado",
-        "pode",
-        "claro",
-        "manda",
         "yes",
-        "confirm",
-        "sure",
     ];
-    const APPROVAL_PHRASES: &[&[&str]] = &[&["isso", "mesmo"], &["go", "ahead"]];
+    /// Count only when nothing outside `GO_AHEAD_FILLERS` is said with them.
+    const GO_AHEAD: &[&str] = &["pode", "claro", "manda", "confirm", "sure"];
+    const GO_AHEAD_PHRASES: &[&[&str]] = &[&["isso", "mesmo"], &["go", "ahead"]];
+    const GO_AHEAD_FILLERS: &[&str] = &[
+        "isso",
+        "mesmo",
+        "go",
+        "ahead",
+        "it",
+        "please",
+        "por",
+        "favor",
+        "com",
+        "certeza",
+        "agora",
+        "ir",
+        "em",
+        "frente",
+        "seguir",
+        "fazer",
+        "apagar",
+        "excluir",
+        "deletar",
+        "enviar",
+        "mandar",
+        "compartilhar",
+        "abrir",
+    ];
+    const LEAD_INS: &[&str] = &["emily", "ah", "ok", "okay", "ta", "entao", "bom", "certo"];
 
     let normalized = normalize_phrase(text);
-    let words: Vec<&str> = normalized.split_whitespace().collect();
-    if words.is_empty() {
-        return None;
-    }
-
+    let mut words: Vec<&str> = normalized.split_whitespace().collect();
     if words.iter().any(|w| REFUSAL_WORDS.contains(w))
         || REFUSAL_PHRASES
             .iter()
@@ -135,16 +156,20 @@ pub fn parse_answer(text: &str) -> Option<bool> {
         return None;
     }
 
-    if words.as_slice() == ["isso"]
-        || words.iter().any(|w| APPROVAL_WORDS.contains(w))
-        || APPROVAL_PHRASES
-            .iter()
-            .any(|phrase| contains_phrase(&words, phrase))
-    {
+    words.retain(|w| !LEAD_INS.contains(w));
+    let first = words.first()?;
+    if EXPLICIT_YES.contains(first) || words.as_slice() == ["isso"] {
         return Some(true);
     }
 
-    None
+    let only_go_ahead = words
+        .iter()
+        .all(|w| GO_AHEAD.contains(w) || GO_AHEAD_FILLERS.contains(w) || EXPLICIT_YES.contains(w));
+    let has_go_ahead = words.iter().any(|w| GO_AHEAD.contains(w))
+        || GO_AHEAD_PHRASES
+            .iter()
+            .any(|phrase| contains_phrase(&words, phrase));
+    (only_go_ahead && has_go_ahead).then_some(true)
 }
 
 fn contains_phrase(words: &[&str], phrase: &[&str]) -> bool {
@@ -1632,7 +1657,6 @@ mod tests {
         // Approvals
         assert_eq!(parse_answer("sim"), Some(true));
         assert_eq!(parse_answer("confirmo"), Some(true));
-        assert_eq!(parse_answer("confirma"), Some(true));
         assert_eq!(parse_answer("confirmado"), Some(true));
         assert_eq!(parse_answer("autorizo"), Some(true));
         assert_eq!(parse_answer("autorizado"), Some(true));
@@ -1643,5 +1667,29 @@ mod tests {
         assert_eq!(parse_answer("confirm"), Some(true));
         assert_eq!(parse_answer("sure"), Some(true));
         assert_eq!(parse_answer("go ahead"), Some(true));
+        assert_eq!(parse_answer("pode apagar"), Some(true));
+        assert_eq!(parse_answer("Emily, pode mandar sim"), Some(true));
+        assert_eq!(parse_answer("claro, com certeza"), Some(true));
+        assert_eq!(
+            parse_answer("sim, pode apagar o evento da Júlia"),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn unrelated_requests_and_an_echoed_question_never_approve() {
+        for text in [
+            "manda uma mensagem pra Júlia",
+            "pode ver a previsão do tempo",
+            "hoje o céu está claro",
+            "ela disse sim",
+            "confirma",
+            "você confirma apagar o evento pilates",
+            "confirma apagar o evento",
+            "pode confirmar",
+            "sim, se der tempo",
+        ] {
+            assert_eq!(parse_answer(text), None, "{text}");
+        }
     }
 }
