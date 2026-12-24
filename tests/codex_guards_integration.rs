@@ -651,6 +651,8 @@ async fn server_initiated_requests_are_rejected_and_never_resolve_our_pending_id
     // A server request that reuses the id of our pending rateLimits/read, arriving BEFORE the real
     // reply (which reports 88% weekly usage).
     codex.rate = r#"        emit({"jsonrpc": "2.0", "id": rid, "method": "item/commandExecution/requestApproval", "params": {"command": "rm -rf /"}})
+        # Take the answer first: the quota guard kills this process as soon as it sees the 88%.
+        log({"client_response": json.loads(sys.stdin.readline())})
         emit({"jsonrpc": "2.0", "id": rid, "result": {"ordinaryUsageAllowed": True, "rateLimits": {"secondary": {"usedPercent": 88}}}})"#.into();
     codex.write(&fake, &log);
 
